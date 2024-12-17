@@ -3,7 +3,6 @@
 #include <memory>
 #include <numeric>
 #include <ostream>
-#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -11,10 +10,19 @@
 
 #include <lofi/util.hpp>
 
+#ifdef __CUDACC__
+#include <cuda/std/ranges>
+using cuda::ranges::views::zip;
+using cuda::views::iota;
+using cuda::views::join;
+using cuda::views::transform;
+#else
+#include <ranges>
 using std::ranges::views::zip;
 using std::views::iota;
 using std::views::join;
 using std::views::transform;
+#endif
 
 using extent_type = std::vector<size_t>;
 using stride_type = std::vector<ssize_t>;
@@ -193,24 +201,24 @@ class Layout {
         return Layout(std::move(new_extents), std::move(new_strides), new_offset, new_size, mod());
     }
 
-    auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
-        if (axis >= rank()) {
-            std::stringstream ss;
-            ss << "axis `" << axis << "` out of bounds, rank=" << rank();
-            throw std::invalid_argument(ss.str());
-        }
+    // auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
+    //     if (axis >= rank()) {
+    //         std::stringstream ss;
+    //         ss << "axis `" << axis << "` out of bounds, rank=" << rank();
+    //         throw std::invalid_argument(ss.str());
+    //     }
 
-        Layout layout(*this);
+    //     Layout layout(*this);
 
-        return iota(static_cast<size_t>(0), extents(axis)) |
-            transform([axis, layout, keepdim](size_t i) {
-                auto new_layout = layout.slice({{i, i + 1}});
-                if (keepdim == KeepDim::False) {
-                    return new_layout.squeeze({0});
-                }
-                return new_layout;
-            });
-    }
+    //     return iota(static_cast<size_t>(0), extents(axis)) |
+    //         transform([axis, layout, keepdim](size_t i) {
+    //             auto new_layout = layout.slice({{i, i + 1}});
+    //             if (keepdim == KeepDim::False) {
+    //                 return new_layout.squeeze({0});
+    //             }
+    //             return new_layout;
+    //         });
+    // }
 
     auto view(const std::vector<size_t> &extents) const {
         const size_t new_size = std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());

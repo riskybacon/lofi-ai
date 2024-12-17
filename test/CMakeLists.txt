@@ -18,4 +18,11 @@ add_executable(test_tensor test_tensor.cpp)
 target_include_directories(test_tensor PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_tensor PRIVATE ${OpenBLAS_LIBRARIES})
 
+add_executable(test_gpu test_gpu.cu)
+set_source_files_properties(test_gpu.cpp PROPERTIES LANGUAGE CUDA)
+set_target_properties(test_gpu PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+set_target_properties(test_gpu PROPERTIES CUDA_ARCHITECTURES "60;70;75;80") # Specify CUDA architectures
+target_include_directories(test_gpu PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_gpu PRIVATE ${OpenBLAS_LIBRARIES} ${CUDA_LIBRARIES})
+
 add_subdirectory(pytorch)

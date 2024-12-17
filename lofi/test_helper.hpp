@@ -146,8 +146,8 @@ void is_close_helper(const std::vector<T> &a, const std::vector<T> &b, const cha
     num_tests++;
 }
 
-template <typename T>
-void is_close_helper(const Tensor<T> &a, const Tensor<T> &b, const char *file, const int line) {
+template <typename T, Device D>
+void is_close_helper(const Tensor<T, D> &a, const Tensor<T, D> &b, const char *file, const int line) {
     num_tests++;
     const auto [condition, reason] = is_close(a, b);
     if (!condition) {
