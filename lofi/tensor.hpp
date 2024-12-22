@@ -6,7 +6,7 @@
 
 #include <lofi/cuda_util.hpp>
 #include <lofi/device.hpp>
-// #include <lofi/layout.hpp>
+#include <lofi/layout.hpp>
 #include <lofi/util.hpp>
 
 #ifdef __CUDACC__
@@ -207,76 +207,6 @@ using extent_type = std::vector<size_t>;
 // #ifdef __CUDACC__
 // #include <lofi/ops/cuda.hpp>
 // #endif
-
-CALLABLE_ANY void make_strides_row_major(ssize_t *strides, size_t *extents, const size_t n) {
-    size_t next_stride = 1;
-    for (size_t j = 0; j < n; ++j) {
-        const size_t i = n - 1 - j;
-        if (extents[i] == 1) {
-            strides[i] = 0;
-        } else {
-            strides[i] = next_stride;
-            next_stride *= extents[i];
-        }
-    }
-}
-
-CALLABLE_ANY size_t num_elements(size_t const *const extents, const size_t n) {
-    size_t size = 1;
-    for (size_t i = 0; i < n; ++i) {
-        size *= extents[i];
-    }
-    return size;
-}
-
-
-template <Device D> struct Layout {
-    constexpr static size_t MAX_RANK = 5;
-    size_t rank_ = 0;
-    size_t extents_[MAX_RANK];
-    ssize_t strides_[MAX_RANK];
-    ssize_t offset_ = 0;
-    size_t size_ = 0;
-    size_t mod_ = 0;
-
-  public:
-    Layout() = default;
-
-    CALLABLE_HOST Layout(const extent_type &extents) {
-        if (extents.size() > MAX_RANK) {
-            std::stringstream ss;
-            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
-            throw std::invalid_argument(ss.str());
-        }
-
-        for (size_t i = 0; i < extents.size(); ++i) {
-            extents_[i] = extents[i];
-        }
-
-        rank_ = extents.size();
-        make_strides_row_major(strides_, extents_, rank_);
-
-        offset_ = 0;
-        size_ = num_elements(extents.data(), extents.size());
-        mod_ = size_;
-    }
-
-#ifdef __CUDACC__
-    CALLABLE_HOST static void initialize_cuda(Layout *layout, const extent_type &extents) {
-        Layout layout_tmp(extents);
-        initialize_cpu(&layout_tmp, extents);
-        CUDA_CALL(cudaMemcpy(layout, &layout_tmp, sizeof(Layout), cudaMemcpyHostToDevice));
-    }
-#endif
-
-    CALLABLE_ANY size_t rank() const { return rank_; }
-    CALLABLE_ANY size_t size() const { return size_; }
-    CALLABLE_ANY size_t mod() const { return mod_; }
-    CALLABLE_ANY size_t offset() const { return offset_; }
-
-    CALLABLE_ANY auto extents() const { return span<const size_t>(extents_, rank_); }
-    CALLABLE_ANY auto strides() const { return span<const ssize_t>(strides_); }
-};
 
 template <typename T, Device device_type> class _Tensor {
     using value_type = T;
