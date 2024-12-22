@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <iostream>
 #include <memory>
+#include <cuda/std/span>
 
 #define CALLABLE_ANY __host__ __device__
 #define CALLABLE_HOST __host__
@@ -78,10 +79,74 @@ struct execution_params
     execution_params(const dim3 &grid, const dim3 &block) : grid(grid), block(block) {}
 };
 
-template <typename T> auto make_shared_cuda(size_t n) {
+template <typename T> auto make_shared_cuda(size_t n = 1) {
     T *ptr;
     CUDA_CALL(cudaMalloc(&ptr, sizeof(T) * n));
     return std::shared_ptr<T>(ptr, [](T *p) { CUDA_CALL(cudaFree(p)); });
+}
+
+template<typename T>
+void copy_to_cuda(T *dst, const T * src, size_t n = 1) {
+    CUDA_CALL(cudaMemcpy(dst, src, sizeof(T) * n, cudaMemcpyHostToDevice));
+}
+
+template<typename T>
+void copy_to_cuda(std::shared_ptr<T> &dst, const std::shared_ptr<T> &src, size_t n = 1) {
+    copy_to_cuda(dst.get(), src.get(), n);
+}
+
+template<typename T>
+void copy_to_cuda(std::shared_ptr<T> &dst, const T * src, size_t n = 1) {
+    copy_to_cuda(dst.get(), src, n);
+}
+
+template<typename T>
+auto copy_to_cuda(const T *src, size_t n = 1) {
+    auto dst = make_shared_cuda<T>(n);
+    copy_to_cuda(dst.get(), src, n);
+    return dst;
+}
+
+template<typename T>
+void copy_to_cuda(T *dst, const std::shared_ptr<T> &src, size_t n = 1) {
+    copy_to_cuda(dst, src.get(), n);
+}
+
+template<typename T>
+auto copy_to_cuda(const cuda::std::span<T> &src) {
+    return copy_to_cuda(src.data(), src.size());
+}
+
+template<typename T>
+void copy_to_host(T *dst, const T * src, size_t n = 1) {
+    CUDA_CALL(cudaMemcpy(dst, src, sizeof(T) * n, cudaMemcpyDeviceToHost));
+}
+
+template<typename T>
+void copy_to_host(std::shared_ptr<T> &dst, const std::shared_ptr<T> &src, size_t n = 1) {
+    copy_to_host(dst.get(), src.get(), n);
+}
+
+template<typename T>
+void copy_to_host(std::shared_ptr<T> &dst, const T * src, size_t n = 1) {
+    copy_to_host(dst.get(), src, n);
+}
+
+template<typename T>
+void copy_to_host(T *dst, const std::shared_ptr<T> &src, size_t n = 1) {
+    copy_to_host(dst, src.get(), n);
+}
+
+template<typename T>
+auto copy_to_host(T *src, size_t n = 1) {
+    auto dst = std::make_shared<T>(n);
+    copy_to_host(dst.get(), src, n);
+    return dst;
+}
+
+template<typename T>
+auto copy_to_host(std::shared_ptr<T> &src, size_t n = 1) {
+    return copy_to_host(src.get(), n);
 }
 
 #else

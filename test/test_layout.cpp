@@ -42,56 +42,23 @@ __global__ void view_kernel(Layout *dst, const Layout *src, size_t * new_extents
     }
 }
 
-auto allocte_layout_cuda() {
-    Layout *d_a;
-    const size_t layout_bytes = sizeof(Layout);
-
-    CUDA_CALL(cudaMalloc(&d_a, layout_bytes));
-
-    return d_a;
-}
-
-auto copy_layout_to_cuda(const Layout &a) {
-    const size_t layout_bytes = sizeof(Layout);
-    Layout *d_a = allocte_layout_cuda();
-    CUDA_CALL(cudaMemcpy(d_a, &a, layout_bytes, cudaMemcpyHostToDevice));
-    return d_a;
-}
-
-auto copy_layout_to_host(Layout *d_layout) {
-    const size_t layout_bytes = sizeof(Layout);
-    Layout h_layout;
-    CUDA_CALL(cudaMemcpy(&h_layout, d_layout, layout_bytes, cudaMemcpyDeviceToHost));
-    return h_layout;
-}
-
-auto copy_extents_cuda(const span<const size_t> &extents) {
-    size_t *d_extents;
-    const size_t n_bytes = extents.size() * sizeof(size_t);
-    CUDA_CALL(cudaMalloc(&d_extents, n_bytes));
-    CUDA_CALL(cudaMemcpy(d_extents, extents.data(), n_bytes, cudaMemcpyHostToDevice));
-    return d_extents;
-}
-
 void make_strides_row_major_cuda(ssize_t strides[Layout::MAX_RANK], size_t extents[Layout::MAX_RANK], size_t rank) {
-    const size_t n_bytes = rank * sizeof(ssize_t);
-
     auto d_strides = make_shared_cuda<ssize_t>(rank);
-    auto d_extents = make_shared_cuda<size_t>(rank);
-
-    CUDA_CALL(cudaMemcpy(d_extents.get(), extents, n_bytes, cudaMemcpyHostToDevice));
+    auto d_extents = copy_to_cuda<size_t>(extents, rank);
     make_strides_row_major_kernel<<<1, 1>>>(d_strides.get(), d_extents.get(), rank);
-
     CUDA_CALL(cudaDeviceSynchronize());
-    CUDA_CALL(cudaMemcpy(strides, d_strides.get(), n_bytes, cudaMemcpyDeviceToHost));
+    copy_to_host(strides, d_strides, rank);
 }
 
 auto make_view_cuda(const Layout &a, const Layout& b_expected) {
-    Layout *d_b = allocte_layout_cuda();
-    auto d_a = copy_layout_to_cuda(a);
-    size_t *d_extents = copy_extents_cuda(b_expected.extents());
-    view_kernel<<<1, 1>>>(d_b, d_a, d_extents, b_expected.rank());
-    return copy_layout_to_host(d_b);
+    auto d_b = make_shared_cuda<Layout>();
+    auto d_a = copy_to_cuda<Layout>(&a);
+    auto d_extents = copy_to_cuda(b_expected.extents());
+    view_kernel<<<1, 1>>>(d_b.get(), d_a.get(), d_extents.get(), b_expected.rank());
+    CUDA_CALL(cudaDeviceSynchronize());
+    Layout b;
+    copy_to_host<Layout>(&b, d_b);
+    return b;
 }
 
 void test_construct_cuda() {}
@@ -180,7 +147,7 @@ void test_eq() {
 
 
 template <Device D>
-auto make_view(const Layout &a, const std::vector<size_t> &extents) {
+Layout make_view(const Layout &a, const std::vector<size_t> &extents) {
     if constexpr (D == Device::CPU) {
         return a.view(extents);
 #ifdef __CUDACC__
