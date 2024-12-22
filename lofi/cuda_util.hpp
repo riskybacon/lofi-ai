@@ -1,4 +1,5 @@
 #pragma once
+#ifdef __CUDACC__
 #include <iostream>
 #include <cstdlib>
 #include <cuda_runtime.h>
@@ -72,3 +73,4 @@ struct execution_params
     execution_params(const dim3 &grid, const dim3 &block) : grid(grid), block(block) {}
 };
 
+#endif

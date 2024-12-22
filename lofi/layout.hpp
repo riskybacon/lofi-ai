@@ -1,34 +1,38 @@
 #pragma once
-#include <iomanip>
-#include <memory>
-#include <numeric>
-#include <ostream>
-#include <sstream>
-#include <stdexcept>
-#include <unordered_set>
-#include <vector>
+// #include <iomanip>
+// #include <memory>
+// #include <numeric>
+// #include <ostream>
+// #include <sstream>
+// #include <stdexcept>
+// #include <unordered_set>
+// #include <vector>
 
-#include <lofi/util.hpp>
+// #include <lofi/util.hpp>
+#include <lofi/device.hpp>
+#include <sys/types.h>
 
 #ifdef __CUDACC__
-#include <cuda/std/ranges>
-using cuda::ranges::views::zip;
-using cuda::views::iota;
-using cuda::views::join;
-using cuda::views::transform;
+// nvcc
+#define CALLABLE_ANY __host__ __device__
+#define CALLABLE_HOST __host__
+#define CALLABLE_DEVICE __device__
+
+#include <lofi/cuda_util.hpp>
 #else
-#include <ranges>
-using std::ranges::views::zip;
-using std::views::iota;
-using std::views::join;
-using std::views::transform;
+#define CALLABLE_ANY
+#define CALLABLE_HOST
+#define CALLABLE_DEVICE
 #endif
 
-using extent_type = std::vector<size_t>;
-using stride_type = std::vector<ssize_t>;
+#include <vector>
+#include <sstream>
+#include <stdexcept>
+#include <memory>
 
 enum class KeepDim { True, False };
 
+#if 0
 // Broadcast two shapes
 std::vector<size_t> broadcast_extents(const extent_type &extent_a, const extent_type &extent_b) {
     size_t n = std::max(extent_a.size(), extent_b.size());
@@ -73,10 +77,32 @@ std::vector<size_t> unravel_index(size_t flat_idx, const std::vector<size_t> &ex
     }
     return idx;
 }
+#endif
 
-std::vector<ssize_t> make_strides_row_major(const std::vector<size_t> &extents) {
-    const size_t n = extents.size();
-    std::vector<ssize_t> strides(n);
+// CALLABLE_ANY void make_strides_row_major(std_::span<ssize_t> &strides, const std_::span<size_t> &extents) {
+//     size_t next_stride = 1;
+//     const size_t n = extents.size();
+//     for (size_t j = 0; j < n; ++j) {
+//         const size_t i = n - 1 - j;
+//         if (extents[i] == 1) {
+//             strides[i] = 0;
+//         } else {
+//             strides[i] = next_stride;
+//             next_stride *= extents[i];
+//         }
+//     }
+// }
+
+// CALLABLE_ANY size_t num_elements(const std_::span<size_t> &extents) {
+//     size_t size = 1;
+//     for (size_t i = 0; i < extents.size(); ++i) {
+//         size *= extents[i];
+//     }
+//     return size;
+// }
+
+
+CALLABLE_ANY void make_strides_row_major(ssize_t * strides, size_t *extents, const size_t n) {
     size_t next_stride = 1;
     for (size_t j = 0; j < n; ++j) {
         const size_t i = n - 1 - j;
@@ -87,25 +113,109 @@ std::vector<ssize_t> make_strides_row_major(const std::vector<size_t> &extents) 
             next_stride *= extents[i];
         }
     }
-
-    return strides;
 }
 
-size_t num_elements(const std::vector<size_t> &extents) {
-    return std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
+CALLABLE_ANY size_t num_elements(size_t const * const extents, const size_t n) {
+    size_t size = 1;
+    for (size_t i = 0; i < n; ++i) {
+        size *= extents[i];
+    }
+    return size;
 }
+
 
 class Layout {
-    const std::vector<size_t> extents_ = {};
-    const std::vector<ssize_t> strides_ = {};
-    const ssize_t offset_ = 0;
-    const size_t size_ = 0;
-    const size_t mod_ = 0;
+    constexpr static size_t MAX_RANK = 5;
+    size_t rank_ = 0;
+    size_t extents_[MAX_RANK];
+    ssize_t strides_[MAX_RANK];
+    ssize_t offset_ = 0;
+    size_t size_ = 0;
+    size_t mod_ = 0;
 
   public:
     Layout() = default;
 
-    Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset)
+    CALLABLE_HOST void wtf() {
+        printf("wtf\n");
+    }
+
+    CALLABLE_HOST void initialize(const std::vector<size_t> &extents) {
+        if (extents.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        for (size_t i = 0; i < extents.size(); ++i) {
+            extents_[i] = extents[i];
+        }
+
+        rank_ = extents.size();
+        make_strides_row_major(strides_, extents_, rank_);
+
+        offset_ = 0;
+        size_ = num_elements(extents_, extents.size());
+        mod_ = size_;
+    }
+
+    CALLABLE_ANY size_t rank() const { return rank_; }
+    CALLABLE_ANY size_t size() const { return size_; }
+
+#if 0
+    Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset) {
+        if (extents.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        if (strides.size() > 5) {
+            std::stringstream ss;
+            ss << "Layout: strides.size() must be <= 5, got " << strides.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        if (extents.size() != strides.size()) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be equal to strides.size(), got " << extents.size() << " and "
+               << strides.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        for (size_t i = 0; i < extents.size(); ++i) {
+            extents_[i] = extents[i];
+            strides_[i] = strides[i];
+        }
+
+        rank_ = extents.size();
+        offset_ = offset;
+        size_ = num_elements(extents_, extents.size());
+        mod_ = size_;
+    }
+
+    Layout(const std::vector<size_t> &extents) {
+        if (extents.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        for (size_t i = 0; i < extents.size(); ++i) {
+            extents_[i] = extents[i];
+        }
+
+        rank_ = extents.size();
+        make_strides_row_major(extents_, strides_, rank_);
+
+        offset_ = 0;
+        size_ = num_elements(extents_, extents.size());
+        mod_ = size_;
+    }
+#endif
+};
+
+#if 0
         : extents_(extents), strides_(strides), offset_(offset), size_(num_elements(extents)), mod_(size_) {}
 
     Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset,
@@ -184,41 +294,24 @@ class Layout {
 
         ssize_t new_offset = offset_;
 
-        for (auto [param, extent, stride] : zip(params, new_extents, new_strides)) {
-            const auto [start, stop] = param;
-
+        auto params_itr = params.begin();
+        auto new_extents_itr = new_extents.begin();
+        auto new_strides_itr = new_strides.begin();
+        for (; params_itr != params.end(); ++params_itr, ++new_extents_itr, ++new_strides_itr) {
+            const auto [start, stop] = *params_itr;
             if (stop < start) {
                 std::stringstream ss;
                 ss << "slice: stop index is less than start index, start=" << start << ", stop=" << stop;
                 throw std::invalid_argument(ss.str());
             }
 
-            extent = stop - start;
-            new_offset += start * stride;
+            *new_extents_itr = stop - start;
+            new_offset += start * (*new_strides_itr);
         }
 
         const size_t new_size = num_elements(new_extents);
         return Layout(std::move(new_extents), std::move(new_strides), new_offset, new_size, mod());
     }
-
-    // auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
-    //     if (axis >= rank()) {
-    //         std::stringstream ss;
-    //         ss << "axis `" << axis << "` out of bounds, rank=" << rank();
-    //         throw std::invalid_argument(ss.str());
-    //     }
-
-    //     Layout layout(*this);
-
-    //     return iota(static_cast<size_t>(0), extents(axis)) |
-    //         transform([axis, layout, keepdim](size_t i) {
-    //             auto new_layout = layout.slice({{i, i + 1}});
-    //             if (keepdim == KeepDim::False) {
-    //                 return new_layout.squeeze({0});
-    //             }
-    //             return new_layout;
-    //         });
-    // }
 
     auto view(const std::vector<size_t> &extents) const {
         const size_t new_size = std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
@@ -245,15 +338,31 @@ class Layout {
         return Layout{extents, strides, offset(), num_elements(extents), mod()};
     }
 
+    Layout squeeze_first() const {
+        if (rank() == 0) {
+            throw std::invalid_argument("cannot squeeze first axis of a scalar tensor");
+        }
+
+        if (extents(0) == 1) {
+            
+            throw std::invalid_argument("cannot squeeze first axis of a tensor with extent != 1");
+
+
+    }
     Layout squeeze() const {
         std::vector<size_t> sq_extents;
         std::vector<ssize_t> sq_strides;
         size_t size = 1;
-        for (auto [extent, stride] : zip(extents(), strides())) {
-            if (extent != 1) {
-                sq_extents.push_back(extent);
-                sq_strides.push_back(stride);
-                size *= extent;
+
+        auto extent_itr = extents().begin();
+        auto stride_itr = strides().begin();
+        auto extent_end = extents().end();
+
+        for (; extent_itr != extents().end(); ++extent_itr, ++stride_itr) {
+            if (*extent_itr != 1) {
+                sq_extents.push_back(*extent_itr);
+                sq_strides.push_back(*stride_itr);
+                size *= *extent_itr;
             }
         }
 
@@ -265,7 +374,7 @@ class Layout {
         std::vector<ssize_t> sq_strides;
 
         for (size_t axis = 0; axis < rank(); ++axis) {
-            if (axes.contains(axis) && extents(axis) == 1) {
+            if (axes.find(axis) != axes.end() && extents(axis) == 1) {
                 continue;
             }
 
@@ -356,46 +465,81 @@ class Layout {
 
     auto cbegin() const { return Iterator{0, &extents_, &strides_, offset_, mod_}; }
     auto cend() const { return Iterator{size(), &extents_, &strides_, offset_, mod_}; }
+#endif
+
+template<Device Device>
+struct LayoutStorage {};
+
+#if defined(__CUDACC__) && !defined(__CUDA_ARCH__)
+
+template<>
+struct LayoutStorage<Device::CUDA> {
+    using pointer = std::shared_ptr<Layout>;
+
+    static pointer allocate() {
+        std::cout << "LayoutStorage GPU malloc, CUDACC" << std::endl;
+        constexpr size_t n_bytes = sizeof(Layout);
+        Layout *ptr;
+        CUDA_CALL(cudaMalloc(&ptr, n_bytes));
+        return std::shared_ptr<Layout>(ptr, [](Layout *p) { CUDA_CALL(cudaFree(p)); });
+    }
 };
 
-void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
-    const size_t n = t.extents(0);
+template<>
+struct LayoutStorage<Device::CPU> {
+    using pointer = std::shared_ptr<Layout>;
 
-    os << "[";
-    if (t.rank() == 1) {
-        for (const auto [i, t_i] : zip(iota(static_cast<size_t>(0), n), t)) {
-            os << std::setw(width) << t_i;
-            if (i < n - 1) {
-                os << ", ";
-            }
-        }
-        os << "]";
-    } else {
-        for (size_t i = 0; i < n; ++i) {
-            const auto view_i = t.slice({{i, i + 1}}).squeeze({0});
-            print_indexes(os, view_i, indent + 1, width);
-            if (i < n - 1) {
-                os << ",\n" << std::string(indent + 1, ' ');
-            }
-        }
-        os << "]";
+    static pointer allocate() {
+      std::cout << "LayoutStorage CPU malloc, CUDACC" << std::endl;
+      return pointer(new Layout(), std::default_delete<Layout>());
     }
-}
+};
+#endif
 
-void print_indexes(std::ostream &os, const Layout &t) {
-    size_t size = t.size();
-    size_t width = 0;
-    while (size > 0) {
-        size /= 10;
-        width++;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+#include <lofi/cuda_util.hpp>
+
+template<>
+struct LayoutStorage<Device::CUDA> {
+    using pointer = Layout*;
+
+    static pointer allocate() {
+        assert(false);
+        return static_cast<pointer>(nullptr);
     }
+};
 
-    print_indexes(os, t, 0, width);
-    os << "\n";
-}
+template<>
+struct LayoutStorage<Device::CPU> {
+    using pointer = Layout*;
 
-std::ostream &operator<<(std::ostream &os, const Layout &t) {
-    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
-       << ")";
-    return os;
-}
+    static pointer allocate() {
+        assert(false);
+        return static_cast<pointer>(nullptr);
+    }
+};
+
+#endif
+
+#if !defined(__CUDACC__)
+template<>
+struct LayoutStorage<Device::CPU> {
+    using pointer = std::shared_ptr<Layout>;
+
+    static pointer allocate() {
+      std::cout << "LayoutStorage cpu malloc, !CUDACC" << std::endl;
+      return pointer(new Layout(), std::default_delete<Layout>());
+    }
+};
+
+template<>
+struct LayoutStorage<Device::CUDA> {
+    using pointer = std::shared_ptr<Layout>;
+
+    static pointer allocate() {
+      std::cout << "LayoutStorage GPU malloc, !CUDACC" << std::endl;
+      return pointer(new Layout(), std::default_delete<Layout>());
+    }
+};
+
+#endif
