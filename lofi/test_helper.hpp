@@ -4,13 +4,8 @@
 #include <memory>
 #include <type_traits>
 
-#ifdef __CUDACC__
-#include <cuda/std/span>
-using cuda::std::span;
-#else
-#include <span>
-using std::span;
-#endif
+#include <lofi/impl/span.hpp>
+#include <lofi/util.hpp>
 
 // #include <ranges>
 

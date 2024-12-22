@@ -7,17 +7,10 @@
 // #include <stdexcept>
 // #include <vector>
 
-#include <lofi/layout.hpp>
-#include <lofi/test_helper.hpp>
-
-#ifdef __CUDACC__
 #include <lofi/cuda_util.hpp>
-#include <cuda/std/span>
-namespace std_ = cuda::std;
-#else
-#include <span>
-namespace std_ = std;
-#endif
+#include <lofi/impl/layout.hpp>
+#include <lofi/impl/span.hpp>
+#include <lofi/test_helper.hpp>
 
 // using std::views::iota;
 
@@ -42,6 +35,7 @@ namespace std_ = std;
 //     not_equal(a, c);
 // }
 
+#if 0
 #ifdef __CUDACC__
 __global__ void make_strides_row_major_kernel(ssize_t *strides, size_t *extents, size_t n) {
     std_::span<ssize_t> strides_span{strides, n};
@@ -118,36 +112,65 @@ void test_make_strides_row_major() {
     make_strides_row_major(d_strides, d_extents);
     is_equal(d_strides, d_expected_strides);
 }
-
-#ifndef __CUDACC__
-// void test_construct_host() {
-//     const Layout a({3, 4, 5, 6});
-//     const Layout b({3, 4, 5, 6}, {120, 30, 6, 1}, 0);
-//     is_equal(a, b);
-//     is_equal(a.rank(), 4);
-//     is_equal(a.size(), 3 * 4 * 5 * 6);
-//     is_equal(a.offset(), 0);
-//     is_equal(a.mod(), a.size());
-//     // is_equal(a, iota(0u, a.size()));
-// }
 #endif
 
-// void test_view() {
-//     const Layout a({2, 3, 4});
-//     const auto b = a.view({2, 3, 4});
-//     is_equal(a, b);
+template <Device device_type> void test_construct() {
+    using layout_type = Layout<device_type>;
+    const layout_type a({3, 4, 5, 6});
 
-//     const auto c = a.view({6, 4});
-//     const Layout c_expected{{6u, 4u}, {4, 1}, 0};
-//     is_equal(c, c_expected);
+    is_equal(a.rank(), 4);
+    is_equal(a.size(), 3 * 4 * 5 * 6);
+    is_equal(a.offset(), 0);
+    is_equal(a.mod(), a.size());
+    is_equal(a.extents(), std::vector<size_t>({3, 4, 5, 6}));
+    is_equal(a.strides(), std::vector<ssize_t>({120, 30, 6, 1}));
 
-//     const auto d = Layout({6, 4});
-//     const auto e = d.view({2, 3, 4});
-//     const Layout e_expected{{2u, 3u, 4u}, {12, 4, 1}, 0};
-//     is_equal(e, e_expected);
+    const layout_type b({3, 4, 5, 6}, {120, 30, 6, 1}, 0);
+    is_equal(b.rank(), 4);
+    is_equal(b.size(), 3 * 4 * 5 * 6);
+    is_equal(b.offset(), 0);
+    is_equal(b.mod(), a.size());
+    is_equal(b.extents(), std::vector<size_t>({3, 4, 5, 6}));
+    is_equal(b.strides(), std::vector<ssize_t>({120, 30, 6, 1}));
 
-//     throws_exception(std::invalid_argument, a.view({999999}));
-// }
+    // Too many extents
+    throws_exception(std::invalid_argument, layout_type({3, 4, 5, 6, 7, 8}));
+
+    // Too many strides
+    throws_exception(std::invalid_argument, layout_type({3, 4, 5}, {1, 2, 3, 4, 5, 6, 7}, 0));
+
+    // extents.size() != strides.size()
+    throws_exception(std::invalid_argument, layout_type({3, 4, 5, 6}, {120, 30, 6, 1, 1}, 0));
+}
+
+template <Device device_type> void test_eq() {
+    using layout_type = Layout<device_type>;
+    const layout_type a({2, 3, 4});
+    const layout_type b({2, 3, 4});
+    const layout_type c({1, 2});
+
+    is_equal(a, b);
+    not_equal(a, c);
+}
+
+template <Device device_type> void test_view() {
+    using layout_type = Layout<device_type>;
+
+    const layout_type a({2, 3, 4});
+    const auto b = a.view({2, 3, 4});
+    is_equal(a, b);
+
+    const auto c = a.view({6, 4});
+    const layout_type c_expected{{6u, 4u}, {4, 1}, 0};
+    is_equal(c, c_expected);
+
+    const layout_type d({6, 4});
+    const auto e = d.view({2, 3, 4});
+    const layout_type e_expected{{2u, 3u, 4u}, {12, 4, 1}, 0};
+    is_equal(e, e_expected);
+
+    throws_exception(std::invalid_argument, a.view({999999}));
+}
 
 // void test_slice() {
 //     Layout a({2, 3, 4});
@@ -478,16 +501,42 @@ void test_make_strides_row_major() {
 //     is_equal(dd, d);
 // }
 
-int main(int argc, char **argv) {
+#ifdef __CUDACC__
+void test_host_cuda() {
+    const auto cpu = Device::CPU;
+    const auto cuda = Device::CUDA;
+    test_construct<cpu>();
+    test_construct<cuda>();
+    test_eq<cpu>();
+    test_eq<cuda>();
+}
+
+#else
+
+void test_host_cpp() {
+    const auto cpu = Device::CPU;
+    test_construct<cpu>();
+    test_eq<cpu>();
     // test_iterator_traits();
-    test_make_strides_row_major();
+    // test_make_strides_row_major();
     // test_eq();
     // test_construct();
-    // test_view();
+    test_view<cpu>();
     // test_slice();
     // test_lambda_slices();
     // test_slices();
     // test_broadcast();
+}
+#endif
+
+int main(int argc, char **argv) {
+
+#ifdef __CUDACC__
+    test_host_cuda();
+#else
+    test_host_cpp();
+#endif
+
     std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
 
     if (num_passed < num_tests) {

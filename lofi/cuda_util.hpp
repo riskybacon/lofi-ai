@@ -4,6 +4,10 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 
+#define CALLABLE_ANY __host__ __device__
+#define CALLABLE_HOST __host__
+#define CALLABLE_DEVICE __device__
+
 // Macro to check CUDA calls and print errors
 #define CUDA_CALL(call)                                              \
     do                                                               \
@@ -72,5 +76,11 @@ struct execution_params
 
     execution_params(const dim3 &grid, const dim3 &block) : grid(grid), block(block) {}
 };
+
+#else
+
+#define CALLABLE_ANY
+#define CALLABLE_HOST
+#define CALLABLE_DEVICE
 
 #endif

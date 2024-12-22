@@ -1,16 +1,9 @@
 #include <iostream>
 #include <memory>
 
-#include <lofi/tensor.hpp>
+#include <lofi/tensor>
 #include <lofi/test_helper.hpp>
 
-#ifdef __CUDACC__
-#include <cuda/std/span>
-using cuda::std::span;
-#else
-#include <span>
-using std::span;
-#endif
 
 // // Fill a tensor with some values, must be deterministic between platforms
 // template <typename T> void fill_tensor(Tensor<T> &tensor, const T offset = static_cast<T>(0)) {
@@ -22,21 +15,6 @@ using std::span;
 //     }
 // }
 
-
-template <Device device_type>
-void test_construct_layout() {
-    Layout<device_type> layout({3, 4, 5});
-
-    is_equal(layout.extents(), std::vector<size_t>({3, 4, 5}));
-    // std::cout << "[";
-    // for (size_t i = 0; i < extents_span.size(); ++i) {
-    //     std::cout << extents[i];
-    //     if (i < extents_span.size() - 1) {
-    //         std::cout << ", ";
-    //     }
-    // }
-    // std::cout << "]" << std::endl;
-}
 
 template <typename T, Device D>
 void test_construct() {
@@ -193,7 +171,6 @@ void test_construct() {
 
 void test_host_cpp() {
     test_construct<float, Device::CPU>();
-    test_construct_layout<Device::CPU>();
     // test_iterator_traits<float>();
     // test_add_scalar<float>();
     // test_subtract_scalar<float>();

@@ -1,27 +1,16 @@
 #pragma once
-#include <vector>
-// #include <lofi/util.hpp>
-#include <lofi/device.hpp>
+#include <sstream>
+#include <stdexcept>
 #include <sys/types.h>
-
-#ifdef __CUDACC__
-// nvcc
-#define CALLABLE_ANY __host__ __device__
-#define CALLABLE_HOST __host__
-#define CALLABLE_DEVICE __device__
+#include <vector>
 
 #include <lofi/cuda_util.hpp>
-#include <cuda/std/span>
-using cuda::std::span;
-#else
-#define CALLABLE_ANY
-#define CALLABLE_HOST
-#define CALLABLE_DEVICE
-#include <span>
-using std::span;
-#endif
+#include <lofi/device.hpp>
+#include <lofi/impl/span.hpp>
+#include <lofi/util.hpp>
 
 using extent_type = std::vector<size_t>;
+using stride_type = std::vector<ssize_t>;
 
 enum class KeepDim { True, False };
 
@@ -46,15 +35,31 @@ CALLABLE_ANY size_t num_elements(size_t const *const extents, const size_t n) {
     return size;
 }
 
+CALLABLE_ANY void _assert_size_eq(const size_t new_size, const size_t size, const char *file, const int line) {
+    if (new_size != size) {
+#ifdef __CUDA_ARCH__
+        printf("[%s:%d]: Expected size=%zu, got %zu\n", file, line, size, new_size);
+        assert(false);
+#else
+        std::stringstream ss;
+        ss << "[" << file << ":" << line << "]: Expected size=" << size << ", got " << new_size;
+        throw std::invalid_argument(ss.str());
+#endif
+    }
+}
+
+#define assert_size_eq(a, b) _assert_size_eq(a, b, __FILE__, __LINE__)
 
 template <Device D> struct Layout {
     constexpr static size_t MAX_RANK = 5;
+
     size_t rank_ = 0;
-    size_t extents_[MAX_RANK];
-    ssize_t strides_[MAX_RANK];
     ssize_t offset_ = 0;
     size_t size_ = 0;
     size_t mod_ = 0;
+
+    size_t extents_[MAX_RANK];
+    ssize_t strides_[MAX_RANK];
 
   public:
     Layout() = default;
@@ -78,6 +83,46 @@ template <Device D> struct Layout {
         mod_ = size_;
     }
 
+    CALLABLE_HOST Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset) {
+        if (extents.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        if (strides.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        if (strides.size() != extents.size()) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be equal to strides.size(), got " << extents.size() << " and "
+               << strides.size();
+            throw std::invalid_argument(ss.str());
+        }
+
+        for (size_t i = 0; i < extents.size(); ++i) {
+            extents_[i] = extents[i];
+            strides_[i] = strides[i];
+        }
+
+        rank_ = extents.size();
+        offset_ = offset;
+        size_ = num_elements(extents.data(), extents.size());
+        mod_ = size_;
+    }
+
+    CALLABLE_ANY Layout(const size_t extents[MAX_RANK], const ssize_t strides[MAX_RANK],
+                       const size_t rank, const size_t offset, const size_t size, const size_t mod)
+        : rank_(rank), offset_(offset), size_(size), mod_(mod) {
+        for (size_t i = 0; i < rank; ++i) {
+            extents_[i] = extents[i];
+            strides_[i] = strides[i];
+        }
+    }
+
 #ifdef __CUDACC__
     CALLABLE_HOST static void initialize_cuda(Layout *layout, const extent_type &extents) {
         Layout layout_tmp(extents);
@@ -87,16 +132,53 @@ template <Device D> struct Layout {
 #endif
 
     CALLABLE_ANY size_t rank() const { return rank_; }
+    CALLABLE_ANY size_t offset() const { return offset_; }
     CALLABLE_ANY size_t size() const { return size_; }
     CALLABLE_ANY size_t mod() const { return mod_; }
-    CALLABLE_ANY size_t offset() const { return offset_; }
 
     CALLABLE_ANY auto extents() const { return span<const size_t>(extents_, rank_); }
     CALLABLE_ANY auto strides() const { return span<const ssize_t>(strides_, rank_); }
+
+    bool operator==(const Layout &other) const {
+        return extents() == other.extents() && strides() == other.strides() && offset() == other.offset();
+    }
+
+    bool operator!=(const Layout &other) const { return !(*this == other); }
+
+    CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
+        const size_t cur_rank = rank();
+        const size_t new_rank = extents_vec.size();
+
+        size_t extents[MAX_RANK];
+        ssize_t strides[MAX_RANK];
+
+        for (size_t i = 0; i < new_rank; ++i) {
+            extents[i] = extents_vec[i];
+        }
+
+        const size_t new_size = num_elements(extents, new_rank);
+        assert_size_eq(new_size, size());
+
+        const size_t src_offset = cur_rank > new_rank ? cur_rank - new_rank : 0;
+        const size_t dst_offset = cur_rank > new_rank ? 0 : new_rank - cur_rank;
+
+        for (size_t i = src_offset, j = dst_offset; i < cur_rank; ++i, ++j) {
+            strides[j] = strides_[i];
+        }
+
+        for (size_t i = dst_offset; i > 0; --i) {
+            strides[i - 1] = strides[i] * extents[i];
+        }
+
+        return Layout{extents, strides, new_rank, offset(), new_size, mod()};
+    }
 };
 
-
-
+template <Device D> std::ostream &operator<<(std::ostream &os, const Layout<D> &t) {
+    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
+       << ")";
+    return os;
+}
 
 #if 0
 #if 0
