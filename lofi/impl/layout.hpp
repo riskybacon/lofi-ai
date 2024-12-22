@@ -50,7 +50,7 @@ CALLABLE_ANY void _assert_size_eq(const size_t new_size, const size_t size, cons
 
 #define assert_size_eq(a, b) _assert_size_eq(a, b, __FILE__, __LINE__)
 
-template <Device D> struct Layout {
+struct Layout {
     constexpr static size_t MAX_RANK = 5;
 
     size_t rank_ = 0;
@@ -123,13 +123,13 @@ template <Device D> struct Layout {
         }
     }
 
-#ifdef __CUDACC__
-    CALLABLE_HOST static void initialize_cuda(Layout *layout, const extent_type &extents) {
-        Layout layout_tmp(extents);
-        initialize_cpu(&layout_tmp, extents);
-        CUDA_CALL(cudaMemcpy(layout, &layout_tmp, sizeof(Layout), cudaMemcpyHostToDevice));
-    }
-#endif
+    // #ifdef __CUDACC__
+    //     CALLABLE_HOST static void initialize_cuda(Layout *layout, const extent_type &extents) {
+    //         Layout layout_tmp(extents);
+    //         initialize_cpu(&layout_tmp, extents);
+    //         CUDA_CALL(cudaMemcpy(layout, &layout_tmp, sizeof(Layout), cudaMemcpyHostToDevice));
+    //     }
+    // #endif
 
     CALLABLE_ANY size_t rank() const { return rank_; }
     CALLABLE_ANY size_t offset() const { return offset_; }
@@ -145,7 +145,35 @@ template <Device D> struct Layout {
 
     bool operator!=(const Layout &other) const { return !(*this == other); }
 
-    CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
+    // CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
+    //     const size_t cur_rank = rank();
+    //     const size_t new_rank = extents_vec.size();
+
+    //     size_t extents[MAX_RANK];
+    //     ssize_t strides[MAX_RANK];
+
+    //     for (size_t i = 0; i < new_rank; ++i) {
+    //         extents[i] = extents_vec[i];
+    //     }
+
+    //     const size_t new_size = num_elements(extents, new_rank);
+    //     assert_size_eq(new_size, size());
+
+    //     const size_t src_offset = cur_rank > new_rank ? cur_rank - new_rank : 0;
+    //     const size_t dst_offset = cur_rank > new_rank ? 0 : new_rank - cur_rank;
+
+    //     for (size_t i = src_offset, j = dst_offset; i < cur_rank; ++i, ++j) {
+    //         strides[j] = strides_[i];
+    //     }
+
+    //     for (size_t i = dst_offset; i > 0; --i) {
+    //         strides[i - 1] = strides[i] * extents[i];
+    //     }
+
+    //     return Layout{extents, strides, new_rank, offset(), new_size, mod()};
+    // }
+
+    CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
         const size_t cur_rank = rank();
         const size_t new_rank = extents_vec.size();
 
@@ -172,9 +200,13 @@ template <Device D> struct Layout {
 
         return Layout{extents, strides, new_rank, offset(), new_size, mod()};
     }
+
+    CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
+        return view(span<const size_t>(extents_vec));
+    }
 };
 
-template <Device D> std::ostream &operator<<(std::ostream &os, const Layout<D> &t) {
+std::ostream &operator<<(std::ostream &os, const Layout &t) {
     os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
        << ")";
     return os;

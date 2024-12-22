@@ -12,8 +12,6 @@
 #include <lofi/impl/span.hpp>
 #include <lofi/test_helper.hpp>
 
-// using std::views::iota;
-
 // void test_iterator_traits() {
 //     // Layout::Iterator:
 //     // * needs to be default constructible.
@@ -26,96 +24,123 @@
 //     static_assert(std::ranges::input_range<Layout>);
 // }
 
-// void test_eq() {
-//     Layout a({2, 3, 4});
-//     Layout b({2, 3, 4});
-//     Layout c({1, 2});
-
-//     is_equal(a, b);
-//     not_equal(a, c);
-// }
-
-#if 0
 #ifdef __CUDACC__
-__global__ void make_strides_row_major_kernel(ssize_t *strides, size_t *extents, size_t n) {
-    std_::span<ssize_t> strides_span{strides, n};
-    std_::span<size_t> extents_span{extents, n};
-    make_strides_row_major(strides_span, extents_span);
+__global__ void make_strides_row_major_kernel(ssize_t *strides, size_t *extents, size_t rank) {
+    make_strides_row_major(strides, extents, rank);
 }
 
-void _make_strides_row_major(std_::span<ssize_t> strides, std_::span<size_t> extents) {
-    const size_t n = strides.size();
+__global__ void view_kernel(Layout *dst, const Layout *src, size_t * new_extents, size_t new_rank) {
+    const span<const size_t> new_extents_span(new_extents, new_rank);
 
-    ssize_t *d_strides;
+    auto a_view = src->view(new_extents_span);
+
+    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(dst);
+    uint8_t *view_ptr = reinterpret_cast<uint8_t *>(&a_view);
+
+    for (size_t i = 0; i < sizeof(Layout); ++i) {
+        dst_ptr[i] = view_ptr[i];
+    }
+}
+
+auto allocte_layout_cuda() {
+    Layout *d_a;
+    const size_t layout_bytes = sizeof(Layout);
+
+    CUDA_CALL(cudaMalloc(&d_a, layout_bytes));
+
+    return d_a;
+}
+
+auto copy_layout_to_cuda(const Layout &a) {
+    const size_t layout_bytes = sizeof(Layout);
+    Layout *d_a = allocte_layout_cuda();
+    CUDA_CALL(cudaMemcpy(d_a, &a, layout_bytes, cudaMemcpyHostToDevice));
+    return d_a;
+}
+
+auto copy_layout_to_host(Layout *d_layout) {
+    const size_t layout_bytes = sizeof(Layout);
+    Layout h_layout;
+    CUDA_CALL(cudaMemcpy(&h_layout, d_layout, layout_bytes, cudaMemcpyDeviceToHost));
+    return h_layout;
+}
+
+auto copy_extents_cuda(const span<const size_t> &extents) {
     size_t *d_extents;
-
-    const size_t n_bytes = n * sizeof(ssize_t);
-    CUDA_CALL(cudaMalloc(&d_strides, n_bytes));
+    const size_t n_bytes = extents.size() * sizeof(size_t);
     CUDA_CALL(cudaMalloc(&d_extents, n_bytes));
+    CUDA_CALL(cudaMemcpy(d_extents, extents.data(), n_bytes, cudaMemcpyHostToDevice));
+    return d_extents;
+}
 
-    cudaMemcpy(d_extents, extents.data(), n_bytes, cudaMemcpyHostToDevice);
-    make_strides_row_major_kernel<<<1, 1>>>(d_strides, d_extents, n);
+void make_strides_row_major_cuda(ssize_t strides[Layout::MAX_RANK], size_t extents[Layout::MAX_RANK], size_t rank) {
+    const size_t n_bytes = rank * sizeof(ssize_t);
+
+    auto d_strides = make_shared_cuda<ssize_t>(rank);
+    auto d_extents = make_shared_cuda<size_t>(rank);
+
+    CUDA_CALL(cudaMemcpy(d_extents.get(), extents, n_bytes, cudaMemcpyHostToDevice));
+    make_strides_row_major_kernel<<<1, 1>>>(d_strides.get(), d_extents.get(), rank);
 
     CUDA_CALL(cudaDeviceSynchronize());
-    CUDA_CALL(cudaMemcpy(strides.data(), d_strides, n_bytes, cudaMemcpyDeviceToHost));
-    CUDA_CALL(cudaFree(d_strides));
-    CUDA_CALL(cudaFree(d_extents));
+    CUDA_CALL(cudaMemcpy(strides, d_strides.get(), n_bytes, cudaMemcpyDeviceToHost));
 }
-#else
-void _make_strides_row_major(std_::span<ssize_t> strides, std_::span<size_t> extents) {
-    make_strides_row_major(strides, extents);
+
+auto make_view_cuda(const Layout &a, const Layout& b_expected) {
+    Layout *d_b = allocte_layout_cuda();
+    auto d_a = copy_layout_to_cuda(a);
+    size_t *d_extents = copy_extents_cuda(b_expected.extents());
+    view_kernel<<<1, 1>>>(d_b, d_a, d_extents, b_expected.rank());
+    return copy_layout_to_host(d_b);
 }
+
+void test_construct_cuda() {}
+
 #endif
 
-void test_make_strides_row_major() {
-    size_t a_extents_data[3] = {2, 3, 4};
-    ssize_t a_strides_data[3] = {0, 0, 0};
-    ssize_t a_expected_strides_data[3] = {12, 4, 1};
-
-    std_::span<size_t> a_extents{a_extents_data};
-    std_::span<ssize_t> a_strides{a_strides_data};
-    std_::span<ssize_t> a_expected_strides{a_expected_strides_data};
-
-    make_strides_row_major(a_strides, a_extents);
-    is_equal(a_strides, a_expected_strides);
-
-    size_t b_extents_data[3] = {3, 1, 1};
-    ssize_t b_strides_data[3] = {0, 0, 0};
-    ssize_t b_expected_strides_data[3] = {1, 0, 0};
-
-    std_::span<size_t> b_extents{b_extents_data};
-    std_::span<ssize_t> b_strides{b_strides_data};
-    std_::span<ssize_t> b_expected_strides{b_expected_strides_data};
-
-    make_strides_row_major(b_strides, b_extents);
-    is_equal(b_strides, b_expected_strides);
-
-    size_t c_extents_data[4] = {4, 3, 1, 1};
-    ssize_t c_strides_data[4] = {0, 0, 0, 0};
-    ssize_t c_expected_strides_data[4] = {3, 1, 0, 0};
-
-    std_::span<size_t> c_extents{c_extents_data};
-    std_::span<ssize_t> c_strides{c_strides_data};
-    std_::span<ssize_t> c_expected_strides{c_expected_strides_data};
-    make_strides_row_major(c_strides, c_extents);
-    is_equal(c_strides, c_expected_strides);
-
-
-    size_t d_extents_data[3] = {1, 2, 3};
-    ssize_t d_strides_data[3] = {0, 0, 0};
-    ssize_t d_expected_strides_data[3] = {0, 3, 1};
-
-    std_::span<size_t> d_extents{d_extents_data};
-    std_::span<ssize_t> d_strides{d_strides_data};
-    std_::span<ssize_t> d_expected_strides{d_expected_strides_data};
-
-    make_strides_row_major(d_strides, d_extents);
-    is_equal(d_strides, d_expected_strides);
-}
+template <Device D>
+void _make_strides_row_major(ssize_t strides[Layout::MAX_RANK], size_t extents[Layout::MAX_RANK], size_t rank) {
+    if constexpr (D == Device::CPU) {
+        make_strides_row_major(strides, extents, rank);
+    } else if constexpr (D == Device::CUDA) {
+#ifdef __CUDACC__
+        make_strides_row_major_cuda(strides, extents, rank);
 #endif
+    }
+}
 
-template <Device device_type> void test_construct() {
-    using layout_type = Layout<device_type>;
+template <Device D> void test_make_strides_row_major() {
+    size_t a_extents[] = {2, 3, 4};
+    ssize_t a_strides[] = {0, 0, 0};
+    ssize_t a_expected_strides[] = {12, 4, 1};
+
+    _make_strides_row_major<D>(a_strides, a_extents, 3);
+    is_equal(span<ssize_t>{a_strides}, span<ssize_t>{a_expected_strides});
+
+    size_t b_extents[3] = {3, 1, 1};
+    ssize_t b_strides[3] = {0, 0, 0};
+    ssize_t b_expected_strides[3] = {1, 0, 0};
+
+    _make_strides_row_major<D>(b_strides, b_extents, 3);
+    is_equal(span<ssize_t>{b_strides}, span<ssize_t>{b_expected_strides});
+
+    size_t c_extents[] = {4, 3, 1, 1};
+    ssize_t c_strides[] = {0, 0, 0, 0};
+    ssize_t c_expected_strides[] = {3, 1, 0, 0};
+
+    _make_strides_row_major<D>(c_strides, c_extents, 4);
+    is_equal(span<ssize_t>{c_strides}, span<ssize_t>{c_expected_strides});
+
+    size_t d_extents[] = {1, 2, 3};
+    ssize_t d_strides[] = {0, 0, 0};
+    ssize_t d_expected_strides[] = {0, 3, 1};
+
+    _make_strides_row_major<D>(d_strides, d_extents, 3);
+    is_equal(span<ssize_t>{d_strides}, span<ssize_t>{d_expected_strides});
+}
+
+void test_construct_host() {
+    using layout_type = Layout;
     const layout_type a({3, 4, 5, 6});
 
     is_equal(a.rank(), 4);
@@ -143,8 +168,8 @@ template <Device device_type> void test_construct() {
     throws_exception(std::invalid_argument, layout_type({3, 4, 5, 6}, {120, 30, 6, 1, 1}, 0));
 }
 
-template <Device device_type> void test_eq() {
-    using layout_type = Layout<device_type>;
+void test_eq() {
+    using layout_type = Layout;
     const layout_type a({2, 3, 4});
     const layout_type b({2, 3, 4});
     const layout_type c({1, 2});
@@ -153,20 +178,33 @@ template <Device device_type> void test_eq() {
     not_equal(a, c);
 }
 
-template <Device device_type> void test_view() {
-    using layout_type = Layout<device_type>;
 
-    const layout_type a({2, 3, 4});
-    const auto b = a.view({2, 3, 4});
+template <Device D>
+auto make_view(const Layout &a, const std::vector<size_t> &extents) {
+    if constexpr (D == Device::CPU) {
+        return a.view(extents);
+#ifdef __CUDACC__
+    } else if constexpr (D == Device::CUDA) {
+        return make_view_cuda(a, extents);
+#endif
+    } else {
+        throw std::invalid_argument("Invalid device");
+    }
+}
+
+template<Device D>
+void test_view() {
+    const Layout a({2, 3, 4});
+    const auto b = make_view<D>(a, {2, 3, 4});
     is_equal(a, b);
 
-    const auto c = a.view({6, 4});
-    const layout_type c_expected{{6u, 4u}, {4, 1}, 0};
+    const auto c = make_view<D>(a, {6, 4});
+    const Layout c_expected{{6u, 4u}, {4, 1}, 0};
     is_equal(c, c_expected);
 
-    const layout_type d({6, 4});
-    const auto e = d.view({2, 3, 4});
-    const layout_type e_expected{{2u, 3u, 4u}, {12, 4, 1}, 0};
+    const Layout d({6, 4});
+    const auto e = make_view<D>(d, {2, 3, 4});
+    const Layout e_expected{{2u, 3u, 4u}, {12, 4, 1}, 0};
     is_equal(e, e_expected);
 
     throws_exception(std::invalid_argument, a.view({999999}));
@@ -502,39 +540,31 @@ template <Device device_type> void test_view() {
 // }
 
 #ifdef __CUDACC__
-void test_host_cuda() {
-    const auto cpu = Device::CPU;
+void test_cuda() {
     const auto cuda = Device::CUDA;
-    test_construct<cpu>();
-    test_construct<cuda>();
-    test_eq<cpu>();
-    test_eq<cuda>();
+    test_make_strides_row_major<cuda>();
+    test_view<cuda>();
 }
+#endif
 
-#else
-
-void test_host_cpp() {
+void test_cpp() {
     const auto cpu = Device::CPU;
-    test_construct<cpu>();
-    test_eq<cpu>();
     // test_iterator_traits();
-    // test_make_strides_row_major();
-    // test_eq();
-    // test_construct();
+    test_construct_host();
+    test_eq();
+    test_make_strides_row_major<cpu>();
     test_view<cpu>();
     // test_slice();
     // test_lambda_slices();
     // test_slices();
     // test_broadcast();
 }
-#endif
 
 int main(int argc, char **argv) {
+    test_cpp();
 
 #ifdef __CUDACC__
-    test_host_cuda();
-#else
-    test_host_cpp();
+    test_cuda();
 #endif
 
     std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;

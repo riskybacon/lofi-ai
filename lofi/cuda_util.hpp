@@ -1,8 +1,9 @@
 #pragma once
 #ifdef __CUDACC__
-#include <iostream>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <iostream>
+#include <memory>
 
 #define CALLABLE_ANY __host__ __device__
 #define CALLABLE_HOST __host__
@@ -76,6 +77,12 @@ struct execution_params
 
     execution_params(const dim3 &grid, const dim3 &block) : grid(grid), block(block) {}
 };
+
+template <typename T> auto make_shared_cuda(size_t n) {
+    T *ptr;
+    CUDA_CALL(cudaMalloc(&ptr, sizeof(T) * n));
+    return std::shared_ptr<T>(ptr, [](T *p) { CUDA_CALL(cudaFree(p)); });
+}
 
 #else
 
