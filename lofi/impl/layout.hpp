@@ -20,6 +20,21 @@ using std::tuple;
 using extent_type = std::vector<size_t>;
 using stride_type = std::vector<ssize_t>;
 
+CALLABLE_ANY void _assert_size_eq(const size_t new_size, const size_t size, const char *file, const int line) {
+    if (new_size != size) {
+#ifdef __CUDA_ARCH__
+        printf("[%s:%d]: Expected size=%zu, got %zu\n", file, line, size, new_size);
+        assert(false);
+#else
+        std::stringstream ss;
+        ss << "[" << file << ":" << line << "]: Expected size=" << size << ", got " << new_size;
+        throw std::invalid_argument(ss.str());
+#endif
+    }
+}
+
+#define assert_size_eq(a, b) _assert_size_eq(a, b, __FILE__, __LINE__)
+
 enum class KeepDim { True, False };
 
 CALLABLE_ANY void make_strides_row_major(ssize_t *strides, size_t *extents, const size_t n) {
@@ -43,20 +58,64 @@ CALLABLE_ANY size_t num_elements(size_t const *const extents, const size_t n) {
     return size;
 }
 
-CALLABLE_ANY void _assert_size_eq(const size_t new_size, const size_t size, const char *file, const int line) {
-    if (new_size != size) {
+CALLABLE_ANY void unravel_index(span<size_t> &out, size_t flat_idx, span<const size_t> &extents,
+                                const size_t MAX_RANK) {
+    const size_t n = extents.size();
+
+    if (out.size() > MAX_RANK) {
 #ifdef __CUDA_ARCH__
-        printf("[%s:%d]: Expected size=%zu, got %zu\n", file, line, size, new_size);
+        printf("out.size() must be <= %llu, got %llu\n", MAX_RANK, out.size());
         assert(false);
 #else
         std::stringstream ss;
-        ss << "[" << file << ":" << line << "]: Expected size=" << size << ", got " << new_size;
+        ss << "out.size() must be <= " << MAX_RANK << ", got " << out.size();
         throw std::invalid_argument(ss.str());
 #endif
     }
+
+    if (out.size() != extents.size()) {
+#ifdef __CUDA_ARCH__
+        printf("out.size() must be equal to extents.size(), got %llu and %llu\n", out.size(), n);
+        assert(false);
+#else
+        std::stringstream ss;
+        ss << "out.size() must be equal to extents.size(), got " << out.size() << " and " << n;
+        throw std::invalid_argument(ss.str());
+#endif
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        size_t stride = 1;
+        for (size_t j = i + 1; j < n; ++j) {
+            stride *= extents[j];
+        }
+        out[i] = (flat_idx / stride) % extents[i];
+    }
 }
 
-#define assert_size_eq(a, b) _assert_size_eq(a, b, __FILE__, __LINE__)
+// Broadcast two shapes
+CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a, span<const size_t> &extent_b) {
+    size_t n = extent_a.size() > extent_b.size() ? extent_a.size() : extent_b.size();
+
+    for (size_t i = 0; i < n; ++i) {
+        size_t dim_a = (i < n - extent_a.size()) ? 1 : extent_a[i - (n - extent_a.size())];
+        size_t dim_b = (i < n - extent_b.size()) ? 1 : extent_b[i - (n - extent_b.size())];
+        if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
+#ifdef __CUDA_ARCH__
+            printf("extents %llu and %llu cannot be broadcast together.\n", dim_a, dim_b);
+#else            
+            std::stringstream ss;
+            ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
+            throw std::invalid_argument("extents cannot be broadcast together.");
+#endif
+        }
+        bcast_exts[i] = dim_a > dim_b ? dim_a : dim_b;
+    }
+}
+
+CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &&extent_a, span<const size_t> &extent_b) {
+    return broadcast_extents(bcast_exts, extent_a, extent_b);
+}
 
 struct Layout {
     constexpr static size_t MAX_RANK = 5;
@@ -123,7 +182,7 @@ struct Layout {
     }
 
     CALLABLE_ANY Layout(const size_t extents[MAX_RANK], const ssize_t strides[MAX_RANK],
-                       const size_t rank, const size_t offset, const size_t size, const size_t mod)
+                       const size_t rank, const ssize_t offset, const size_t size, const size_t mod)
         : rank_(rank), offset_(offset), size_(size), mod_(mod) {
         for (size_t i = 0; i < rank; ++i) {
             extents_[i] = extents[i];
@@ -140,10 +199,11 @@ struct Layout {
     // #endif
 
     CALLABLE_ANY size_t rank() const { return rank_; }
-    CALLABLE_ANY size_t offset() const { return offset_; }
+    CALLABLE_ANY ssize_t offset() const { return offset_; }
     CALLABLE_ANY size_t size() const { return size_; }
     CALLABLE_ANY size_t mod() const { return mod_; }
 
+    CALLABLE_ANY auto extents(const size_t i) const { return extents_[i]; }
     CALLABLE_ANY auto extents() const { return span<const size_t>(extents_, rank_); }
     CALLABLE_ANY auto strides() const { return span<const ssize_t>(strides_, rank_); }
 
@@ -152,6 +212,60 @@ struct Layout {
     }
 
     bool operator!=(const Layout &other) const { return !(*this == other); }
+
+    /**
+     * Broadcast this layout to the given extents. Indexes returned by the iterator will be repeated
+     */
+    CALLABLE_ANY Layout broadcast(span<const size_t> &bcast_extents) const {
+        const size_t src_size = extents().size();
+        const size_t dst_size = bcast_extents.size();
+
+        if (dst_size < src_size) {
+#ifdef __CUDA_ARCH__
+            // printf("cannot broadast from `%llu` to `%llu`\n", extents(), bcast_extents);
+            assert(false);
+#else
+            std::stringstream ss;
+            ss << "cannot broadast from `" << extents() << "` to `" << bcast_extents << "`";
+            throw std::invalid_argument(ss.str());
+#endif
+        }
+
+        Layout layout;
+
+        size_t bcast_rank = src_size > dst_size ? src_size : dst_size;
+        span<size_t> out_extents(layout.extents_, bcast_rank);
+
+        // Check that these two extents can be broadcast throws std::invalid_argument on failure
+        broadcast_extents(out_extents, extents(), bcast_extents);
+
+        const size_t size_diff = dst_size - src_size;
+        for (size_t i = 0; i < size_diff; ++i) {
+            layout.strides_[i] = 0;
+        }
+
+        for (size_t i = 0, j = size_diff; i < src_size; ++i, ++j) {
+            layout.strides_[j] = strides_[i];
+        }
+
+        const size_t new_size = num_elements(bcast_extents.data(), bcast_extents.size());
+
+        layout.rank_ = dst_size;
+        layout.offset_ = offset_;
+        layout.size_ = new_size;
+        layout.mod_ = mod_;
+
+        return layout;
+    }
+
+    CALLABLE_HOST auto broadcast(const std::vector<size_t> &bcast_extents) const {
+        span spn{std::as_const(bcast_extents)};
+        return broadcast(spn);
+    }
+
+    CALLABLE_ANY Layout broadcast(span<const size_t> &&bcast_extents) const {
+        return broadcast(bcast_extents);
+    }
 
     CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
         if (params.size() > rank()) {
@@ -309,6 +423,78 @@ struct Layout {
         return layout;
     }
 
+    class Iterator {
+        size_t pos = 0;
+        span<const size_t> extents;
+        span<const ssize_t> strides;
+        ssize_t offset = 0;
+        size_t idxs[MAX_RANK];
+        size_t mod = 0;
+
+      public:
+        using difference_type = int;
+        using value_type = size_t;
+
+        Iterator() = default;
+
+        CALLABLE_ANY Iterator(size_t pos, span<const size_t> &&extents, span<const ssize_t> &&strides, ssize_t offset,
+                              size_t mod)
+            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, mod{mod} {
+            span<size_t> idxs_span(idxs, extents.size());
+            unravel_index(idxs_span, pos % mod, extents, MAX_RANK);
+        }
+
+        CALLABLE_ANY bool operator==(Iterator const &other) const { return pos == other.pos; }
+
+        CALLABLE_ANY bool operator!=(Iterator const &other) const { return !(*this == other); }
+
+        CALLABLE_ANY Iterator &operator++() {
+            inc();
+            return *this;
+        }
+
+        CALLABLE_ANY Iterator operator++(int) {
+            Iterator tmp = *this;
+            inc();
+            return tmp;
+        }
+
+        CALLABLE_ANY void inc() {
+            ++pos;
+            for (ssize_t i = extents.size() - 1; i >= 0; i--) {
+                size_t &idx = idxs[i];
+                const size_t next_offset = offset + strides[i];
+                const size_t rewind_offset = offset - strides[i] * (extents[i] - 1);
+                const size_t next_idx = idx + 1;
+                const size_t rewind_idx = 0;
+                const bool is_last = idx == extents[i] - 1;
+
+                idx = is_last ? rewind_idx : next_idx;
+                offset = is_last ? rewind_offset : next_offset;
+
+                if (!is_last) {
+                    break;
+                }
+
+                // if (idxs[i] < (*extents)[i] - 1) {
+                //     idxs[i]++;
+                //     offset += (*strides)[i];
+                //     break;
+                // } else {
+                //     idxs[i] = 0;
+                //     offset -= (*strides)[i] * ((*extents)[i] - 1);
+                // }
+            }
+        }
+
+        CALLABLE_ANY value_type operator*() const { return offset % mod; }
+    };
+
+    CALLABLE_ANY auto begin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
+    CALLABLE_ANY auto end() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
+
+    CALLABLE_ANY auto cbegin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
+    CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
 };
 
 std::ostream &operator<<(std::ostream &os, const Layout &t) {

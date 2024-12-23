@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 #include <lofi/impl/span.hpp>
 #include <lofi/util.hpp>
@@ -72,13 +73,16 @@ void is_equal_helper(const size_t &a, const size_t &b, const char *file, const i
 }
 
 template <typename Iterable0, typename Iterable1>
-typename std::enable_if<
-    (std::is_same<Iterable0, std::vector<typename Iterable0::value_type>>::value ||
-     std::is_same<Iterable0, span<typename Iterable0::value_type>>::value ||
-     std::is_same<Iterable0, span<const typename Iterable0::value_type>>::value) &&
-    (std::is_same<Iterable1, std::vector<typename Iterable1::value_type>>::value ||
-     std::is_same<Iterable1, span<typename Iterable1::value_type>>::value)>::type
-is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *file, const int line) {
+    requires std::ranges::range<Iterable0> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable0>> &&
+             std::ranges::range<Iterable1> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable1>>
+// typename std::enable_if<
+//     (std::is_same<Iterable0, std::vector<typename Iterable0::value_type>>::value ||
+//      std::is_same<Iterable0, span<typename Iterable0::value_type>>::value ||
+//      std::is_same<Iterable0, span<const typename Iterable0::value_type>>::value) &&
+//     (std::is_same<Iterable1, std::vector<typename Iterable1::value_type>>::value ||
+//      std::is_same<Iterable1, span<typename Iterable1::value_type>>::value ||
+//      std::is_same<Iterable1, span<const typename Iterable1::value_type>>::value)>::type
+void is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *file, const int line) {
     num_tests++;
 
     if (iterable0.size() != iterable1.size()) {

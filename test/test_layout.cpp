@@ -1,28 +1,22 @@
-// #include <iostream>
-// #include <memory>
-// #include <numeric>
-// #include <ostream>
-// #include <ranges>
-// #include <sstream>
-// #include <stdexcept>
-// #include <vector>
+#include <numeric>
+#include <ranges>
 
 #include <lofi/cuda_util.hpp>
 #include <lofi/impl/layout.hpp>
 #include <lofi/impl/span.hpp>
 #include <lofi/test_helper.hpp>
 
-// void test_iterator_traits() {
-//     // Layout::Iterator:
-//     // * needs to be default constructible.
-//     // * std::iter_difference_t<Layout::Iterator> must be valid, and
-//     // * the pre-increment operator must return a reference.
-//     // * Layout::Iterator must be a std::sentinel_for<Layout::Iterator, Layout::Iterator>
-//     // * by taking const references in  operators == and !=
-//     // * Must satisfy std::input_iterator, which requires std::iter_value_t to be valid.
-//     static_assert(std::input_or_output_iterator<Layout::Iterator>);
-//     static_assert(std::ranges::input_range<Layout>);
-// }
+void test_iterator_traits() {
+    // Layout::Iterator:
+    // * needs to be default constructible.
+    // * std::iter_difference_t<Layout::Iterator> must be valid, and
+    // * the pre-increment operator must return a reference.
+    // * Layout::Iterator must be a std::sentinel_for<Layout::Iterator, Layout::Iterator>
+    // * by taking const references in  operators == and !=
+    // * Must satisfy std::input_iterator, which requires std::iter_value_t to be valid.
+    static_assert(std::input_or_output_iterator<Layout::Iterator>);
+    static_assert(std::ranges::input_range<Layout>);
+}
 
 #ifdef __CUDACC__
 __global__ void make_strides_row_major_kernel(ssize_t *strides, size_t *extents, size_t rank) {
@@ -31,49 +25,29 @@ __global__ void make_strides_row_major_kernel(ssize_t *strides, size_t *extents,
 
 __global__ void view_kernel(Layout *dst, const Layout *src, size_t * new_extents, size_t new_rank) {
     const span<const size_t> new_extents_span(new_extents, new_rank);
-
-    auto a_view = src->view(new_extents_span);
-
-    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(dst);
-    uint8_t *view_ptr = reinterpret_cast<uint8_t *>(&a_view);
-
-    for (size_t i = 0; i < sizeof(Layout); ++i) {
-        dst_ptr[i] = view_ptr[i];
-    }
+    *dst = src->view(new_extents_span);
 }
 
 __global__ void slice_kernel(Layout *dst, const Layout *src, tuple<size_t, size_t> *params_data, size_t n_params) {
     span<const tuple<size_t, size_t>> params(params_data, n_params);
-    auto a_slice = src->slice(params);
+    *dst = src->slice(params);
+}
 
-    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(dst);
-    uint8_t *slice_ptr = reinterpret_cast<uint8_t *>(&a_slice);
+__global__ void squeeze_first_kernel(Layout *dst, const Layout *src) { *dst = src->squeeze_first(); }
 
-    for (size_t i = 0; i < sizeof(Layout); ++i) {
-        dst_ptr[i] = slice_ptr[i];
+__global__ void squeeze_kernel(Layout *dst, const Layout *src) { *dst = src->squeeze(); }
+
+__global__ void get_indices_kernel(size_t *indices, const Layout *a) {
+    size_t i = 0;
+    for (auto idx : *a) {
+        indices[i] = idx;
+        ++i;
     }
 }
 
-__global__ void squeeze_first_kernel(Layout *dst, const Layout *src) {
-    auto a_squeeze = src->squeeze_first();
-
-    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(dst);
-    uint8_t *squeeze_ptr = reinterpret_cast<uint8_t *>(&a_squeeze);
-
-    for (size_t i = 0; i < sizeof(Layout); ++i) {
-        dst_ptr[i] = squeeze_ptr[i];
-    }
-}
-
-__global__ void squeeze_kernel(Layout *dst, const Layout *src) {
-    auto a_squeeze = src->squeeze();
-
-    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(dst);
-    uint8_t *squeeze_ptr = reinterpret_cast<uint8_t *>(&a_squeeze);
-
-    for (size_t i = 0; i < sizeof(Layout); ++i) {
-        dst_ptr[i] = squeeze_ptr[i];
-    }
+__global__ void broadcast_kernel(Layout *dst, const Layout *src, size_t *bcast_extents, size_t n) {
+    span<const size_t> bcast_span{bcast_extents, n};
+    *dst = src->broadcast(bcast_span);
 }
 
 void make_strides_row_major_cuda(ssize_t strides[Layout::MAX_RANK], size_t extents[Layout::MAX_RANK], size_t rank) {
@@ -122,6 +96,27 @@ auto squeeze_cuda(const Layout &a) {
     auto d_b = make_shared_cuda<Layout>();
     auto d_a = copy_to_cuda<Layout>(&a);
     squeeze_kernel<<<1, 1>>>(d_b.get(), d_a.get());
+    CUDA_CALL(cudaDeviceSynchronize());
+    Layout b;
+    copy_to_host<Layout>(&b, d_b);
+    return b;
+}
+
+auto get_indices_cuda(const Layout &a) {
+    auto d_indices = make_shared_cuda<size_t>(a.size());
+    auto d_a = copy_to_cuda<Layout>(&a);
+    get_indices_kernel<<<1, 1>>>(d_indices.get(), d_a.get());
+    CUDA_CALL(cudaDeviceSynchronize());
+    std::vector<size_t> indices(a.size());
+    copy_to_host(indices.data(), d_indices, a.size());
+    return indices;
+}
+
+auto broadcast_cuda(const Layout &a, span<const size_t> &bcast_extents) {
+    auto d_b = make_shared_cuda<Layout>();
+    auto d_a = copy_to_cuda<Layout>(&a);
+    auto d_bcast_extents = copy_to_cuda(bcast_extents);
+    broadcast_kernel<<<1, 1>>>(d_b.get(), d_a.get(), d_bcast_extents.get(), bcast_extents.size());
     CUDA_CALL(cudaDeviceSynchronize());
     Layout b;
     copy_to_host<Layout>(&b, d_b);
@@ -279,6 +274,16 @@ Layout squeeze(const Layout &a) {
     }
 }
 
+template <Device D> std::vector<size_t> get_indices(const Layout &a) {
+    if constexpr (D == Device::CPU) {
+        return std::vector<size_t>(a.begin(), a.end());
+    } else if constexpr (D == Device::CUDA) {
+        return get_indices_cuda(a);
+    } else {
+        throw std::invalid_argument("Invalid device");
+    }
+}
+
 template<Device D>
 void test_slice() {
     Layout a({2, 3, 4});
@@ -289,7 +294,8 @@ void test_slice() {
     is_equal(a00.offset(), 0);
     is_equal(a00.extents(), std::vector<size_t>({1, 3, 4}));
     is_equal(a00.strides(), std::vector<ssize_t>({12, 4, 1}));
-    // is_equal(a00, iota(0u, a.size() / 2));
+    auto a00_indices = get_indices<D>(a00);
+    is_equal(a00_indices, iota(0u, a.size() / 2));
 
     auto a00_view = squeeze_first<D>(a00);
     is_equal(a00_view.rank(), 2);
@@ -297,7 +303,8 @@ void test_slice() {
     is_equal(a00_view.offset(), 0);
     is_equal(a00_view.extents(), std::vector<size_t>({3, 4}));
     is_equal(a00_view.strides(), std::vector<ssize_t>({4, 1}));
-    // is_equal(a00_view, iota(0u, a.size() / 2));
+    auto a00_view_indices = get_indices<D>(a00_view);
+    is_equal(a00_view_indices, iota(0u, a.size() / 2));
 
     auto a01 = make_slice<D>(a, {{1u, 2u}, {0u, 3u}, {0u, 4u}});
     is_equal(a01.rank(), 3);
@@ -305,7 +312,8 @@ void test_slice() {
     is_equal(a01.offset(), 12);
     is_equal(a01.extents(), std::vector<size_t>({1, 3, 4}));
     is_equal(a01.strides(), std::vector<ssize_t>({12, 4, 1}));
-    // is_equal(a01, iota(a.size() / 2, a.size()));
+    auto a01_indices = get_indices<D>(a01);
+    is_equal(a01_indices, iota(a.size() / 2, a.size()));
 
     auto a01_view = squeeze_first<D>(a01);
 
@@ -314,7 +322,8 @@ void test_slice() {
     is_equal(a01_view.offset(), 12);
     is_equal(a01_view.extents(), std::vector<size_t>({3, 4}));
     is_equal(a01_view.strides(), std::vector<ssize_t>({4, 1}));
-    // is_equal(a01_view, iota(a.size() / 2, a.size()));
+    auto a01_view_indices = get_indices<D>(a01_view);
+    is_equal(a01_view_indices, iota(a.size() / 2, a.size()));
 
     Layout b({10, 2, 3});
 
@@ -324,14 +333,15 @@ void test_slice() {
     is_equal(b10.offset(), 0);
     is_equal(b10.extents(), std::vector<size_t>({10, 1, 3}));
     is_equal(b10.strides(), std::vector<ssize_t>({6, 3, 1}));
-    // std::vector<size_t> expected_indexes_b10(30);
-    // for (size_t i = 0; i < 10; ++i) {
-    //     for (size_t j = 0; j < 3; ++j) {
-    //         expected_indexes_b10[i * 3 + j] = i * 6 + j;
-    //     }
-    // }
+    std::vector<size_t> expected_indexes_b10(30);
+    for (size_t i = 0; i < 10; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            expected_indexes_b10[i * 3 + j] = i * 6 + j;
+        }
+    }
 
-    // is_equal(b10, expected_indexes_b10);
+    auto b10_indices = get_indices<D>(b10);
+    is_equal(b10_indices, expected_indexes_b10);
 
     auto b10_view = squeeze<D>(b10);
     is_equal(b10_view.rank(), 2);
@@ -339,7 +349,8 @@ void test_slice() {
     is_equal(b10_view.offset(), 0);
     is_equal(b10_view.extents(), std::vector<size_t>({10, 3}));
     is_equal(b10_view.strides(), std::vector<ssize_t>({6, 1}));
-    // is_equal(b10_view, expected_indexes_b10);
+    auto b10_view_indices = get_indices<D>(b10_view);
+    is_equal(b10_view_indices, expected_indexes_b10);
 
     auto b11 = make_slice<D>(b, {{0u, 10u}, {1u, 2u}, {0u, 3u}});
     is_equal(b11.rank(), 3);
@@ -347,14 +358,15 @@ void test_slice() {
     is_equal(b11.offset(), 3);
     is_equal(b11.extents(), std::vector<size_t>({10, 1, 3}));
     is_equal(b11.strides(), std::vector<ssize_t>({6, 3, 1}));
-    // std::vector<size_t> expected_indexes_b11(30);
-    // for (size_t i = 0; i < 10; ++i) {
-    //     for (size_t j = 0; j < 3; ++j) {
-    //         expected_indexes_b11[i * 3 + j] = 3 + i * 6 + j;
-    //     }
-    // }
+    std::vector<size_t> expected_indexes_b11(30);
+    for (size_t i = 0; i < 10; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            expected_indexes_b11[i * 3 + j] = 3 + i * 6 + j;
+        }
+    }
 
-    // is_equal(b11, expected_indexes_b11);
+    auto b11_indices = get_indices<D>(b11);
+    is_equal(b11_indices, expected_indexes_b11);
 
     auto b11_view = squeeze<D>(b11);
     is_equal(b11_view.rank(), 2);
@@ -362,7 +374,8 @@ void test_slice() {
     is_equal(b11_view.offset(), 3);
     is_equal(b11_view.extents(), std::vector<size_t>({10, 3}));
     is_equal(b11_view.strides(), std::vector<ssize_t>({6, 1}));
-    // is_equal(b11_view, expected_indexes_b11);
+    auto b11_view_indices = get_indices<D>(b11_view);
+    is_equal(b11_view_indices, expected_indexes_b11);
 
     auto b20 = make_slice<D>(b, {{0u, 10u}, {0u, 2u}, {0u, 1u}});
     is_equal(b20.rank(), 3);
@@ -370,14 +383,15 @@ void test_slice() {
     is_equal(b20.offset(), 0);
     is_equal(b20.extents(), std::vector<size_t>({10, 2, 1}));
     is_equal(b20.strides(), std::vector<ssize_t>({6, 3, 1}));
-    // std::vector<size_t> expected_indexes_b20;
-    // for (size_t i = 0; i < 10; ++i) {
-    //     for (size_t j = 0; j < 2; ++j) {
-    //         expected_indexes_b20.push_back(i * 6 + j * 3);
-    //     }
-    // }
+    std::vector<size_t> expected_indexes_b20;
+    for (size_t i = 0; i < 10; ++i) {
+        for (size_t j = 0; j < 2; ++j) {
+            expected_indexes_b20.push_back(i * 6 + j * 3);
+        }
+    }
 
-    // is_equal(b20, expected_indexes_b20);
+    auto b20_indices = get_indices<D>(b20);
+    is_equal(b20_indices, expected_indexes_b20);
 
     // auto b20_view = b20.squeeze({2});
     // is_equal(b20_view.rank(), 2);
@@ -394,12 +408,15 @@ void test_slice() {
     is_equal(b21.extents(), std::vector<size_t>({10, 2, 1}));
     is_equal(b21.strides(), std::vector<ssize_t>({6, 3, 1}));
 
-    // std::vector<size_t> expected_indexes_b21; // (30);
-    // for (size_t i = 0; i < 10; ++i) {
-    //     for (size_t j = 0; j < 2; ++j) {
-    //         expected_indexes_b21.push_back(i * 6 + j * 3 + 1);
-    //     }
-    // }
+    std::vector<size_t> expected_indexes_b21; // (30);
+    for (size_t i = 0; i < 10; ++i) {
+        for (size_t j = 0; j < 2; ++j) {
+            expected_indexes_b21.push_back(i * 6 + j * 3 + 1);
+        }
+    }
+
+    auto b21_indices = get_indices<D>(b21);
+    is_equal(b21_indices, expected_indexes_b21);
 
     // auto b21_view = b21.squeeze({2});
     // is_equal(b21_view.rank(), 2);
@@ -416,17 +433,19 @@ void test_slice() {
     is_equal(b22.extents(), std::vector<size_t>({6, 2, 2}));
     is_equal(b22.strides(), std::vector<ssize_t>({6, 3, 1}));
 
-    // std::vector<size_t> expected_indexes_b22;
+    std::vector<size_t> expected_indexes_b22;
 
-    // size_t b22_idx = 25;
-    // for (size_t i = 0; i < 12; i++) {
-    //     for (size_t j = 0; j < 2; j++) {
-    //         expected_indexes_b22.push_back(b22_idx);
-    //         b22_idx += 1;
-    //     }
-    //     b22_idx += 1;
-    // }
-    // is_equal(b22, expected_indexes_b22);
+    size_t b22_idx = 25;
+    for (size_t i = 0; i < 12; i++) {
+        for (size_t j = 0; j < 2; j++) {
+            expected_indexes_b22.push_back(b22_idx);
+            b22_idx += 1;
+        }
+        b22_idx += 1;
+    }
+
+    auto b22_indices = get_indices<D>(b22);
+    is_equal(b22_indices, expected_indexes_b22);
 
     auto b23_view = squeeze_first<D>(make_slice<D>(b, {{1u, 2u}}));
     is_equal(b23_view.rank(), 2);
@@ -434,7 +453,8 @@ void test_slice() {
     is_equal(b23_view.offset(), 6);
     is_equal(b23_view.extents(), std::vector<size_t>({2, 3}));
     is_equal(b23_view.strides(), std::vector<ssize_t>({3, 1}));
-    // is_equal(b23_view, iota(6u, 6u * 2u));
+    auto b23_view_indices = get_indices<D>(b23_view);
+    is_equal(b23_view_indices, iota(6u, 6u * 2u));
 
     throws_exception(std::invalid_argument, b.slice({{0u, 10u}, {0u, 2u}, {0u, 1u}, {0u, 1u}}));
 }
@@ -493,134 +513,172 @@ void test_slice() {
 //     }
 // }
 
-// void test_broadcast() {
-//     Layout a({1});
-//     auto ab = a.broadcast({10});
-//     std::vector<size_t> expected;
-//     expected.resize(10);
-//     std::fill(std::begin(expected), std::end(expected), 0);
-//     is_equal(ab.rank(), 1);
-//     is_equal(ab.size(), 10);
-//     is_equal(ab.extents(), std::vector<size_t>({10}));
-//     is_equal(ab.strides(), std::vector<ssize_t>({0}));
-//     is_equal(ab.mod(), 1);
-//     is_equal(ab, expected);
+template <Device D>
+Layout broadcast(const Layout &a, span<const size_t> &bcast_extents) {
+    if constexpr (D == Device::CPU) {
+        return a.broadcast(bcast_extents);
+    } else if constexpr (D == Device::CUDA) {
+        return broadcast_cuda(a, bcast_extents);
+    } else {
+        throw std::invalid_argument("Invalid device");
+    }
+}
 
-//     auto ac = a.broadcast({10, 1});
-//     is_equal(ac.rank(), 2);
-//     is_equal(ac.size(), 10);
-//     is_equal(ac.extents(), std::vector<size_t>({10, 1}));
-//     is_equal(ac.strides(), std::vector<ssize_t>({0, 0}));
-//     is_equal(ac.mod(), 1);
-//     is_equal(ac, expected);
+template <Device D>
+Layout broadcast(const Layout &a, const std::vector<size_t> &bcast_extents) {
+    span bcast_span{std::as_const(bcast_extents)};
+    return broadcast<D>(a, bcast_span);
+}
 
-//     Layout b({3});
-//     auto bb = b.broadcast({4, 3});
-//     is_equal(bb.rank(), 2);
-//     is_equal(bb.size(), 12);
-//     is_equal(bb.extents(), std::vector<size_t>({4, 3}));
-//     is_equal(bb.strides(), std::vector<ssize_t>({0, 1}));
-//     is_equal(bb.mod(), 3);
+template <Device D>
+Layout broadcast(const Layout &a, span<const size_t> &&bcast_extents) {
+    return broadcast<D>(a, bcast_extents);
+}
 
-//     expected.clear();
-//     for (size_t i = 0; i < bb.extents(0); ++i) {
-//         for (size_t j = 0; j < bb.extents(1); ++j) {
-//             expected.push_back(j);
-//         }
-//     }
+template<Device D>
+void test_broadcast() {
+    Layout a({1});
+    auto ab = broadcast<D>(a, {10});
+    std::vector<size_t> expected;
+    expected.resize(10);
+    std::fill(std::begin(expected), std::end(expected), 0);
+    is_equal(ab.rank(), 1);
+    is_equal(ab.size(), 10);
+    is_equal(ab.extents(), std::vector<size_t>({10}));
+    is_equal(ab.strides(), std::vector<ssize_t>({0}));
+    is_equal(ab.mod(), 1);
+    auto ab_indices = get_indices<D>(ab);
+    is_equal(ab_indices, expected);
 
-//     is_equal(bb, expected);
+    auto ac = broadcast<D>(a, {10, 1});
+    is_equal(ac.rank(), 2);
+    is_equal(ac.size(), 10);
+    is_equal(ac.extents(), std::vector<size_t>({10, 1}));
+    is_equal(ac.strides(), std::vector<ssize_t>({0, 0}));
+    is_equal(ac.mod(), 1);
 
-//     Layout c({3, 1, 1});
-//     auto cb = c.broadcast({3, 4, 5});
-//     is_equal(cb.rank(), 3);
-//     is_equal(cb.size(), 3 * 4 * 5);
-//     is_equal(cb.extents(), std::vector<size_t>({3, 4, 5}));
-//     is_equal(cb.strides(), std::vector<ssize_t>({1, 0, 0}));
-//     is_equal(cb.mod(), 3);
+    auto ac_indices = get_indices<D>(ac);
+    is_equal(ac_indices, expected);
 
-//     expected.clear();
-//     for (size_t i = 0; i < cb.extents(0); ++i) {
-//         for (size_t j = 0; j < cb.extents(1); ++j) {
-//             for (size_t k = 0; k < cb.extents(2); ++k) {
-//                 expected.push_back(i);
-//             }
-//         }
-//     }
+    Layout b({3});
+    auto bb = broadcast<D>(b, {4, 3});
+    is_equal(bb.rank(), 2);
+    is_equal(bb.size(), 12);
+    is_equal(bb.extents(), std::vector<size_t>({4, 3}));
+    is_equal(bb.strides(), std::vector<ssize_t>({0, 1}));
+    is_equal(bb.mod(), 3);
 
-//     is_equal(cb, expected);
+    expected.clear();
+    for (size_t i = 0; i < bb.extents(0); ++i) {
+        for (size_t j = 0; j < bb.extents(1); ++j) {
+            expected.push_back(j);
+        }
+    }
 
-//     Layout d({3, 4, 5});
-//     throws_exception(std::invalid_argument, d.broadcast({4, 5}));
-//     throws_exception(std::invalid_argument, d.broadcast({12, 5}));
-//     throws_exception(std::invalid_argument, d.broadcast({3, 4, 5, 6}));
-//     throws_exception(std::invalid_argument, d.broadcast({3, 4, 5, 1}));
+    auto bb_indices = get_indices<D>(bb);
+    is_equal(bb_indices, expected);
 
-//     auto db = d.broadcast({1, 3, 4, 5});
-//     is_equal(db.rank(), 4);
-//     is_equal(db.size(), 3 * 4 * 5);
-//     is_equal(db.extents(), std::vector<size_t>({1, 3, 4, 5}));
-//     is_equal(db.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-//     is_equal(db.mod(), 3 * 4 * 5);
+    Layout c({3, 1, 1});
+    auto cb = broadcast<D>(c, {3, 4, 5});
+    is_equal(cb.rank(), 3);
+    is_equal(cb.size(), 3 * 4 * 5);
+    is_equal(cb.extents(), std::vector<size_t>({3, 4, 5}));
+    is_equal(cb.strides(), std::vector<ssize_t>({1, 0, 0}));
+    is_equal(cb.mod(), 3);
 
-//     expected.clear();
-//     for (size_t i = 0; i < db.extents(0); ++i) {
-//         size_t idx = 0;
-//         for (size_t j = 0; j < db.extents(1); ++j) {
-//             for (size_t k = 0; k < db.extents(2); ++k) {
-//                 for (size_t l = 0; l < db.extents(3); ++l) {
-//                     expected.push_back(idx);
-//                     idx++;
-//                 }
-//             }
-//         }
-//     }
+    expected.clear();
+    for (size_t i = 0; i < cb.extents(0); ++i) {
+        for (size_t j = 0; j < cb.extents(1); ++j) {
+            for (size_t k = 0; k < cb.extents(2); ++k) {
+                expected.push_back(i);
+            }
+        }
+    }
 
-//     is_equal(db, expected);
+    auto cb_indices = get_indices<D>(cb);
+    is_equal(cb_indices, expected);
+    
+    Layout d({3, 4, 5});
 
-//     auto dc = d.broadcast({2, 3, 4, 5});
-//     is_equal(dc.rank(), 4);
-//     is_equal(dc.size(), 2 * 3 * 4 * 5);
-//     is_equal(dc.extents(), std::vector<size_t>({2, 3, 4, 5}));
-//     is_equal(dc.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-//     is_equal(dc.mod(), 3 * 4 * 5);
+    if constexpr (D == Device::CPU) {
+        throws_exception(std::invalid_argument, broadcast<D>(d, {4, 5}));
+        throws_exception(std::invalid_argument, broadcast<D>(d, {12, 5}));
+        throws_exception(std::invalid_argument, broadcast<D>(d, {3, 4, 5, 6}));
+        throws_exception(std::invalid_argument, broadcast<D>(d, {3, 4, 5, 1}));
+    } else if constexpr (D == Device::CUDA) {
+        // broadcast<D>(d, {4, 5});  TODO - this causes a crash, instead need to throw an exception
+    }
 
-//     expected.clear();
-//     for (size_t i = 0; i < dc.extents(0); ++i) {
-//         size_t idx = 0;
-//         for (size_t j = 0; j < dc.extents(1); ++j) {
-//             for (size_t k = 0; k < dc.extents(2); ++k) {
-//                 for (size_t l = 0; l < dc.extents(3); ++l) {
-//                     expected.push_back(idx);
-//                     idx++;
-//                 }
-//             }
-//         }
-//     }
+    auto db = broadcast<D>(d, {1, 3, 4, 5});
+    is_equal(db.rank(), 4);
+    is_equal(db.size(), 3 * 4 * 5);
+    is_equal(db.extents(), std::vector<size_t>({1, 3, 4, 5}));
+    is_equal(db.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
+    is_equal(db.mod(), 3 * 4 * 5);
 
-//     is_equal(dc, expected);
+    expected.clear();
+    for (size_t i = 0; i < db.extents(0); ++i) {
+        size_t idx = 0;
+        for (size_t j = 0; j < db.extents(1); ++j) {
+            for (size_t k = 0; k < db.extents(2); ++k) {
+                for (size_t l = 0; l < db.extents(3); ++l) {
+                    expected.push_back(idx);
+                    idx++;
+                }
+            }
+        }
+    }
 
-//     auto dd = d.broadcast(d.extents());
-//     is_equal(dd.rank(), d.rank());
-//     is_equal(dd.size(), d.size());
-//     is_equal(dd.extents(), d.extents());
-//     is_equal(dd.strides(), d.strides());
-//     is_equal(dd.mod(), d.mod());
-//     is_equal(dd, d);
-// }
+    auto db_indices = get_indices<D>(db);
+    is_equal(db_indices, expected);
+
+    auto dc = broadcast<D>(d, {2, 3, 4, 5});
+    is_equal(dc.rank(), 4);
+    is_equal(dc.size(), 2 * 3 * 4 * 5);
+    is_equal(dc.extents(), std::vector<size_t>({2, 3, 4, 5}));
+    is_equal(dc.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
+    is_equal(dc.mod(), 3 * 4 * 5);
+
+    expected.clear();
+    for (size_t i = 0; i < dc.extents(0); ++i) {
+        size_t idx = 0;
+        for (size_t j = 0; j < dc.extents(1); ++j) {
+            for (size_t k = 0; k < dc.extents(2); ++k) {
+                for (size_t l = 0; l < dc.extents(3); ++l) {
+                    expected.push_back(idx);
+                    idx++;
+                }
+            }
+        }
+    }
+
+    auto dc_indices = get_indices<D>(dc);
+    is_equal(dc_indices, expected);
+
+    auto dd = broadcast<D>(d, d.extents());
+    is_equal(dd.rank(), d.rank());
+    is_equal(dd.size(), d.size());
+    is_equal(dd.extents(), d.extents());
+    is_equal(dd.strides(), d.strides());
+    is_equal(dd.mod(), d.mod());
+    auto dd_indices = get_indices<D>(dd);
+    is_equal(dd_indices, d);
+}
 
 #ifdef __CUDACC__
 void test_cuda() {
     const auto cuda = Device::CUDA;
+    test_iterator_traits();
     test_make_strides_row_major<cuda>();
     test_view<cuda>();
     test_slice<cuda>();
+    test_broadcast<cuda>();
 }
 #endif
 
 void test_cpp() {
     const auto cpu = Device::CPU;
-    // test_iterator_traits();
+    test_iterator_traits();
     test_construct_host();
     test_eq();
     test_make_strides_row_major<cpu>();
@@ -628,7 +686,7 @@ void test_cpp() {
     test_slice<cpu>();
     // test_lambda_slices();
     // test_slices();
-    // test_broadcast();
+    test_broadcast<cpu>();
 }
 
 int main(int argc, char **argv) {

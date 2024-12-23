@@ -25,6 +25,12 @@ template <typename T> CALLABLE_HOST std::vector<T> read_numpy_array(const std::s
     return data;
 }
 
+CALLABLE_HOST auto iota(size_t start, size_t stop) {
+    std::vector<size_t> v(stop - start);
+    std::iota(v.begin(), v.end(), start);
+    return v;
+}
+
 template <typename T> CALLABLE_HOST std::ostream &operator<<(std::ostream &out, const std::vector<T> &vec) {
     out << "[";
     for (size_t i = 0; i < vec.size(); i++) {
