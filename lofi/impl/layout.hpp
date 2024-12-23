@@ -9,6 +9,14 @@
 #include <lofi/impl/span.hpp>
 #include <lofi/util.hpp>
 
+#ifdef __CUDACC__
+#include <cuda/std/tuple>
+using cuda::std::tuple;
+#else
+#include <tuple>
+using std::tuple;
+#endif
+
 using extent_type = std::vector<size_t>;
 using stride_type = std::vector<ssize_t>;
 
@@ -145,33 +153,68 @@ struct Layout {
 
     bool operator!=(const Layout &other) const { return !(*this == other); }
 
-    // CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
-    //     const size_t cur_rank = rank();
-    //     const size_t new_rank = extents_vec.size();
+    CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
+        if (params.size() > rank()) {
+#ifdef __CUDA_ARCH__
+            printf("too many parameters for tensor of rank %llu\n", rank());
+            assert(false);
+#else
+            std::stringstream ss;
+            ss << "too many parameters for tensor of rank " << rank();
+            throw std::invalid_argument(ss.str());
+#endif
+        }
 
-    //     size_t extents[MAX_RANK];
-    //     ssize_t strides[MAX_RANK];
+        Layout layout;
 
-    //     for (size_t i = 0; i < new_rank; ++i) {
-    //         extents[i] = extents_vec[i];
-    //     }
+        for (size_t i = 0; i < rank(); ++i) {
+            layout.extents_[i] = extents_[i];
+            layout.strides_[i] = strides_[i];
+        }
 
-    //     const size_t new_size = num_elements(extents, new_rank);
-    //     assert_size_eq(new_size, size());
+        for (size_t i = rank(); i < MAX_RANK; ++i) {
+            layout.extents_[i] = 0;
+            layout.strides_[i] = 0;
+        }
 
-    //     const size_t src_offset = cur_rank > new_rank ? cur_rank - new_rank : 0;
-    //     const size_t dst_offset = cur_rank > new_rank ? 0 : new_rank - cur_rank;
+        ssize_t new_offset = offset_;
 
-    //     for (size_t i = src_offset, j = dst_offset; i < cur_rank; ++i, ++j) {
-    //         strides[j] = strides_[i];
-    //     }
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto [start, stop] = params[i];
+            if (stop < start) {
+#ifdef __CUDA_ARCH__
+                printf("slice: stop index is less than start index, start=%llu, stop=%llu\n", start, stop);
+                assert(false);
+#else
+                std::stringstream ss;
+                ss << "slice: stop index is less than start index, start=" << start << ", stop=" << stop;
+                throw std::invalid_argument(ss.str());
+#endif
+            }
 
-    //     for (size_t i = dst_offset; i > 0; --i) {
-    //         strides[i - 1] = strides[i] * extents[i];
-    //     }
+            layout.extents_[i] = stop - start;
+            new_offset += start * layout.strides_[i];
+        }
 
-    //     return Layout{extents, strides, new_rank, offset(), new_size, mod()};
-    // }
+        for (size_t i = params.size(); i < MAX_RANK; ++i) {
+            layout.extents_[i] = extents_[i];
+            layout.strides_[i] = strides_[i];
+        }
+
+        const size_t new_size = num_elements(layout.extents_, rank());
+
+        layout.rank_ = rank();
+        layout.offset_ = new_offset;
+        layout.size_ = new_size;
+        layout.mod_ = mod_;
+
+        return layout;
+    }
+
+    CALLABLE_HOST auto slice(const std::vector<tuple<size_t, size_t>> &params) const {
+        span spn{std::as_const(params)};
+        return slice(spn);
+    }
 
     CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
         const size_t cur_rank = rank();
@@ -204,6 +247,68 @@ struct Layout {
     CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
         return view(span<const size_t>(extents_vec));
     }
+
+    /**
+     * @brief squeeze the tensor extents by removing extent 0 if it is one.
+     */
+    CALLABLE_ANY Layout squeeze_first() const {
+        if (rank() == 0) {
+#ifdef __CUDA_ARCH__
+            printf("cannot squeeze first axis of a scalar tensor\n");
+            assert(false);
+#else
+            throw std::invalid_argument("cannot squeeze first axis of a scalar tensor");
+#endif
+        }
+
+        Layout layout;
+        layout.rank_ = rank();
+        layout.offset_ = offset();
+        layout.size_ = size();
+        layout.mod_ = mod();
+
+        size_t extent_offset = 0;
+        if (extents_[0] == 1) {
+            layout.rank_ -= 1;
+            extent_offset = 1;
+        }
+
+        for (size_t i = extent_offset; i < rank(); ++i) {
+            layout.extents_[i - extent_offset] = extents_[i];
+            layout.strides_[i - extent_offset] = strides_[i];
+        }
+
+        return layout;
+    }
+
+    CALLABLE_ANY Layout squeeze() const {
+        Layout layout;
+
+        size_t size = 1;
+
+        size_t dst = 0;
+        for (size_t src = 0; src < rank(); ++src) {
+            if (extents_[src] != 1) {
+                layout.extents_[dst] = extents_[src];
+                layout.strides_[dst] = strides_[src];
+                size *= extents_[src];
+                dst++;
+            }
+        }
+
+        layout.rank_ = dst;
+        layout.offset_ = offset();
+        layout.size_ = size;
+        layout.mod_ = mod();
+
+        for (size_t i = dst; i < MAX_RANK; ++i) {
+            layout.extents_[i] = 0;
+            layout.strides_[i] = 0;
+        }
+
+        return layout;
+    }
+
 };
 
 std::ostream &operator<<(std::ostream &os, const Layout &t) {
@@ -283,26 +388,26 @@ std::vector<size_t> unravel_index(size_t flat_idx, const std::vector<size_t> &ex
 // }
 
 
-CALLABLE_ANY void make_strides_row_major(ssize_t * strides, size_t *extents, const size_t n) {
-    size_t next_stride = 1;
-    for (size_t j = 0; j < n; ++j) {
-        const size_t i = n - 1 - j;
-        if (extents[i] == 1) {
-            strides[i] = 0;
-        } else {
-            strides[i] = next_stride;
-            next_stride *= extents[i];
-        }
-    }
-}
+// CALLABLE_ANY void make_strides_row_major(ssize_t * strides, size_t *extents, const size_t n) {
+//     size_t next_stride = 1;
+//     for (size_t j = 0; j < n; ++j) {
+//         const size_t i = n - 1 - j;
+//         if (extents[i] == 1) {
+//             strides[i] = 0;
+//         } else {
+//             strides[i] = next_stride;
+//             next_stride *= extents[i];
+//         }
+//     }
+// }
 
-CALLABLE_ANY size_t num_elements(size_t const * const extents, const size_t n) {
-    size_t size = 1;
-    for (size_t i = 0; i < n; ++i) {
-        size *= extents[i];
-    }
-    return size;
-}
+// CALLABLE_ANY size_t num_elements(size_t const * const extents, const size_t n) {
+//     size_t size = 1;
+//     for (size_t i = 0; i < n; ++i) {
+//         size *= extents[i];
+//     }
+//     return size;
+// }
 
 
 class Layout {
@@ -340,10 +445,9 @@ class Layout {
         mod_ = size_;
     }
 
-    CALLABLE_ANY size_t rank() const { return rank_; }
-    CALLABLE_ANY size_t size() const { return size_; }
+    // CALLABLE_ANY size_t rank() const { return rank_; }
+    // CALLABLE_ANY size_t size() const { return size_; }
 
-#if 0
     Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset) {
         if (extents.size() > MAX_RANK) {
             std::stringstream ss;
@@ -393,7 +497,6 @@ class Layout {
         size_ = num_elements(extents_, extents.size());
         mod_ = size_;
     }
-#endif
 };
 
 #if 0
@@ -519,17 +622,6 @@ class Layout {
         return Layout{extents, strides, offset(), num_elements(extents), mod()};
     }
 
-    Layout squeeze_first() const {
-        if (rank() == 0) {
-            throw std::invalid_argument("cannot squeeze first axis of a scalar tensor");
-        }
-
-        if (extents(0) == 1) {
-            
-            throw std::invalid_argument("cannot squeeze first axis of a tensor with extent != 1");
-
-
-    }
     Layout squeeze() const {
         std::vector<size_t> sq_extents;
         std::vector<ssize_t> sq_strides;
