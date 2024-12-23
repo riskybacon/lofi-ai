@@ -393,14 +393,6 @@ void test_slice() {
     auto b20_indices = get_indices<D>(b20);
     is_equal(b20_indices, expected_indexes_b20);
 
-    // auto b20_view = b20.squeeze({2});
-    // is_equal(b20_view.rank(), 2);
-    // is_equal(b20_view.size(), 10 * 2);
-    // is_equal(b20_view.offset(), 0);
-    // is_equal(b20_view.extents(), std::vector<size_t>({10, 2}));
-    // is_equal(b20_view.strides(), std::vector<ssize_t>({6, 3}));
-    // is_equal(b20_view, expected_indexes_b20);
-
     auto b21 = make_slice<D>(b, {{0u, 10u}, {0u, 2u}, {1u, 2u}});
     is_equal(b21.rank(), 3);
     is_equal(b21.size(), 10 * 2);
@@ -417,14 +409,6 @@ void test_slice() {
 
     auto b21_indices = get_indices<D>(b21);
     is_equal(b21_indices, expected_indexes_b21);
-
-    // auto b21_view = b21.squeeze({2});
-    // is_equal(b21_view.rank(), 2);
-    // is_equal(b21_view.size(), 10 * 2);
-    // is_equal(b21_view.offset(), 1);
-    // is_equal(b21_view.extents(), std::vector<size_t>({10, 2}));
-    // is_equal(b21_view.strides(), std::vector<ssize_t>({6, 3}));
-    // is_equal(b21_view, expected_indexes_b21);
 
     auto b22 = make_slice<D>(b, {{4u, 10u}, {0u, 2u}, {1u, 3u}});
     is_equal(b22.rank(), 3);
@@ -458,60 +442,6 @@ void test_slice() {
 
     throws_exception(std::invalid_argument, b.slice({{0u, 10u}, {0u, 2u}, {0u, 1u}, {0u, 1u}}));
 }
-
-// void test_lambda_slices() {
-//     // Inside of the slices() method, there is a lambda. That lambda
-//     // needs to capture the layout correctly, and if captured incorrectly,
-//     // it will refer to a layout that is no longer valid.
-//     //
-//     // This test makes sure that if slices receives an rvalue for *this,
-//     // that layout is captured.
-//     Layout f({3, 4, 5});
-//     std::vector<size_t> f_expected_idxs(std::begin(f), std::end(f));
-
-//     std::vector<size_t> f_idxs;
-//     for (const auto f_outer : f.slices(0)) {
-//         for (const auto f_inner : f_outer.slices(0)) {
-//             for (const auto f_i : f_inner) {
-//                 f_idxs.push_back(f_i);
-//             }
-//         }
-//     }
-
-//     is_equal(f_idxs, f_expected_idxs);
-// }
-
-// void test_slices() {
-//     Layout a({3, 1, 1});
-
-//     for (auto [expected_offset, a_outer] : zip(iota(0u, a.extents(0)), a.slices(0))) {
-//         is_equal(a_outer.rank(), 2);
-//         is_equal(a_outer.size(), 1);
-//         is_equal(a_outer.offset(), expected_offset);
-//         is_equal(a_outer.extents(), std::vector<size_t>({1, 1}));
-//         is_equal(a_outer.strides(), std::vector<ssize_t>({0, 0}));
-
-//         for (const auto a_inner : a_outer.slices(0)) {
-//             is_equal(a_inner.rank(), 1);
-//             is_equal(a_inner.size(), 1);
-//             is_equal(a_inner.offset(), expected_offset);
-//             is_equal(a_inner.extents(), std::vector<size_t>({1}));
-//             is_equal(a_inner.strides(), std::vector<ssize_t>({0}));
-
-//             for (const auto a_i : a_inner) {
-//                 is_equal(a_i, expected_offset);
-//             }
-//         }
-//     }
-
-//     for (auto [expected_offset, a_outer] : zip(iota(0u, a.extents(0)), a.slices(0, KeepDim::True))) {
-//         is_equal(a_outer.rank(), 3);
-//         is_equal(a_outer.size(), 1);
-//         is_equal(a_outer.offset(), expected_offset);
-//         is_equal(a_outer.extents(), std::vector<size_t>({1, 1, 1}));
-//         is_equal(a_outer.strides(), std::vector<ssize_t>({1, 0, 0}));
-//     }
-// }
 
 template <Device D>
 Layout broadcast(const Layout &a, span<const size_t> &bcast_extents) {
@@ -684,8 +614,6 @@ void test_cpp() {
     test_make_strides_row_major<cpu>();
     test_view<cpu>();
     test_slice<cpu>();
-    // test_lambda_slices();
-    // test_slices();
     test_broadcast<cpu>();
 }
 
