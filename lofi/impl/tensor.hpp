@@ -211,10 +211,15 @@ template <typename T, Device device_type> class Tensor {
   public:
     CALLABLE_ANY Tensor() {};
 
-    CALLABLE_HOST Tensor(const extent_type &extents) : ctx_(extents) {}
-
+    CALLABLE_HOST Tensor(const std::vector<size_t> &extents) : ctx_(extents) {}
+  
     // Tensor(const shape_type &shape, const std::string &label) : ctx_(std::make_shared<context_type>(shape, label)) {}
     // Tensor(context_ptr_type &&ctx) : ctx_(ctx) {}
+
+    CALLABLE_HOST static Tensor empty_like(const Tensor &t) { 
+      std::vector<size_t> extents(t.extents().begin(), t.extents().end());
+      return Tensor(extents); 
+    }
 
     CALLABLE_ANY size_t rank() const { return ctx_.rank(); }
     CALLABLE_ANY size_t size() const { return ctx_.size(); }

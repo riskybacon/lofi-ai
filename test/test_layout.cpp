@@ -58,7 +58,7 @@ void make_strides_row_major_cuda(ssize_t strides[Layout::MAX_RANK], size_t exten
     copy_to_host(strides, d_strides, rank);
 }
 
-auto make_view_cuda(const Layout &a, const Layout& b_expected) {
+Layout make_view_cuda(const Layout &a, const Layout& b_expected) {
     auto d_b = make_shared_cuda<Layout>();
     auto d_a = copy_to_cuda<Layout>(&a);
     auto d_extents = copy_to_cuda(b_expected.extents());

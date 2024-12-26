@@ -1,9 +1,11 @@
 #pragma once
 #include <fstream>
-#include <lofi/cuda_util.hpp>
-#include <lofi/impl/span.hpp>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
+
+#include <lofi/cuda_util.hpp>
+#include <lofi/impl/span.hpp>
 
 template <typename T> CALLABLE_HOST std::vector<T> read_numpy_array(const std::string &filename) {
     std::ifstream file(filename, std::ios::binary);

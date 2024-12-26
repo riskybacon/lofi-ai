@@ -187,59 +187,27 @@ void test_host_cuda() {
 }
 #endif
 
-#include <array>
-#include <span>
+// #include <array>
+// #include <span>
 
-#ifdef __CUDA_ARCH__
-CALLABLE_DEVICE void _assert_size_le(size_t a, size_t b, const char *file, int line) {
-    if (a > b) {
-        printf("%s:%d: %zu is not less than or equal to %zu\n", file, line, a, b);
-        assert(false);
-    }
-}
-#else
-CALLABLE_HOST void _assert_size_le(size_t a, size_t b, const char *file, int line) {
-    if (a > b) {
-        std::stringstream ss;
-        ss << file << ":" << line << ": " << a << " is not less than or equal to " << b << std::endl;
-        std::abort();
-    }
-}
-#endif
+// #ifdef __CUDA_ARCH__
+// CALLABLE_DEVICE void _assert_size_le(size_t a, size_t b, const char *file, int line) {
+//     if (a > b) {
+//         printf("%s:%d: %zu is not less than or equal to %zu\n", file, line, a, b);
+//         assert(false);
+//     }
+// }
+// #else
+// CALLABLE_HOST void _assert_size_le(size_t a, size_t b, const char *file, int line) {
+//     if (a > b) {
+//         std::stringstream ss;
+//         ss << file << ":" << line << ": " << a << " is not less than or equal to " << b << std::endl;
+//         std::abort();
+//     }
+// }
+// #endif
 
-#define assert_size_le(a, b) _assert_size_le(a, b, __FILE__, __LINE__)
-
-template <typename T>
-    requires std::integral<T>
-CALLABLE_HOST void copy(size_t *dst, const std::initializer_list<T> &src, size_t MAX_DST_SIZE) {
-    assert_size_le(src.size(), MAX_DST_SIZE);
-
-    size_t i = 0;
-
-    for (auto itr = src.begin(); itr != src.end(); ++itr, ++i) {
-        dst[i] = static_cast<size_t>(*itr);
-    }
-}
-
-template <typename T>
-    requires std::integral<T>
-CALLABLE_HOST void copy(size_t *dst, const std::vector<T> &src, size_t MAX_DST_SIZE) {
-    assert_size_le(src.size(), MAX_DST_SIZE);
-
-    for (size_t i = 0; i < src.size(); ++i) {
-        dst[i] = static_cast<size_t>(src[i]);
-    }
-}
-
-template <typename T>
-    requires std::integral<T>
-CALLABLE_ANY void copy(size_t *dst, span<const T> &src, size_t MAX_DST_SIZE) {
-    assert_size_le(src.size(), MAX_DST_SIZE);
-
-    for (auto v : src) {
-        *dst++ = static_cast<size_t>(v);
-    }
-}
+// #define assert_size_le(a, b) _assert_size_le(a, b, __FILE__, __LINE__)
 
 struct MyLayout {
     constexpr static size_t MAX_RANK = 5;
@@ -249,7 +217,7 @@ struct MyLayout {
 
     template <typename T>
         requires std::integral<T>
-    CALLABLE_HOST MyLayout(const std::initializer_list<T> &extents) {
+    CALLABLE_HOST MyLayout(std::initializer_list<T> extents) {
         copy(extents_, extents, MAX_RANK);
     }
 
@@ -328,12 +296,11 @@ void test_it_yo() {
 }
 
 int main(int argc, char **argv) {
-    test_it_yo();
-    // #ifdef __CUDACC__
-    //     test_host_cuda();
-    // #else
-    //     test_host_cpp();
-    // #endif
+    #ifdef __CUDACC__
+        test_host_cuda();
+    #else
+        test_host_cpp();
+    #endif
 
     std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
 
