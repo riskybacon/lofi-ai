@@ -3,8 +3,16 @@
 
 #include <lofi/cuda_util.hpp>
 #include <lofi/device.hpp>
-#include <lofi/impl/span.hpp>
 #include <lofi/impl/_tensor.hpp>
+
+static size_t ref_count = 0;
+static bool no_grad_ = false;
+
+struct no_grad {
+    bool prev_no_grad;
+    no_grad() : prev_no_grad(no_grad_) { no_grad_ = true; }
+    ~no_grad() { no_grad_ = prev_no_grad; }
+};
 
 template <typename T, Device D> std::shared_ptr<T[]> make_buffer(const size_t size) {
 
@@ -25,25 +33,97 @@ template <typename T, Device D> struct TensorCtx {
     using value_type = T;
     using tensor_type = _Tensor<value_type, D>;
 
-    const Layout layout_;
-    std::shared_ptr<T[]> buffer_;
+    const Layout layout;
+    std::shared_ptr<T[]> buffer;
 
-    tensor_type *data_ = nullptr;
-    tensor_type *grad_ = nullptr;
+    tensor_type data;
+    tensor_type grad;
 
-    CALLABLE_HOST TensorCtx(const std::vector<size_t> &extents) : layout_(extents), buffer_(make_buffer<T,D>(layout_.size() * 2)) {
-        value_type *data_ptr = buffer_.get();
-        value_type *grad_ptr = buffer_.get() + layout_.size();
+    CALLABLE_HOST TensorCtx(const std::vector<size_t> &extents) 
+    : layout(extents)
+    , buffer(make_buffer<T,D>(layout.size() * 2)) 
+    , data(layout, buffer.get())
+    , grad(layout, buffer.get() + layout.size()) {}
+    {}
 
-        data_ = new tensor_type(layout_, data_ptr);
-        grad_ = new tensor_type(layout_, grad_ptr);
-    }
+    CALLABLE_HOST TensorCtx(span<const size_t> &extents) 
+    : layout(extents)
+    , buffer(make_buffer<T,D>(layout.size() * 2)) 
+    , data(layout, buffer.get())
+    , grad(layout, buffer.get() + layout.size()) {}
+    {}
 
-    CALLABLE_ANY size_t rank() const { return layout_.rank(); }
-    CALLABLE_ANY size_t size() const { return layout_.size(); }
-    CALLABLE_ANY size_t mod() const { return layout_.mod(); }
-    CALLABLE_ANY size_t offset() const { return layout_.offset(); }
-    CALLABLE_ANY size_t extents(const size_t axis) const { return layout_.extents(axis); }
-    CALLABLE_ANY span<const size_t> extents() const { return layout_.extents(); }
-    CALLABLE_ANY span<const ssize_t> strides() const { return layout_.strides(); }
+    CALLABLE_ANY size_t rank() const { return layout.rank(); }
+    CALLABLE_ANY size_t size() const { return layout.size(); }
+    CALLABLE_ANY size_t mod() const { return layout.mod(); }
+    CALLABLE_ANY size_t offset() const { return layout.offset(); }
+    CALLABLE_ANY size_t extents(const size_t axis) const { return layout.extents(axis); }
+    CALLABLE_ANY span<const size_t> extents() const { return layout.extents(); }
+    CALLABLE_ANY span<const ssize_t> strides() const { return layout.strides(); }
 };
+
+#if 0
+/**
+ * @brief Convert a single shared pointer into a weak pointer
+ */
+template <typename T>
+auto make_one_weak(const std::shared_ptr<T>& sp) {
+    return std::weak_ptr<T>(sp);
+}
+
+/**
+ * @brief Convert N shared pointers into N weak pointers
+ */
+template <typename... Args>
+auto make_weak(Args... shared_ptrs) {
+    return std::make_tuple(make_one_weak(shared_ptrs)...);
+}
+
+/**
+ * @brief Convert a single weak pointer into a shared pointer
+ */
+template <typename T>
+auto lock_one_weak(const std::weak_ptr<T>& wp) {
+    if (auto sp = wp.lock()) {
+        return sp;
+    } else {
+        throw std::runtime_error("weak_ptr is expired");
+    }
+}
+
+/**
+ * @brief Convert N weak pointers into N shared pointers
+ */
+template <typename... Ts>
+auto lock_weak(const std::tuple<std::weak_ptr<Ts>...>& weak_tuple) {
+    return std::apply([](const auto&... weak_ptrs) {
+        return std::make_tuple(lock_one_weak(weak_ptrs)...);
+    }, weak_tuple);
+}
+#endif
+
+/**
+ * @brief element-wise addition of two tensors
+ */
+template <typename T, Device D> void add(TensorCtx<T, D> &out, const TensorCtx<T, D> &lhs, const T &rhs) {
+    std::cout << "CPU add" << std::endl;
+    add(out.data, lhs.data, rhs);
+
+    // if (no_grad_) {
+    //     return;
+    // }
+
+    // out->prev = {lhs};
+    // lhs->degrees++;
+    // out->op = "+";
+
+    // out->backward = [&out, &lhs]() {
+    //     add<T, D>(lhs.grad, lhs.grad, out.grad);
+    // };
+}
+
+
+// template<typename T>
+// void add(TensorCtx<T, Device::CPU> &out, const TensorCtx<T, Device::CPU> &lhs, const T &rhs) {
+//     add_tensor(out.data, lhs.data, rhs);
+// }

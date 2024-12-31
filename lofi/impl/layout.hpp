@@ -18,6 +18,8 @@ using cuda::std::tuple;
 using std::tuple;
 #endif
 
+enum class KeepDim { True, False };
+
 using extent_type = std::vector<size_t>;
 using stride_type = std::vector<ssize_t>;
 
@@ -48,7 +50,7 @@ CALLABLE_HOST void _assert_size_le(size_t a, size_t b, const char *file, int lin
     if (a > b) {
         std::stringstream ss;
         ss << file << ":" << line << ": " << a << " is not less than or equal to " << b << std::endl;
-        std::abort();
+        throw std::invalid_argument(ss.str());
     }
 }
 #endif
@@ -104,9 +106,6 @@ CALLABLE_ANY void copy(ssize_t *dst, const T *src, size_t MAX_DST_SIZE) {
         dst[i] = static_cast<size_t>(src[i]);
     }
 }
-
-
-enum class KeepDim { True, False };
 
 CALLABLE_ANY void make_strides_row_major(ssize_t *strides, size_t *extents, const size_t n) {
     size_t next_stride = 1;
@@ -165,7 +164,8 @@ CALLABLE_ANY void unravel_index(span<size_t> &out, size_t flat_idx, span<const s
 }
 
 // Broadcast two shapes
-CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a, span<const size_t> &extent_b) {
+CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a,
+                                    span<const size_t> &extent_b) {
     size_t n = extent_a.size() > extent_b.size() ? extent_a.size() : extent_b.size();
 
     for (size_t i = 0; i < n; ++i) {
@@ -174,7 +174,7 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
 #ifdef __CUDA_ARCH__
             printf("extents %llu and %llu cannot be broadcast together.\n", dim_a, dim_b);
-#else            
+#else
             std::stringstream ss;
             ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
             throw std::invalid_argument("extents cannot be broadcast together.");
@@ -184,7 +184,8 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
     }
 }
 
-CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &&extent_a, span<const size_t> &extent_b) {
+CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &&extent_a,
+                                    span<const size_t> &extent_b) {
     return broadcast_extents(bcast_exts, extent_a, extent_b);
 }
 
@@ -273,98 +274,43 @@ struct Layout {
         initialize(extents.size());
     }
 
-    // CALLABLE_HOST Layout(const extent_type &extents) {
-    //     if (extents.size() > MAX_RANK) {
-    //         std::stringstream ss;
-    //         ss << "Layout: extents.size() must be <= 5, got " << extents.size();
-    //         throw std::invalid_argument(ss.str());
-    //     }
+    CALLABLE_HOST Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset) {
+        if (extents.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
 
-    //     for (size_t i = 0; i < extents.size(); ++i) {
-    //         extents_[i] = extents[i];
-    //     }
+        if (strides.size() > MAX_RANK) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be <= 5, got " << extents.size();
+            throw std::invalid_argument(ss.str());
+        }
 
-    //     rank_ = extents.size();
-    //     make_strides_row_major(strides_, extents_, rank_);
+        if (strides.size() != extents.size()) {
+            std::stringstream ss;
+            ss << "Layout: extents.size() must be equal to strides.size(), got " << extents.size() << " and "
+               << strides.size();
+            throw std::invalid_argument(ss.str());
+        }
 
-    //     offset_ = 0;
-    //     size_ = num_elements(extents.data(), extents.size());
-    //     mod_ = size_;
-    // }
+        for (size_t i = 0; i < extents.size(); ++i) {
+            extents_[i] = extents[i];
+            strides_[i] = strides[i];
+        }
 
-    // CALLABLE_HOST Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset) {
-    //     if (extents.size() > MAX_RANK) {
-    //         std::stringstream ss;
-    //         ss << "Layout: extents.size() must be <= 5, got " << extents.size();
-    //         throw std::invalid_argument(ss.str());
-    //     }
+        rank_ = extents.size();
+        offset_ = offset;
+        size_ = num_elements(extents.data(), extents.size());
+        mod_ = size_;
+    }
 
-    //     if (strides.size() > MAX_RANK) {
-    //         std::stringstream ss;
-    //         ss << "Layout: extents.size() must be <= 5, got " << extents.size();
-    //         throw std::invalid_argument(ss.str());
-    //     }
-
-    //     if (strides.size() != extents.size()) {
-    //         std::stringstream ss;
-    //         ss << "Layout: extents.size() must be equal to strides.size(), got " << extents.size() << " and "
-    //            << strides.size();
-    //         throw std::invalid_argument(ss.str());
-    //     }
-
-    //     for (size_t i = 0; i < extents.size(); ++i) {
-    //         extents_[i] = extents[i];
-    //         strides_[i] = strides[i];
-    //     }
-
-    //     rank_ = extents.size();
-    //     offset_ = offset;
-    //     size_ = num_elements(extents.data(), extents.size());
-    //     mod_ = size_;
-    // }
-
-    CALLABLE_ANY Layout(const size_t extents[MAX_RANK], const ssize_t strides[MAX_RANK],
-                       const size_t rank, const ssize_t offset, const size_t size, const size_t mod)
+    CALLABLE_ANY Layout(const size_t extents[MAX_RANK], const ssize_t strides[MAX_RANK], const size_t rank,
+                        const ssize_t offset, const size_t size, const size_t mod)
         : rank_(rank), offset_(offset), size_(size), mod_(mod) {
-        // size_t *extents_ptr = extents_;
-        // size_t *strides_ = strides_;
         copy(extents_, extents, MAX_RANK);
         copy(strides_, strides, MAX_RANK);
     }
-
-    // CALLABLE_ANY Layout(const Layout &other) {
-    //     copy(other);
-    // }
-
-    // CALLABLE_ANY Layout(Layout &&other) {
-    //     copy(other);
-    // }
-
-    // CALLABLE_ANY Layout &operator=(const Layout &other) {
-    //     if (this != &other) {
-    //         copy(other);
-    //     }
-    //     return *this;
-    // }
-
-    // CALLABLE_ANY Layout &operator=(Layout &&other) {
-    //     if (this != &other) {
-    //         copy(other);
-    //     }
-    //     return *this;
-    // }
-
-    // CALLABLE_ANY void copy(const Layout &other) {
-    //     rank_ = other.rank_;
-    //     offset_ = other.offset_;
-    //     size_ = other.size_;
-    //     mod_ = other.mod_;
-
-    //     for (size_t i = 0; i < rank_; ++i) {
-    //         extents_[i] = other.extents_[i];
-    //         strides_[i] = other.strides_[i];
-    //     }
-    // }
 
     CALLABLE_ANY size_t rank() const { return rank_; }
     CALLABLE_ANY ssize_t offset() const { return offset_; }

@@ -595,6 +595,19 @@ void test_broadcast() {
     is_equal(dd_indices, d);
 }
 
+// x is broadcasted to z, but using a rvalue to a span, make sure
+// the span is forwarded correctly
+template <Device D> void test_broadcast2() {
+    Layout z({2, 3, 4});
+    Layout x({2, 3, 1});
+    const auto x_bcast = x.broadcast(z.extents());
+    is_equal(x_bcast.rank(), 3);
+    is_equal(x_bcast.size(), 2 * 3 * 4);
+    is_equal(x_bcast.extents(), std::vector<size_t>({2, 3, 4}));
+    is_equal(x_bcast.strides(), std::vector<ssize_t>({3, 1, 0}));
+    is_equal(x_bcast.mod(), 6);
+}
+
 #ifdef __CUDACC__
 void test_cuda() {
     const auto cuda = Device::CUDA;
@@ -615,6 +628,7 @@ void test_cpp() {
     test_view<cpu>();
     test_slice<cpu>();
     test_broadcast<cpu>();
+    test_broadcast2<cpu>();
 }
 
 int main(int argc, char **argv) {

@@ -8,8 +8,11 @@
 #include <lofi/device.hpp>
 #include <lofi/impl/layout.hpp>
 #include <lofi/impl/span.hpp>
+#include <lofi/device.hpp>
+#include <lofi/impl/tensor.hpp>
 #include <lofi/impl/tensor_ctx.hpp>
 #include <lofi/util.hpp>
+
 
 using extent_type = std::vector<size_t>;
 
@@ -202,9 +205,9 @@ using extent_type = std::vector<size_t>;
 // #include <lofi/ops/cuda.hpp>
 // #endif
 
-template <typename T, Device device_type> class Tensor {
+template <typename T, Device D> class Tensor {
     using value_type = T;
-    using context_type = TensorCtx<value_type, device_type>;
+    using context_type = TensorCtx<value_type, D>;
 
     context_type ctx_;
 
@@ -212,6 +215,7 @@ template <typename T, Device device_type> class Tensor {
     CALLABLE_ANY Tensor() {};
 
     CALLABLE_HOST Tensor(const std::vector<size_t> &extents) : ctx_(extents) {}
+    CALLABLE_HOST Tensor(span<const size_t> &&extents) : ctx_(extents) {}
   
     // Tensor(const shape_type &shape, const std::string &label) : ctx_(std::make_shared<context_type>(shape, label)) {}
     // Tensor(context_ptr_type &&ctx) : ctx_(ctx) {}
@@ -229,6 +233,7 @@ template <typename T, Device device_type> class Tensor {
     CALLABLE_ANY span<const size_t> extents() const { return ctx_.extents(); }
     CALLABLE_ANY span<const ssize_t> strides() const { return ctx_.strides(); }
 
+    CALLABLE_ANY const context_type& ctx() const { return ctx_; }
     // CALLABLE_HOST fill(value_type value) {
     //     ctx_.fill_value(value);
     // }
@@ -238,4 +243,18 @@ template <typename T, Device device_type> class Tensor {
     //     t.ctx_->fill_value(value_type(0));
     //     return t;
     // }
+
+    auto begin() const { return ctx_.data.begin(); }
+
+    auto end() const { return ctx_.data.end(); }
+
+    auto cbegin() const { return ctx_.data.cbegin(); }
+
+    auto cend() const { return ctx_.data.cend(); }
+
+    Tensor operator+(const T &scalar) {
+        Tensor out(ctx_.extents());
+        add(out.ctx_, ctx_, scalar);
+        return out;
+    }
 };

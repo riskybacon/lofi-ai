@@ -6,17 +6,17 @@
 
 #include <lofi/test_helper.hpp>
 
-template<typename T>
-using tensor_t = Tensor<T, Device::CPU>;
+constexpr Device CPU = Device::CPU;
 
-template <typename T> void print(std::ostream &os, const tensor_t<T> &t, const size_t indent) {
+template <typename T> void print(std::ostream &os, const _Tensor<T, Device::CPU> &t, const size_t indent) {
     const size_t n = t.extents(0);
 
     os << "[";
     os.flush();
     if (t.rank() == 1) {
-        for (const auto [i, t_i] : zip(iota(static_cast<size_t>(0), n), t)) {
-            os << std::fixed << std::setw(11) << std::setprecision(6) << t_i;
+        auto t_i = t.begin();
+        for (size_t i = 0; i < n; ++i, ++t_i) {
+            os << std::fixed << std::setw(11) << std::setprecision(6) << *t_i;
             os.flush();
             if (i < n - 1) {
                 os << ", ";
@@ -27,7 +27,7 @@ template <typename T> void print(std::ostream &os, const tensor_t<T> &t, const s
         os.flush();
     } else {
         for (size_t i = 0; i < n; ++i) {
-            const auto slice_i = t.slice({{i, i + 1}}).squeeze({0});
+            const auto slice_i = t.slice({{i, i + 1}}).squeeze_first();
             print(os, slice_i, indent + 1);
             if (i < n - 1) {
                 os << ",\n" << std::string(indent + 1, ' ');
@@ -39,36 +39,39 @@ template <typename T> void print(std::ostream &os, const tensor_t<T> &t, const s
     }
 }
 
-template <typename T> std::ostream &operator<<(std::ostream &os, tensor_t<T> &t) {
+template <typename T> std::ostream &operator<<(std::ostream &os, _Tensor<T, Device::CPU> &t) {
     print(os, t, 0);
     return os;
 }
 
 template <typename T, typename Func>
-void eltwise_unary_func(tensor_t<T> &z, const tensor_t<T> &x, Func func) {
-    const auto x_bcast = x.broadcast(z.extents());
-    for (auto [z_i, x_i] : zip(z, x_bcast)) {
-        z_i = func(x_i);
+void eltwise_unary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, Func func) {
+    const auto x_bcast_layout = x.layout().broadcast(z.extents());
+    const auto x_bcast = _Tensor<T, Device::CPU>(x_bcast_layout, x.data());
+    auto z_i = z.begin();
+    auto x_i = x_bcast.begin();
+    for (; z_i != z.end(); ++z_i, ++x_i) {
+        *z_i = func(*x_i);
     }
 }
 
-template <typename T, typename Func>
-void eltwise_unary_func(tensor_t<T> &&z, const tensor_t<T> &x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
+// template <typename T, typename Func>
+// void eltwise_unary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, Func func) {
+//     eltwise_unary_func(z, x, func);
+// }
+
+// template <typename T, typename Func>
+// void eltwise_unary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, Func func) {
+//     eltwise_unary_func(z, x, func);
+// }
+
+// template <typename T, typename Func>
+// void eltwise_unary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, Func func) {
+//     eltwise_unary_func(z, x, func);
+// }
 
 template <typename T, typename Func>
-void eltwise_unary_func(tensor_t<T> &z, const tensor_t<T> &&x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
-
-template <typename T, typename Func>
-void eltwise_unary_func(tensor_t<T> &&z, const tensor_t<T> &&x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &y,
+void eltwise_binary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y,
                          Func func) {
     auto z_expected_extents = broadcast_extents(x.extents(), y.extents());
     assert_equal_extents(z.extents(), z_expected_extents);
@@ -76,155 +79,159 @@ void eltwise_binary_func(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T>
     const auto x_bcast = x.broadcast(z.extents());
     const auto y_bcast = y.broadcast(z.extents());
 
-    for (auto [z_i, x_i, y_i] : zip(z, x_bcast, y_bcast)) {
-        z_i = func(x_i, y_i);
+    auto z_i = z.begin();
+    auto x_i = x_bcast.begin();
+    auto y_i = y_bcast.begin();
+
+    for (; z_i != z.end(); ++z_i, ++x_i, ++y_i) {
+        *z_i = func(*x_i, *y_i);
     }
 }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &&z, const tensor_t<T> &x, const tensor_t<T> &y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &z, const tensor_t<T> &&x, const tensor_t<T> &y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &&y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &&y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &&z, const tensor_t<T> &&x, const tensor_t<T> &y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &z, const tensor_t<T> &&x, const tensor_t<T> &&y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &&y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &&z, const tensor_t<T> &x, const tensor_t<T> &&y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &&y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
 
-template <typename T, typename Func>
-void eltwise_binary_func(tensor_t<T> &&z, const tensor_t<T> &&x, const tensor_t<T> &&y,
-                         Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
+// template <typename T, typename Func>
+// void eltwise_binary_func(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &&y,
+//                          Func func) {
+//     eltwise_binary_func(z, x, y, func);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y) {
+//     std::cout << "CPU add" << std::endl;
+//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i + y_i; });
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T>
+// void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const _Tensor<T, Device::CPU> &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const T &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const T &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const T &y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &&x, const T &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &x, const T &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void add(_Tensor<T, Device::CPU> &&z, const _Tensor<T, Device::CPU> &&x, const T &&y) {
+//     add(z, x, y);
+// }
+
+// template <typename T> void subtract(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
+// }
+
+// template <typename T>
+// void subtract(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y) {
+//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
+// }
+
+// template <typename T> void multiply(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
+// }
+
+// template <typename T>
+// void multiply(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y) {
+//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
+// }
+
+// template <typename T> void divide(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
+// }
+
+// template <typename T>
+// void divide(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const _Tensor<T, Device::CPU> &y) {
+//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
+// }
 
 template <typename T>
-void add(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &y) {
-    std::cout << "CPU add" << std::endl;
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i + y_i; });
-}
-
-template <typename T>
-void add(tensor_t<T> &&z, const tensor_t<T> &x, const tensor_t<T> &y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &z, const tensor_t<T> &&x, const tensor_t<T> &y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &&y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &&z, const tensor_t<T> &&x, const tensor_t<T> &y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &z, const tensor_t<T> &&x, const tensor_t<T> &&y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &&z, const tensor_t<T> &x, const tensor_t<T> &&y) {
-    add(z, x, y);
-}
-
-template <typename T>
-void add(tensor_t<T> &&z, const tensor_t<T> &&x, const tensor_t<T> &&y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &z, const tensor_t<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
-}
-
-template <typename T> void add(tensor_t<T> &&z, const tensor_t<T> &x, const T &y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &z, const tensor_t<T> &&x, const T &y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &z, const tensor_t<T> &x, const T &&y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &&z, const tensor_t<T> &&x, const T &y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &z, const tensor_t<T> &&x, const T &&y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &&z, const tensor_t<T> &x, const T &&y) {
-    add(z, x, y);
-}
-
-template <typename T> void add(tensor_t<T> &&z, const tensor_t<T> &&x, const T &&y) {
-    add(z, x, y);
-}
-
-template <typename T> void subtract(tensor_t<T> &z, const tensor_t<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
-}
-
-template <typename T>
-void subtract(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
-}
-
-template <typename T> void multiply(tensor_t<T> &z, const tensor_t<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
-}
-
-template <typename T>
-void multiply(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
-}
-
-template <typename T> void divide(tensor_t<T> &z, const tensor_t<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
-}
-
-template <typename T>
-void divide(tensor_t<T> &z, const tensor_t<T> &x, const tensor_t<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
-}
-
-template <typename T>
-std::tuple<bool, std::string> is_close(const tensor_t<T> &a, const tensor_t<T> &b) {
+std::tuple<bool, std::string> is_close_helper(const _Tensor<T, Device::CPU> &a, const _Tensor<T, Device::CPU> &b, const char *file, const int line) {
     if (a.extents() != b.extents()) {
         std::stringstream ss;
         ss << "a.extents (" << a.extents() << ") != b.extents (" << b.extents() << ")";
@@ -238,13 +245,16 @@ std::tuple<bool, std::string> is_close(const tensor_t<T> &a, const tensor_t<T> &
     T max_i = 0;
     const size_t n = a.size();
 
-    for (auto [i, a_i, b_i] : zip(iota(0u, n), a, b)) {
-        if (!is_close(a_i, b_i)) {
-            const T diff = std::abs(a_i - b_i);
+    auto a_i = a.begin();
+    auto b_i = b.begin();
+
+    for (size_t i = 0; i < n; ++i, ++a_i, ++b_i) {
+        if (!values_close(*a_i, *b_i)) {
+            const T diff = std::abs(*a_i - *b_i);
             if (close || diff > max_diff) {
                 max_diff = diff;
-                max_a_i = a_i;
-                max_b_i = b_i;
+                max_a_i = *a_i;
+                max_b_i = *b_i;
                 max_i = i;
                 close = false;
             }
@@ -254,10 +264,18 @@ std::tuple<bool, std::string> is_close(const tensor_t<T> &a, const tensor_t<T> &
     std::stringstream ss;
 
     if (!close) {
-        std::vector<size_t> coord = unravel_index(max_i, a.extents());
+        std::vector<size_t> coord_vec(a.rank());
+        span<size_t> coord{coord_vec};
+
+        unravel_index(coord, max_i, a.extents());
         ss << std::fixed << std::setprecision(16);
         ss << "a" << coord << "(" << max_a_i << ") != b" << coord << "(" << max_b_i << ")";
     }
 
     return {close, ss.str()};
+}
+
+template <typename T>
+void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
 }

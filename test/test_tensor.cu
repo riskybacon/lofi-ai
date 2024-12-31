@@ -5,15 +5,15 @@
 #include <lofi/test_helper.hpp>
 
 
-// // Fill a tensor with some values, must be deterministic between platforms
-// template <typename T> void fill_tensor(Tensor<T> &tensor, const T offset = static_cast<T>(0)) {
-//     T val(offset);
+// Fill a tensor with some values, must be deterministic between platforms
+template <typename T, Device D> void fill_tensor(Tensor<T,D> &tensor, const T offset = static_cast<T>(0)) {
+    T val(offset);
 
-//     for (auto &t_i : tensor) {
-//         t_i = val;
-//         val += static_cast<T>(1);
-//     }
-// }
+    for (auto &t_i : tensor) {
+        t_i = val;
+        val += static_cast<T>(1);
+    }
+}
 
 
 template <typename T, Device D>
@@ -26,27 +26,59 @@ void test_construct() {
 }
 
 
-// template <typename T> void test_iterator_traits() {
-//     using elements_t = Tensor<T>;
-//     using iterator_t = typename elements_t::Iterator;
-//     static_assert(std::input_or_output_iterator<iterator_t>);
-//     static_assert(std::ranges::input_range<elements_t>);
-// }
+template <typename T, Device D> void test_iterator_traits() {
+    using elements_t = _Tensor<T, D>;
+    using iterator_t = typename elements_t::Iterator;
+    static_assert(std::input_or_output_iterator<iterator_t>);
+    static_assert(std::ranges::input_range<elements_t>);
+}
 
 template <typename T, Device D> void test_add_scalar() {
     Tensor<T, D> a({2, 4, 4});
-    auto c = Tensor<T, D>::empty_like(a);
     auto expected_c = Tensor<T, D>::empty_like(a);
     const T scalar{93.456};
 
-    // fill_tensor(a);
+    fill_tensor(a);
 
-    // for (auto [c_i, a_i] : zip(expected_c, a)) {
-    //     c_i = a_i + scalar;
-    // }
+    auto a_i = a.begin();
+    auto c_i = expected_c.begin();
 
-    // add(c, a, scalar);
-    // is_close(c, expected_c);
+    for (; a_i != a.end(); ++a_i, ++c_i) {
+        *c_i = *a_i + scalar;
+    }
+
+    auto c = a + scalar;
+
+    is_equal(c.rank(), a.rank());
+    is_equal(c.size(), a.size());
+    is_equal(c.extents(), a.extents());
+    is_equal(c.strides(), a.strides());
+
+    is_close(c.ctx().data, expected_c.ctx().data);
+}
+
+// x is broadcasted to z, but using a rvalue to a span, make sure
+// the span is forwarded correctly
+template <typename T, Device D> void test_broadcast() {
+    Layout z_layout({2, 3, 4});
+    Layout x_layout({2, 3, 1});
+
+    T* z_data = new T[z_layout.size()];
+    T* x_data = new T[x_layout.size()];
+    _Tensor<T, D> z(z_layout, z_data);
+    _Tensor<T, D> x(x_layout, x_data);
+
+    auto x_bcast_layout = x_layout.broadcast(z_layout.extents());
+    _Tensor<T, D> x_bcast(x_bcast_layout, x_data);
+
+    is_equal(x_bcast.rank(), 3);
+    is_equal(x_bcast.size(), 2 * 3 * 4);
+    is_equal(x_bcast.extents(), std::vector<size_t>({2, 3, 4}));
+    is_equal(x_bcast.layout().strides(), std::vector<ssize_t>({3, 1, 0}));
+    is_equal(x_bcast.layout().mod(), 6);
+
+    delete [] z_data;
+    delete [] x_data;
 }
 
 // template <typename T> void test_subtract_scalar() {
@@ -169,138 +201,36 @@ template <typename T, Device D> void test_add_scalar() {
 //     throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
 // }
 
-void test_host_cpp() {
+void test_cpp() {
     constexpr auto cpu = Device::CPU;
-    test_construct<float, cpu>();
-    // test_iterator_traits<float>();
+    // test_construct<float, cpu>();
+    // test_iterator_traits<float, cpu>();
     test_add_scalar<float, cpu>();
+
     // test_subtract_scalar<float>();
     // test_multiply_scalar<float>();
     // test_divide_scalar<float>();
     // test_add_tensor<float>();
+
+    test_broadcast<float, cpu>();
 }
 
 #ifdef __CUDACC__
-void test_host_cuda() {
-    constexpr auto cuda = Device::CUDA;
-    test_construct<float, cuda>();
+void test_cuda() {
+    // constexpr auto cuda = Device::CUDA;
+    // test_construct<float, cuda>();
+    // test_iterator_traits<float, cuda>();
+    // test_broadcast<float, cuda>();
 }
 #endif
 
-// #include <array>
-// #include <span>
-
-// #ifdef __CUDA_ARCH__
-// CALLABLE_DEVICE void _assert_size_le(size_t a, size_t b, const char *file, int line) {
-//     if (a > b) {
-//         printf("%s:%d: %zu is not less than or equal to %zu\n", file, line, a, b);
-//         assert(false);
-//     }
-// }
-// #else
-// CALLABLE_HOST void _assert_size_le(size_t a, size_t b, const char *file, int line) {
-//     if (a > b) {
-//         std::stringstream ss;
-//         ss << file << ":" << line << ": " << a << " is not less than or equal to " << b << std::endl;
-//         std::abort();
-//     }
-// }
-// #endif
-
-// #define assert_size_le(a, b) _assert_size_le(a, b, __FILE__, __LINE__)
-
-struct MyLayout {
-    constexpr static size_t MAX_RANK = 5;
-    size_t extents_[MAX_RANK];
-
-    CALLABLE_ANY span<const size_t> extents() const { return span{extents_, MAX_RANK}; }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_HOST MyLayout(std::initializer_list<T> extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_HOST MyLayout(const std::vector<T> &extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_HOST MyLayout(std::vector<T> &&extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_ANY MyLayout(span<const T> &extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_ANY MyLayout(span<const T> &&extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_ANY MyLayout(span<T> &extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    template <typename T>
-        requires std::integral<T>
-    CALLABLE_ANY MyLayout(span<T> &&extents) {
-        copy(extents_, extents, MAX_RANK);
-    }
-
-    // // For initializer_list
-    // template<typename T>
-    // requires std::integral<T>
-    // MyLayout(const std::initializer_list<T> &extents) {
-    //     size_t i = 0;
-    //     for (auto e : extents) {
-    //         extents_[i++] = static_cast<size_t>(e);
-    //     }
-    // }
-
-    // template<typename Container>
-    // requires (!std::same_as<Container, std::initializer_list<typename Container::value_type>>) &&
-    //          std::integral<typename Container::value_type>
-    // MyLayout(const Container& extents) {
-    //     size_t i = 0;
-    //     for (auto e : extents) {
-    //         extents_[i++] = static_cast<size_t>(e);
-    //     }
-    // }
-    // // For containers (vector, span, array)
-    // template<typename Container>
-    // requires (!std::same_as<Container, std::initializer_list<typename Container::value_type>>) &&
-    //          std::integral<typename Container::value_type>
-    // MyLayout(const Container& extents) {
-    //     size_t i = 0;
-    //     for (auto e : extents) {
-    //         extents_[i++] = static_cast<size_t>(e);
-    //     }
-    // }
-};
-
-void test_it_yo() {
-    // Test all cases
-    MyLayout layout1{{3, 4, 5}};            // initializer_list
-    MyLayout layout2{std::vector{3, 4, 5}}; // vector
-    MyLayout layout3{layout2.extents()};
-}
 
 int main(int argc, char **argv) {
-    #ifdef __CUDACC__
-        test_host_cuda();
-    #else
-        test_host_cpp();
-    #endif
+    test_cpp();
+
+#ifdef __CUDACC__
+    test_cuda();
+#endif
 
     std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
 
