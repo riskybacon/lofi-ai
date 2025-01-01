@@ -62,7 +62,6 @@ template <typename T, Device D> struct TensorCtx {
     CALLABLE_ANY span<const ssize_t> strides() const { return layout.strides(); }
 };
 
-#if 0
 /**
  * @brief Convert a single shared pointer into a weak pointer
  */
@@ -100,14 +99,19 @@ auto lock_weak(const std::tuple<std::weak_ptr<Ts>...>& weak_tuple) {
         return std::make_tuple(lock_one_weak(weak_ptrs)...);
     }, weak_tuple);
 }
-#endif
+
+template<typename T, Device DST, Device SRC>
+void copy(std::shared_ptr<TensorCtx<T, DST>> &dst, const std::shared_ptr<TensorCtx<T, SRC>> &src) {
+    copy(dst->data, src->data);
+    copy(dst->grad, src->grad);
+}
 
 /**
  * @brief element-wise addition of two tensors
  */
-template <typename T, Device D> void add(TensorCtx<T, D> &out, const TensorCtx<T, D> &lhs, const T &rhs) {
+template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T &rhs) {
     std::cout << "CPU add" << std::endl;
-    add(out.data, lhs.data, rhs);
+    add(out->data, lhs->data, rhs);
 
     // if (no_grad_) {
     //     return;

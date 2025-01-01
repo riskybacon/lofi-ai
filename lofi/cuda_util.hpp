@@ -108,12 +108,24 @@ auto copy_to_cuda(const T *src, size_t n = 1) {
 }
 
 template<typename T>
+auto copy_to_cuda(const T &src, size_t n = 1) {
+    auto dst = make_shared_cuda<T>(n);
+    copy_to_cuda(dst.get(), &src, n);
+    return dst;
+}
+
+template<typename T>
 void copy_to_cuda(T *dst, const std::shared_ptr<T> &src, size_t n = 1) {
     copy_to_cuda(dst, src.get(), n);
 }
 
 template<typename T>
 auto copy_to_cuda(const cuda::std::span<T> &src) {
+    return copy_to_cuda(src.data(), src.size());
+}
+
+template<typename T>
+auto copy_to_cuda(cuda::std::span<const T> &src) {
     return copy_to_cuda(src.data(), src.size());
 }
 

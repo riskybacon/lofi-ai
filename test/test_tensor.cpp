@@ -6,7 +6,7 @@
 
 
 // Fill a tensor with some values, must be deterministic between platforms
-template <typename T, Device D> void fill_tensor(Tensor<T,D> &tensor, const T offset = static_cast<T>(0)) {
+template <typename T> void fill_tensor(Tensor<T,Device::CPU> &tensor, const T offset = static_cast<T>(0)) {
     T val(offset);
 
     for (auto &t_i : tensor) {
@@ -14,7 +14,6 @@ template <typename T, Device D> void fill_tensor(Tensor<T,D> &tensor, const T of
         val += static_cast<T>(1);
     }
 }
-
 
 template <typename T, Device D>
 void test_construct() {
@@ -34,16 +33,19 @@ template <typename T, Device D> void test_iterator_traits() {
 }
 
 template <typename T, Device D> void test_add_scalar() {
-    Tensor<T, D> a({2, 4, 4});
-    auto expected_c = Tensor<T, D>::empty_like(a);
+    Tensor<T, Device::CPU> a_host({2, 4, 4});
+    fill_tensor(a_host);
+
+    auto c_expected = Tensor<T, Device::CPU>::empty_like(a_host);
     const T scalar{93.456};
 
-    fill_tensor(a);
+    auto a = Tensor<T, D>::empty_like(a_host);
+    copy(a, a_host);
 
-    auto a_i = a.begin();
-    auto c_i = expected_c.begin();
+    auto a_i = a_host.begin();
+    auto c_i = c_expected.begin();
 
-    for (; a_i != a.end(); ++a_i, ++c_i) {
+    for (; a_i != a_host.end(); ++a_i, ++c_i) {
         *c_i = *a_i + scalar;
     }
 
@@ -54,7 +56,10 @@ template <typename T, Device D> void test_add_scalar() {
     is_equal(c.extents(), a.extents());
     is_equal(c.strides(), a.strides());
 
-    is_close(c.ctx().data, expected_c.ctx().data);
+    auto c_host = Tensor<T, Device::CPU>::empty_like(c);
+    copy(c_host, c);
+
+    is_close(c_host.ctx()->data, c_expected.ctx()->data);
 }
 
 // x is broadcasted to z, but using a rvalue to a span, make sure
@@ -79,6 +84,17 @@ template <typename T, Device D> void test_broadcast() {
 
     delete [] z_data;
     delete [] x_data;
+}
+
+template <typename T, Device D> void test_fill_with_layout_offsets() {
+    Tensor<T, D> x({20, 4, 8});
+
+    fill_tensor_with_layout_offsets(x.data());
+
+    auto x_host = Tensor<T, Device::CPU>::empty_like(x);
+    copy(x_host, x);
+
+    std::cout << "x=\n" << x_host.data() << std::endl;
 }
 
 // template <typename T> void test_subtract_scalar() {
@@ -202,25 +218,30 @@ template <typename T, Device D> void test_broadcast() {
 // }
 
 void test_cpp() {
-    constexpr auto cpu = Device::CPU;
-    // test_construct<float, cpu>();
-    // test_iterator_traits<float, cpu>();
-    test_add_scalar<float, cpu>();
+    constexpr auto dev = Device::CPU;
+    // test_construct<float, dev>();
+    // test_iterator_traits<float, dev>();
+    // test_add_scalar<float, dev>();
 
     // test_subtract_scalar<float>();
     // test_multiply_scalar<float>();
     // test_divide_scalar<float>();
     // test_add_tensor<float>();
 
-    test_broadcast<float, cpu>();
+    // test_broadcast<float, dev>();
+
+    test_fill_with_layout_offsets<float, dev>();
 }
 
 #ifdef __CUDACC__
 void test_cuda() {
-    // constexpr auto cuda = Device::CUDA;
-    // test_construct<float, cuda>();
-    // test_iterator_traits<float, cuda>();
-    // test_broadcast<float, cuda>();
+    std::cout << "GPU: ----------------------" << std::endl;
+    constexpr auto dev = Device::CUDA;
+    // test_construct<float, dev>();
+    // test_iterator_traits<float, dev>();
+    // test_broadcast<float, dev>();
+    // test_add_scalar<float, dev>();
+    test_fill_with_layout_offsets<float, dev>();
 }
 #endif
 

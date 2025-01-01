@@ -6,13 +6,13 @@
 
 #include <lofi/test_helper.hpp>
 
-constexpr Device CPU = Device::CPU;
+constexpr auto CPU = Device::CPU;
 
-template <typename T> void print(std::ostream &os, const _Tensor<T, Device::CPU> &t, const size_t indent) {
+template <typename T>
+CALLABLE_HOST void print(std::ostream &os, const _Tensor<T, Device::CPU> &t, const size_t indent) {
     const size_t n = t.extents(0);
 
     os << "[";
-    os.flush();
     if (t.rank() == 1) {
         auto t_i = t.begin();
         for (size_t i = 0; i < n; ++i, ++t_i) {
@@ -20,26 +20,23 @@ template <typename T> void print(std::ostream &os, const _Tensor<T, Device::CPU>
             os.flush();
             if (i < n - 1) {
                 os << ", ";
-                os.flush();
             }
         }
         os << "]";
-        os.flush();
     } else {
         for (size_t i = 0; i < n; ++i) {
-            const auto slice_i = t.slice({{i, i + 1}}).squeeze_first();
+            const auto slice_i_layout = t.layout().slice({{i, i + 1}}).squeeze_first();
+            const auto slice_i = t.with_layout(slice_i_layout);
             print(os, slice_i, indent + 1);
             if (i < n - 1) {
                 os << ",\n" << std::string(indent + 1, ' ');
-                os.flush();
             }
         }
         os << "]";
-        os.flush();
     }
 }
 
-template <typename T> std::ostream &operator<<(std::ostream &os, _Tensor<T, Device::CPU> &t) {
+template <typename T> CALLABLE_HOST std::ostream &operator<<(std::ostream &os, _Tensor<T, Device::CPU> &t) {
     print(os, t, 0);
     return os;
 }
@@ -52,6 +49,28 @@ void eltwise_unary_func(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU
     auto x_i = x_bcast.begin();
     for (; z_i != z.end(); ++z_i, ++x_i) {
         *z_i = func(*x_i);
+    }
+}
+
+template <typename T>
+CALLABLE_HOST void copy(_Tensor<T, Device::CPU> &dst, const _Tensor<T, Device::CPU> &src) {
+    if (dst.size() != src.size()) {
+        throw std::invalid_argument("size mismatch");
+    }
+
+    std::copy(src.data(), src.data() + src.size(), dst.data());
+}
+
+template <typename T>
+CALLABLE_HOST void fill_tensor_with_layout_offsets(_Tensor<T,Device::CPU> &tensor) {
+
+    auto t_i = tensor.begin();
+    auto l_i = tensor.layout().begin();
+
+    while (t_i != tensor.end()) {
+        *t_i = *l_i;
+        ++t_i;
+        ++l_i;
     }
 }
 
@@ -264,9 +283,7 @@ std::tuple<bool, std::string> is_close_helper(const _Tensor<T, Device::CPU> &a, 
     std::stringstream ss;
 
     if (!close) {
-        std::vector<size_t> coord_vec(a.rank());
-        span<size_t> coord{coord_vec};
-
+        std::vector<size_t> coord(a.rank());
         unravel_index(coord, max_i, a.extents());
         ss << std::fixed << std::setprecision(16);
         ss << "a" << coord << "(" << max_a_i << ") != b" << coord << "(" << max_b_i << ")";

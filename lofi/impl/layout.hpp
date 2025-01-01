@@ -1,4 +1,5 @@
 #pragma once
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <sys/types.h>
@@ -128,20 +129,8 @@ CALLABLE_ANY size_t num_elements(size_t const *const extents, const size_t n) {
     return size;
 }
 
-CALLABLE_ANY void unravel_index(span<size_t> &out, size_t flat_idx, span<const size_t> &extents,
-                                const size_t MAX_RANK) {
+CALLABLE_ANY void unravel_index(span<size_t> &out, size_t flat_idx, span<const size_t> &extents) {
     const size_t n = extents.size();
-
-    if (out.size() > MAX_RANK) {
-#ifdef __CUDA_ARCH__
-        printf("out.size() must be <= %llu, got %llu\n", MAX_RANK, out.size());
-        assert(false);
-#else
-        std::stringstream ss;
-        ss << "out.size() must be <= " << MAX_RANK << ", got " << out.size();
-        throw std::invalid_argument(ss.str());
-#endif
-    }
 
     if (out.size() != extents.size()) {
 #ifdef __CUDA_ARCH__
@@ -161,6 +150,16 @@ CALLABLE_ANY void unravel_index(span<size_t> &out, size_t flat_idx, span<const s
         }
         out[i] = (flat_idx / stride) % extents[i];
     }
+}
+
+CALLABLE_ANY void unravel_index(std::vector<size_t> &out, size_t flat_idx, span<const size_t> &extents) {
+    span<size_t> out_span{out};
+    return unravel_index(out_span, flat_idx, extents);
+}
+
+CALLABLE_ANY void unravel_index(std::vector<size_t> &out, size_t flat_idx, span<const size_t> &&extents) {
+    span<size_t> out_span{out};
+    return unravel_index(out_span, flat_idx, extents);
 }
 
 // Broadcast two shapes
@@ -444,6 +443,11 @@ struct Layout {
         return slice(spn);
     }
 
+    CALLABLE_ANY auto slice(std::initializer_list<tuple<size_t, size_t>> params) const {
+        span spn{params};
+        return slice(spn);
+    }
+
     CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
         const size_t cur_rank = rank();
         const size_t new_rank = extents_vec.size();
@@ -555,7 +559,7 @@ struct Layout {
                               size_t mod)
             : pos{pos}, extents{extents}, strides{strides}, offset{offset}, mod{mod} {
             span<size_t> idxs_span(idxs, extents.size());
-            unravel_index(idxs_span, pos % mod, extents, MAX_RANK);
+            unravel_index(idxs_span, pos % mod, extents);
         }
 
         CALLABLE_ANY bool operator==(Iterator const &other) const { return pos == other.pos; }
@@ -611,7 +615,44 @@ struct Layout {
     CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
 };
 
-std::ostream &operator<<(std::ostream &os, const Layout &t) {
+CALLABLE_HOST void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
+    const size_t n = t.extents(0);
+
+    os << "[";
+    if (t.rank() == 1) {
+        auto t_i = t.begin();
+        for (size_t i = 0; i < n; ++i) {
+            os << std::setw(width) << *t_i;
+            if (i < n - 1) {
+                os << ", ";
+            }
+        }
+        os << "]";
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            const auto view_i = t.slice({{i, i + 1}}).squeeze_first();
+            print_indexes(os, view_i, indent + 1, width);
+            if (i < n - 1) {
+                os << ",\n" << std::string(indent + 1, ' ');
+            }
+        }
+        os << "]";
+    }
+}
+
+CALLABLE_HOST void print_indexes(std::ostream &os, const Layout &t) {
+    size_t size = t.size();
+    size_t width = 0;
+    while (size > 0) {
+        size /= 10;
+        width++;
+    }
+
+    print_indexes(os, t, 0, width);
+    os << "\n";
+}
+
+CALLABLE_HOST std::ostream &operator<<(std::ostream &os, const Layout &t) {
     os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
        << ")";
     return os;
