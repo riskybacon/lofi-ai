@@ -65,7 +65,11 @@ template <typename T> __global__ void fill_tensor_with_layout_offsets_kernel(T *
 
     const size_t d2 = (tid / num_threads_d3) * tile2 % layout->extents(2);
     const size_t d1 = (tid / num_threads_d2) * tile1 % layout->extents(1);
-    const size_t d0 = (tid / num_threads_d1) * tile0 % layout->extents(0);
+    const size_t d0 = (tid / num_threads_d1) * tile0;
+
+    if (d0 > layout->extents(0)) {
+        return;
+    }
 
     const auto tile_layout = layout->slice({{d0,d0+tile0}, {d1,d1+tile1}, {d2,d2+tile2}});
 
