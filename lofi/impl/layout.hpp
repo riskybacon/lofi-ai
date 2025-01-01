@@ -12,10 +12,14 @@
 #include <lofi/util.hpp>
 
 #ifdef __CUDACC__
+#include <cuda/std/array>
 #include <cuda/std/tuple>
+using cuda::std::array;
 using cuda::std::tuple;
 #else
+#include <array>
 #include <tuple>
+using std::array;
 using std::tuple;
 #endif
 
@@ -448,6 +452,11 @@ struct Layout {
         return slice(spn);
     }
 
+    CALLABLE_ANY auto slice(const array<tuple<size_t, size_t>, MAX_RANK> &params, size_t num_params) const {
+        span<const tuple<size_t, size_t>> spn{params.data(), num_params};
+        return slice(spn);
+    }
+
     CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
         const size_t cur_rank = rank();
         const size_t new_rank = extents_vec.size();
@@ -613,6 +622,105 @@ struct Layout {
 
     CALLABLE_ANY auto cbegin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
     CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
+};
+
+struct Tile {
+    const size_t rank;
+    size_t extents[Layout::MAX_RANK]; //< Number of tiles in each dimension
+    size_t dims[Layout::MAX_RANK];    //< Number of elements in each tile in each dimension
+
+    Tile() = default;
+    CALLABLE_ANY Tile(span<const size_t> &&layout_extents, span<const size_t> &tile_dim) : rank{layout_extents.size()} {
+#ifdef __CUDA_ARCH__
+        assert(rank <= Layout::MAX_RANK);
+#endif
+        for (size_t i = 0; i < rank; ++i) {
+            dims[i] = tile_dim[i];
+            extents[i] = (layout_extents[i] + dims[i] - 1) / dims[i];
+        }
+    }
+
+    /**
+     * @brief The total number of tiles
+     */
+    CALLABLE_ANY size_t size() const {
+        size_t num = 1;
+        for (size_t i = 0; i < rank; ++i) {
+            num *= extents[i];
+        }
+        return num;
+    }
+
+    /**
+     * @brief Convert a flat index to a tile coordinate
+     * @param idx The flat index to convert to a tile coordinate
+     * @return A fixed-sized array of length Layout::MAX_RANK containing the
+     *   tile coordinate. Only the first `rank` elements are valid.
+     */
+    CALLABLE_ANY tuple<array<size_t, Layout::MAX_RANK>, bool> unravel(size_t idx) const {
+        array<size_t, Layout::MAX_RANK> out;
+        bool in_bounds = true;
+        size_t acc = 1;
+        for (size_t i = 0; i < rank; ++i) {
+            size_t j = rank - 1 - i;
+            out[j] = idx / acc;
+            out[j] = j == 0 ? out[j] : out[j] % extents[j];
+            acc *= extents[j];
+
+            if (out[j] >= extents[j]) {
+                in_bounds = false;
+                break;
+            }
+        }
+        return {out, in_bounds};
+    }
+
+    // CALLABLE_ANY array<tuple<size_t, size_t>, Layout::MAX_RANK>
+    // slice(const array<size_t, Layout::MAX_RANK> &tile_coords) const {
+    //     array<tuple<size_t, size_t>, Layout::MAX_RANK> out;
+
+    //     for (size_t i = 0; i < rank; ++i) {
+    //         const size_t start = min(tile_coords[i] * dims[i], extents[i]);
+    //         const size_t end = min(start + dims[i], extents[i]);
+    //         out[i] = {start, end};
+    //     }
+    //     return out;
+    // }
+
+    // CALLABLE_ANY array<tuple<size_t, size_t>, Layout::MAX_RANK> slice(const size_t idx) const {
+    //     array<tuple<size_t, size_t>, Layout::MAX_RANK> out;
+    //     const auto tile_coords = unravel(idx);
+
+    //     for (size_t i = 0; i < rank; ++i) {
+    //         const size_t start = min(tile_coords[i] * dims[i], extents[i]);
+    //         const size_t end = min(start + dims[i], extents[i]);
+    //         out[i] = {start, end};
+    //     }
+    //     return out;
+    // }
+
+    // CALLABLE_ANY array<tuple<size_t, size_t>, Layout::MAX_RANK> slice(size_t idx) const {
+    //     array<tuple<size_t, size_t>, Layout::MAX_RANK> out;
+    //     size_t acc = 1;
+
+    //     for (size_t i = 0; i < rank; ++i) {
+    //         // Convert flat index to tile coordinate for dim j
+    //         size_t j = rank - 1 - i;
+    //         size_t coord = idx / acc;
+    //         coord = j == 0 ? coord : coord % extents[j];
+    //         acc *= extents[j];
+
+    //         // Convert tile coordinate to start and end points in the original layout
+    //         const size_t start = min(coord * dims[j], extents[j]);
+    //         const size_t end = min(start + dims[j], extents[j]);
+    //         out[j] = {start, end};
+    //         // tuple<size_t, size_t> &t = out[j];
+    //         // get<0>(t) = start;
+    //         // get<1>(t) = end;
+    //     }
+
+    //     return out;
+    // }
 };
 
 CALLABLE_HOST void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {

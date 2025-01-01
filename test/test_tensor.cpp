@@ -251,6 +251,7 @@ int main(int argc, char **argv) {
 
 #ifdef __CUDACC__
     test_cuda();
+    cudaDeviceSynchronize();
 #endif
 
     std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
