@@ -62,6 +62,9 @@ template <typename T, Device device_type> class _Tensor {
         CALLABLE_ANY value_type &operator*() const { return data[*offsets]; }
     };
 
+    value_type &operator[](size_t i) { return data_[i]; }
+    const value_type &operator[](size_t i) const { return data_[i]; }
+
     CALLABLE_ANY auto begin() const { return Iterator{data_, layout_.begin()}; }
 
     CALLABLE_ANY auto end() const { return Iterator{data_, layout_.end()}; }

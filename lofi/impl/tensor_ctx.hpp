@@ -110,7 +110,6 @@ void copy(std::shared_ptr<TensorCtx<T, DST>> &dst, const std::shared_ptr<TensorC
  * @brief element-wise addition of two tensors
  */
 template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T &rhs) {
-    std::cout << "CPU add" << std::endl;
     add(out->data, lhs->data, rhs);
 
     // if (no_grad_) {
@@ -131,3 +130,23 @@ template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, 
 // void add(TensorCtx<T, Device::CPU> &out, const TensorCtx<T, Device::CPU> &lhs, const T &rhs) {
 //     add_tensor(out.data, lhs.data, rhs);
 // }
+
+/**
+ * @brief element-wise addition of two tensors
+ */
+template <typename T, Device D> void subtract(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T &rhs) {
+    subtract(out->data, lhs->data, rhs);
+
+    // if (no_grad_) {
+    //     return;
+    // }
+
+    // out->prev = {lhs};
+    // lhs->degrees++;
+    // out->op = "+";
+
+    // out->backward = [&out, &lhs]() {
+    //     add<T, D>(lhs.grad, lhs.grad, out.grad);
+    // };
+}
+

@@ -32,6 +32,70 @@ template <typename T, Device D> void test_iterator_traits() {
     static_assert(std::ranges::input_range<elements_t>);
 }
 
+// x is broadcasted to z, but using a rvalue to a span, make sure
+// the span is forwarded correctly
+template <typename T, Device D> void test_broadcast() {
+    Layout z_layout({2, 3, 4});
+    Layout x_layout({2, 3, 1});
+
+    T* z_data = new T[z_layout.size()];
+    T* x_data = new T[x_layout.size()];
+    _Tensor<T, D> z(z_layout, z_data);
+    _Tensor<T, D> x(x_layout, x_data);
+
+    auto x_bcast_layout = x_layout.broadcast(z_layout.extents());
+    _Tensor<T, D> x_bcast(x_bcast_layout, x_data);
+
+    is_equal(x_bcast.rank(), 3);
+    is_equal(x_bcast.size(), 2 * 3 * 4);
+    is_equal(x_bcast.extents(), std::vector<size_t>({2, 3, 4}));
+    is_equal(x_bcast.layout().strides(), std::vector<ssize_t>({3, 1, 0}));
+    is_equal(x_bcast.layout().mod(), 6);
+
+    delete [] z_data;
+    delete [] x_data;
+}
+
+template <typename T, Device D> void test_touch_elements_once() {
+    std::vector<std::tuple<std::vector<size_t>, array<size_t, MAX_RANK>>> tests = {
+        {{20, 4, 8}, {1, 1, 1}}, // tensor extents, tile extents
+        {{20, 4, 8}, {1, 2, 2}},      {{20, 4, 8}, {1, 2, 3}}, {{20, 4, 8}, {1, 3, 3}},
+        {{20, 4, 8}, {1, 4, 1}},      {{20, 4, 8}, {6, 1, 1}}, {{2, 3, 4, 5}, {1, 1, 1, 1}},
+        {{2, 3, 4, 5}, {2, 1, 1, 5}}, {{100, 101}, {7, 8}},    {{100, 101}, {500, 500}},
+    };
+
+    for (auto [extents, tile_extents] : tests) {
+        auto x = Tensor<T, D>::zeros(extents);
+        auto x_host = Tensor<T, Device::CPU>::empty_like(x);
+        const auto x_expected = Tensor<T, Device::CPU>::ones_like(x);
+        touch_elements_once(x.data(), tile_extents);
+        copy(x_host, x);
+        is_equal(x_host.data(), x_expected.data());
+    }
+}
+
+template <typename T, Device D> void touch_broadcast_elements() {
+    std::vector<std::tuple<std::vector<size_t>, std::vector<size_t>, array<size_t, MAX_RANK>, size_t>> tests = {
+        {{1, 4, 8}, {20, 4, 8}, {1, 1, 1}, 20}, // tensor extents, broadcast extents, tile extents, expected counts
+        {{4, 8}, {20, 4, 8}, {1, 1, 1}, 20},
+        {{4, 8, 1}, {4, 8, 17}, {3, 4, 5}, 17},
+    };
+
+    for (auto [extents, bcast_extents, tile_extents, expected_value] : tests) {
+        auto x = Tensor<T, D>::zeros(extents);                   // src tensor on D
+        auto x_host = Tensor<T, Device::CPU>::empty_like(x);     // src tensor on host
+        auto x_expected = Tensor<T, Device::CPU>::empty_like(x); // expected tensor on host
+        x_expected = expected_value;
+
+        auto x_bcast_layout = x.data().layout().broadcast(bcast_extents);
+        auto x_bcast = x.data().with_layout(x_bcast_layout);
+
+        touch_elements_once(x_bcast, tile_extents);
+        copy(x_host.data(), x.data());
+        is_equal(x_host.data(), x_expected.data());
+    }
+}
+
 template <typename T, Device D> void test_add_scalar() {
     Tensor<T, Device::CPU> a_host({2, 4, 4});
     fill_tensor(a_host);
@@ -62,67 +126,42 @@ template <typename T, Device D> void test_add_scalar() {
     is_close(c_host.ctx()->data, c_expected.ctx()->data);
 }
 
-// x is broadcasted to z, but using a rvalue to a span, make sure
-// the span is forwarded correctly
-template <typename T, Device D> void test_broadcast() {
-    Layout z_layout({2, 3, 4});
-    Layout x_layout({2, 3, 1});
+template <typename T, Device D> void test_subtract_scalar() {
+    Tensor<T, Device::CPU> a_host({2, 4, 4});
+    fill_tensor(a_host);
 
-    T* z_data = new T[z_layout.size()];
-    T* x_data = new T[x_layout.size()];
-    _Tensor<T, D> z(z_layout, z_data);
-    _Tensor<T, D> x(x_layout, x_data);
+    auto c_expected = Tensor<T, Device::CPU>::empty_like(a_host);
+    const T scalar{7.432};
 
-    auto x_bcast_layout = x_layout.broadcast(z_layout.extents());
-    _Tensor<T, D> x_bcast(x_bcast_layout, x_data);
+    auto a = Tensor<T, D>::empty_like(a_host);
+    copy(a, a_host);
 
-    is_equal(x_bcast.rank(), 3);
-    is_equal(x_bcast.size(), 2 * 3 * 4);
-    is_equal(x_bcast.extents(), std::vector<size_t>({2, 3, 4}));
-    is_equal(x_bcast.layout().strides(), std::vector<ssize_t>({3, 1, 0}));
-    is_equal(x_bcast.layout().mod(), 6);
+    T *a_data = a_host.data_ptr();
+    T *c_data = c_expected.data_ptr();
 
-    delete [] z_data;
-    delete [] x_data;
-}
-
-template <typename T, Device D> void test_touch_elements_once() {
-    std::vector<std::tuple<std::vector<size_t>, array<size_t, MAX_RANK>>> tests = {
-        {{20, 4, 8}, {1, 1, 1}},  // tensor extents, tile extents
-        {{20, 4, 8}, {1, 2, 2}},
-        {{20, 4, 8}, {1, 2, 3}},
-        {{20, 4, 8}, {1, 3, 3}},
-        {{20, 4, 8}, {1, 4, 1}},
-        {{20, 4, 8}, {6, 1, 1}},
-        {{2, 3, 4, 5}, {1, 1, 1, 1}},
-        {{2, 3, 4, 5}, {2, 1, 1, 5}},
-    };
-
-    for (auto [extents, tile_extents] : tests) {
-        auto x = Tensor<T, D>::zeros(extents);
-        auto x_host = Tensor<T, Device::CPU>::empty_like(x);
-        const auto x_expected = Tensor<T, Device::CPU>::ones_like(x);
-        touch_elements_once(x.data(), tile_extents);
-        copy(x_host, x);
-        is_equal(x_host.data(), x_expected.data());
+    for (auto i : a_host.layout()) {
+        c_data[i] = a_data[i] - scalar;
     }
+
+    // auto a_i = a_host.begin();
+    // auto c_i = c_expected.begin();
+
+    // for (; a_i != a_host.end(); ++a_i, ++c_i) {
+    //     *c_i = *a_i - scalar;
+    // }
+
+    auto c = a - scalar;
+
+    is_equal(c.rank(), a.rank());
+    is_equal(c.size(), a.size());
+    is_equal(c.extents(), a.extents());
+    is_equal(c.strides(), a.strides());
+
+    auto c_host = Tensor<T, Device::CPU>::empty_like(c);
+    copy(c_host, c);
+
+    is_close(c_host.ctx()->data, c_expected.ctx()->data);
 }
-
-// template <typename T> void test_subtract_scalar() {
-//     Tensor<T> a({2, 4, 4});
-//     auto c = Tensor<T>::empty_like(a);
-//     auto expected_c = Tensor<T>::empty_like(a);
-//     const T scalar{7.432};
-
-//     fill_tensor(a);
-
-//     for (auto [c_i, a_i] : zip(expected_c, a)) {
-//         c_i = a_i - scalar;
-//     }
-
-//     subtract(c, a, scalar);
-//     is_close(c, expected_c);
-// }
 
 // template <typename T> void test_multiply_scalar() {
 //     Tensor<T> a({2, 4, 4});
@@ -233,6 +272,7 @@ void test_cpp() {
     test_construct<float, dev>();
     test_iterator_traits<float, dev>();
     test_add_scalar<float, dev>();
+    test_subtract_scalar<float, dev>();
 
     // test_subtract_scalar<float>();
     // test_multiply_scalar<float>();
@@ -242,17 +282,19 @@ void test_cpp() {
     test_broadcast<float, dev>();
 
     test_touch_elements_once<float, dev>();
+    touch_broadcast_elements<float, dev>();
 }
 
 #ifdef __CUDACC__
 void test_cuda() {
-    std::cout << "GPU: ----------------------" << std::endl;
     constexpr auto dev = Device::CUDA;
     test_construct<float, dev>();
     test_iterator_traits<float, dev>();
     test_broadcast<float, dev>();
     test_add_scalar<float, dev>();
+    test_subtract_scalar<float, dev>();
     test_touch_elements_once<float, dev>();
+    touch_broadcast_elements<float, dev>();
 }
 #endif
 

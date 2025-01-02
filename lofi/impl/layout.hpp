@@ -193,13 +193,13 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
     return broadcast_extents(bcast_exts, extent_a, extent_b);
 }
 
-struct Tile {
+struct TileDescriptor {
     const size_t rank;
     size_t extents[MAX_RANK]; //< Number of tiles in each dimension
     size_t dims[MAX_RANK];    //< Number of elements in each tile in each dimension
 
-    Tile() = default;
-    CALLABLE_ANY Tile(span<const size_t> &&layout_extents, span<const size_t> &tile_dims)
+    TileDescriptor() = default;
+    CALLABLE_ANY TileDescriptor(span<const size_t> &&layout_extents, span<const size_t> &tile_dims)
         : rank{layout_extents.size()} {
 #ifdef __CUDA_ARCH__
         assert(rank <= MAX_RANK);
@@ -210,7 +210,7 @@ struct Tile {
         }
     }
 
-    CALLABLE_ANY Tile(span<const size_t> &&layout_extents, const array<size_t, MAX_RANK> &tile_dims)
+    CALLABLE_ANY TileDescriptor(span<const size_t> &&layout_extents, const array<size_t, MAX_RANK> &tile_dims)
         : rank(layout_extents.size()) {
 #ifdef __CUDA_ARCH__
         assert(rank <= MAX_RANK);
@@ -232,43 +232,14 @@ struct Tile {
         return num;
     }
 
-    // /**
-    //  * @brief Convert a flat index to a tile coordinate
-    //  * @param idx The flat index to convert to a tile coordinate
-    //  * @return A fixed-sized array of length Layout::MAX_RANK containing the
-    //  *   tile coordinate. Only the first `rank` elements are valid.
-    //  */
-    // CALLABLE_ANY tuple<array<size_t, MAX_RANK>, bool> unravel(size_t idx) const {
-    //     array<size_t, MAX_RANK> out;
-    //     bool in_bounds = true;
-    //     size_t acc = 1;
-    //     for (size_t i = 0; i < rank; ++i) {
-    //         size_t j = rank - 1 - i;
-    //         out[j] = idx / acc;
-    //         out[j] = j == 0 ? out[j] : out[j] % extents[j];
-    //         acc *= extents[j];
-
-    //         if (out[j] >= extents[j]) {
-    //             in_bounds = false;
-    //             break;
-    //         }
-    //     }
-    //     return {out, in_bounds};
-    // }
-
-    // CALLABLE_ANY array<tuple<size_t, size_t>, MAX_RANK> slice(const array<size_t, MAX_RANK> &tile_coords,
-    //                                                           span<const size_t> &&layout_extents) const {
-    //     array<tuple<size_t, size_t>, MAX_RANK> slice_params;
-
-    //     for (size_t i = 0; i < rank; ++i) {
-    //         const size_t start = min(tile_coords[i] * dims[i], layout_extents[i]);
-    //         const size_t end = min(start + dims[i], layout_extents[i]);
-    //         slice_params[i] = {start, end};
-    //     }
-
-    //     return slice_params;
-    // }
-
+    /**
+     * @brief Convert a flat index to a tile coordinate
+     * @param idx The flat index to convert to a tile coordinate
+     * @return A fixed-sized array of length Layout::MAX_RANK containing the
+     *   tile coordinate. Only the first `rank` elements are valid. The 2nd
+     *   element of the tuple is true if the tile coordinate is within the
+     *   bounds of the layout.
+     */
     CALLABLE_ANY tuple<array<tuple<size_t, size_t>, MAX_RANK>, bool> slice(size_t idx,
                                                                            span<const size_t> &&layout_extents) const {
         array<tuple<size_t, size_t>, MAX_RANK> slice_params;
@@ -562,7 +533,7 @@ struct Layout {
         return slice(spn);
     }
 
-    CALLABLE_ANY tuple<Layout, bool> slice(const size_t idx, const Tile &tile) const {
+    CALLABLE_ANY tuple<Layout, bool> slice(const size_t idx, const TileDescriptor &tile) const {
         auto [slice_params, in_bounds] = tile.slice(idx, extents());
         auto layout = slice(slice_params, rank());
         return {layout, in_bounds};

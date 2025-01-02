@@ -2,6 +2,7 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <type_traits>
 #include <unordered_set>
 
 #include <lofi/cuda_util.hpp>
@@ -245,6 +246,7 @@ template <typename T, Device D> class Tensor {
         return out;
     }
 
+    CALLABLE_HOST const Layout& layout() const { return ctx_->layout; }
     CALLABLE_HOST size_t rank() const { return ctx_->rank(); }
     CALLABLE_HOST size_t size() const { return ctx_->size(); }
     CALLABLE_HOST size_t mod() const { return ctx_->mod(); }
@@ -260,6 +262,19 @@ template <typename T, Device D> class Tensor {
     CALLABLE_HOST tensor_data_type &grad() { return ctx_->grad; }
     CALLABLE_HOST const tensor_data_type &grad() const { return ctx_->grad; }
 
+    CALLABLE_HOST T* data_ptr() { return ctx_->data.data();}
+    CALLABLE_HOST T* grad_ptr() { return ctx_->grad.data();}
+
+    template <typename U>
+        requires std::integral<U> || std::floating_point<U>
+    CALLABLE_HOST Tensor &operator=(const U &value) {
+        fill_value(ctx_->data, static_cast<T>(value));
+        return *this;
+    }
+
+    CALLABLE_HOST Tensor broadcast(const std::vector<size_t> &extents) const {
+        return Tensor(ctx_->layout.broadcast(extents));
+    }
     // CALLABLE_HOST fill(value_type value) {
     //     ctx_->fill_value(value);
     // }
@@ -281,6 +296,12 @@ template <typename T, Device D> class Tensor {
     CALLABLE_HOST Tensor operator+(const T &scalar) {
         Tensor out(ctx_->extents());
         add(out.ctx_, ctx_, scalar);
+        return out;
+    }
+
+    CALLABLE_HOST Tensor operator-(const T &scalar) {
+        Tensor out(ctx_->extents());
+        subtract(out.ctx_, ctx_, scalar);
         return out;
     }
 };

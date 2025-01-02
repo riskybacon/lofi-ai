@@ -22,6 +22,21 @@ template <typename T> __global__ void add_kernel(T *z, const T *x, T y, const si
     }
 }
 
+template <typename T>
+__global__ void subtract_kernel(T *z, const T *x, const T *y, const size_t n) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        z[i] = x[i] - y[i];
+    }
+}
+
+template <typename T> __global__ void subtract_kernel(T *z, const T *x, T y, const size_t n) {
+    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        z[i] = x[i] - y;
+    }
+}
+
 template <typename T, Device DST, Device SRC>
 CALLABLE_HOST void copy(_Tensor<T, DST> &dst, const _Tensor<T, SRC> &src, cudaMemcpyKind kind) {
     if (dst.size() != src.size()) {
@@ -55,7 +70,24 @@ template <typename T> CALLABLE_HOST void add(_Tensor<T, CUDA> &z, const _Tensor<
     add_kernel<<<blocks, threads>>>(z.data(), x.data(), y, z.size());
 }
 
-template <typename T> __global__ void fill_tensor_with_layout_offsets_kernel(T *data, Layout *layout, Tile *tile) {
+template <typename T>
+CALLABLE_HOST void subtract(_Tensor<T, CUDA> &z, const _Tensor<T, CUDA> &x, const _Tensor<T, CUDA> &y) {
+    const unsigned int size = z.size();
+    const dim3 threads = {32, 1, 1};
+    const dim3 blocks = {(size + threads.x - 1) / threads.x, 1, 1};
+
+    subtract_kernel<<<blocks, threads>>>(z.data(), x.data(), y.data(), z.size());
+}
+
+template <typename T> CALLABLE_HOST void subtract(_Tensor<T, CUDA> &z, const _Tensor<T, CUDA> &x, const T &y) {
+    const unsigned int size = z.size();
+    const dim3 threads = {32, 1, 1};
+    const dim3 blocks = {(size + threads.x - 1) / threads.x, 1, 1};
+    subtract_kernel<<<blocks, threads>>>(z.data(), x.data(), y, z.size());
+}
+
+template <typename T>
+__global__ void fill_tensor_with_layout_offsets_kernel(T *data, Layout *layout, TileDescriptor *tile) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const auto [tile_layout, in_bounds] = layout->slice(tid, *tile);
 
@@ -73,7 +105,7 @@ template <typename T> CALLABLE_HOST void fill_tensor_with_layout_offsets(_Tensor
     const Layout &layout = x.layout();
     size_t tile_dim[3] = {1, 4, 1};
     span<const size_t> tile_dim_span{tile_dim};
-    Tile tile(layout.extents(), tile_dim_span);
+    TileDescriptor tile(layout.extents(), tile_dim_span);
 
     const dim3 threads = {32, 1, 1}; // threads per block
     const unsigned int tile_size = tile.size();
@@ -96,9 +128,9 @@ template <typename T> CALLABLE_HOST void fill_tensor_with_layout_offsets(_Tensor
     // std::cout << "elems_per_block=" << elems_per_block << std::endl;
 }
 
-template <typename T> __global__ void touch_elements_once_kernel(T *data, Layout *layout, Tile *tile) {
+template <typename T> __global__ void touch_elements_once_kernel(T *data, Layout *layout, TileDescriptor *tile_descr) {
     const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto [tile_layout, in_bounds] = layout->slice(tid, *tile);
+    const auto [tile_layout, in_bounds] = layout->slice(tid, *tile_descr);
 
     if (!in_bounds) {
         return;
@@ -109,19 +141,22 @@ template <typename T> __global__ void touch_elements_once_kernel(T *data, Layout
     }
 }
 
+/**
+ * @brief Touch each element in the tensor once. Broadcasted tensors may have some elements repeated.
+ */
 template <typename T>
 CALLABLE_HOST void touch_elements_once(_Tensor<T, CUDA> &x, const array<size_t, MAX_RANK> &tile_dims) {
     const Layout &layout = x.layout();
-    Tile tile(layout.extents(), tile_dims);
+    TileDescriptor tile_descr(layout.extents(), tile_dims);
 
     const dim3 threads = {32, 1, 1}; // threads per block
-    const unsigned int tile_size = tile.size();
+    const unsigned int tile_size = tile_descr.size();
     const dim3 blocks = {(tile_size + threads.x - 1) / threads.x, 1, 1};
 
-    auto x_layout = copy_to_cuda(x.layout());
-    auto x_tile = copy_to_cuda(tile);
+    auto d_layout = copy_to_cuda(x.layout());
+    auto d_tile_descr = copy_to_cuda(tile_descr);
 
-    touch_elements_once_kernel<<<blocks, threads>>>(x.data(), x_layout.get(), x_tile.get());
+    touch_elements_once_kernel<<<blocks, threads>>>(x.data(), d_layout.get(), d_tile_descr.get());
 }
 
 template <typename T> __global__ void fill_value_kernel(T *arr, size_t n, T val) {

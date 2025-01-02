@@ -74,26 +74,29 @@ CALLABLE_HOST void copy(_Tensor<T, Device::CPU> &dst, const _Tensor<T, Device::C
 //     }
 // }
 
+/**
+ * @brief Touch each element in the tensor once. Broadcasted tensors may have some elements repeated.
+ */
 template <typename T>
 CALLABLE_HOST void touch_elements_once(_Tensor<T, Device::CPU> &x, const array<size_t, MAX_RANK> &tile_dims) {
     const Layout &layout = x.layout();
-    Tile tile(layout.extents(), tile_dims);
+    TileDescriptor tile_descr(layout.extents(), tile_dims);
 
     const unsigned int threads = 32;
-    const unsigned int tile_size = tile.size();
+    const unsigned int tile_size = tile_descr.size();
     const unsigned int blocks = (tile_size + threads - 1) / threads;
 
     for (size_t block = 0; block < blocks; ++block) {
         for (size_t thread = 0; thread < threads; ++thread) {
             const size_t tid = block * threads + thread;
+            const auto [tile_layout, in_bounds] = layout.slice(tid, tile_descr);
 
-            const auto [tile_layout, in_bounds] = layout.slice(tid, tile);
             if (!in_bounds) {
                 continue;
             }
 
-            for (auto offset : tile_layout) {
-                x.data()[offset] += 1;
+            for (auto i : tile_layout) {
+                x[i] += 1;
             }
         }
     }
@@ -325,4 +328,9 @@ std::tuple<bool, std::string> is_close_helper(const _Tensor<T, Device::CPU> &a, 
 template <typename T>
 void add(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
+}
+
+template <typename T>
+void subtract(_Tensor<T, Device::CPU> &z, const _Tensor<T, Device::CPU> &x, const T &y) {
+    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
 }
