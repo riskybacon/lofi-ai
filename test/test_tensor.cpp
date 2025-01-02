@@ -86,15 +86,26 @@ template <typename T, Device D> void test_broadcast() {
     delete [] x_data;
 }
 
-template <typename T, Device D> void test_fill_with_layout_offsets() {
-    Tensor<T, D> x({20, 4, 8});
+template <typename T, Device D> void test_touch_elements_once() {
+    std::vector<std::tuple<std::vector<size_t>, array<size_t, MAX_RANK>>> tests = {
+        {{20, 4, 8}, {1, 1, 1}},  // tensor extents, tile extents
+        {{20, 4, 8}, {1, 2, 2}},
+        {{20, 4, 8}, {1, 2, 3}},
+        {{20, 4, 8}, {1, 3, 3}},
+        {{20, 4, 8}, {1, 4, 1}},
+        {{20, 4, 8}, {6, 1, 1}},
+        {{2, 3, 4, 5}, {1, 1, 1, 1}},
+        {{2, 3, 4, 5}, {2, 1, 1, 5}},
+    };
 
-    fill_tensor_with_layout_offsets(x.data());
-
-    auto x_host = Tensor<T, Device::CPU>::empty_like(x);
-    copy(x_host, x);
-
-    std::cout << "x=\n" << x_host.data() << std::endl;
+    for (auto [extents, tile_extents] : tests) {
+        auto x = Tensor<T, D>::zeros(extents);
+        auto x_host = Tensor<T, Device::CPU>::empty_like(x);
+        const auto x_expected = Tensor<T, Device::CPU>::ones_like(x);
+        touch_elements_once(x.data(), tile_extents);
+        copy(x_host, x);
+        is_equal(x_host.data(), x_expected.data());
+    }
 }
 
 // template <typename T> void test_subtract_scalar() {
@@ -219,29 +230,29 @@ template <typename T, Device D> void test_fill_with_layout_offsets() {
 
 void test_cpp() {
     constexpr auto dev = Device::CPU;
-    // test_construct<float, dev>();
-    // test_iterator_traits<float, dev>();
-    // test_add_scalar<float, dev>();
+    test_construct<float, dev>();
+    test_iterator_traits<float, dev>();
+    test_add_scalar<float, dev>();
 
     // test_subtract_scalar<float>();
     // test_multiply_scalar<float>();
     // test_divide_scalar<float>();
     // test_add_tensor<float>();
 
-    // test_broadcast<float, dev>();
+    test_broadcast<float, dev>();
 
-    test_fill_with_layout_offsets<float, dev>();
+    test_touch_elements_once<float, dev>();
 }
 
 #ifdef __CUDACC__
 void test_cuda() {
     std::cout << "GPU: ----------------------" << std::endl;
     constexpr auto dev = Device::CUDA;
-    // test_construct<float, dev>();
-    // test_iterator_traits<float, dev>();
-    // test_broadcast<float, dev>();
-    // test_add_scalar<float, dev>();
-    test_fill_with_layout_offsets<float, dev>();
+    test_construct<float, dev>();
+    test_iterator_traits<float, dev>();
+    test_broadcast<float, dev>();
+    test_add_scalar<float, dev>();
+    test_touch_elements_once<float, dev>();
 }
 #endif
 

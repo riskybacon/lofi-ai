@@ -61,17 +61,47 @@ CALLABLE_HOST void copy(_Tensor<T, Device::CPU> &dst, const _Tensor<T, Device::C
     std::copy(src.data(), src.data() + src.size(), dst.data());
 }
 
+// template <typename T>
+// CALLABLE_HOST void fill_tensor_with_layout_offsets(_Tensor<T,Device::CPU> &tensor) {
+
+//     auto t_i = tensor.begin();
+//     auto l_i = tensor.layout().begin();
+
+//     while (t_i != tensor.end()) {
+//         *t_i = *l_i;
+//         ++t_i;
+//         ++l_i;
+//     }
+// }
+
 template <typename T>
-CALLABLE_HOST void fill_tensor_with_layout_offsets(_Tensor<T,Device::CPU> &tensor) {
+CALLABLE_HOST void touch_elements_once(_Tensor<T, Device::CPU> &x, const array<size_t, MAX_RANK> &tile_dims) {
+    const Layout &layout = x.layout();
+    Tile tile(layout.extents(), tile_dims);
 
-    auto t_i = tensor.begin();
-    auto l_i = tensor.layout().begin();
+    const unsigned int threads = 32;
+    const unsigned int tile_size = tile.size();
+    const unsigned int blocks = (tile_size + threads - 1) / threads;
 
-    while (t_i != tensor.end()) {
-        *t_i = *l_i;
-        ++t_i;
-        ++l_i;
+    for (size_t block = 0; block < blocks; ++block) {
+        for (size_t thread = 0; thread < threads; ++thread) {
+            const size_t tid = block * threads + thread;
+
+            const auto [tile_layout, in_bounds] = layout.slice(tid, tile);
+            if (!in_bounds) {
+                continue;
+            }
+
+            for (auto offset : tile_layout) {
+                x.data()[offset] += 1;
+            }
+        }
     }
+}
+
+template <typename T>
+CALLABLE_HOST void fill_value(_Tensor<T, Device::CPU> &tensor, const T &v) {
+    std::fill(std::begin(tensor), std::end(tensor), v);
 }
 
 // template <typename T, typename Func>

@@ -222,14 +222,27 @@ template <typename T, Device D> class Tensor {
     // Tensor(context_ptr_type &&ctx) : ctx_(ctx) {}
 
     CALLABLE_HOST static Tensor empty_like(const Tensor &t) { 
-      std::vector<size_t> extents(t.extents().begin(), t.extents().end());
-      return Tensor(extents); 
+        std::vector<size_t> extents(t.extents().begin(), t.extents().end());
+        return Tensor(extents); 
     }
 
     template<typename T1, Device D1>
     CALLABLE_HOST static Tensor empty_like(const Tensor<T1, D1> &t) { 
-      std::vector<size_t> extents(t.extents().begin(), t.extents().end());
-      return Tensor(extents); 
+        std::vector<size_t> extents(t.extents().begin(), t.extents().end());
+        return Tensor(extents); 
+    }
+
+    template <typename T1, Device D1> CALLABLE_HOST static Tensor ones_like(const Tensor<T1, D1> &t) {
+        std::vector<size_t> extents(t.extents().begin(), t.extents().end());
+        Tensor out(extents);
+        fill_value(out.ctx_->data, value_type(1));
+        return out;
+    }
+
+    CALLABLE_HOST static Tensor zeros(const std::vector<size_t> &extents) {
+        Tensor out(extents);
+        fill_value(out.ctx_->data, value_type(0));
+        return out;
     }
 
     CALLABLE_HOST size_t rank() const { return ctx_->rank(); }
