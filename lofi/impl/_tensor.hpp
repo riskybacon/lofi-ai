@@ -1,3 +1,4 @@
+#if 0
 #pragma once
 
 #include <lofi/cuda_util.hpp>
@@ -76,3 +77,4 @@ template <typename T, Device device_type> class _Tensor {
 
 #include <lofi/ops/cpu.hpp>
 #include <lofi/ops/cuda.hpp>
+#endif

@@ -3,7 +3,7 @@
 
 #include <lofi/cuda_util.hpp>
 #include <lofi/device.hpp>
-#include <lofi/impl/_tensor.hpp>
+#include <lofi/vector.hpp>
 
 static size_t ref_count = 0;
 static bool no_grad_ = false;
@@ -31,26 +31,26 @@ template <typename T, Device D> std::shared_ptr<T[]> make_buffer(const size_t si
 
 template <typename T, Device D> struct TensorCtx {
     using value_type = T;
-    using tensor_type = _Tensor<value_type, D>;
+    using vector_type = Vector<value_type, D>;
 
     const Layout layout;
     std::shared_ptr<T[]> buffer;
 
-    tensor_type data;
-    tensor_type grad;
+    vector_type data;
+    vector_type grad;
 
-    CALLABLE_HOST TensorCtx(const std::vector<size_t> &extents) 
+    CALLABLE_HOST TensorCtx(const std::vector<size_t> &extents)
     : layout(extents)
-    , buffer(make_buffer<T,D>(layout.size() * 2)) 
+    , buffer(make_buffer<T, D>(layout.size() * 2))
     , data(layout, buffer.get())
-    , grad(layout, buffer.get() + layout.size()) {}
+    , grad(layout, buffer.get() + layout.size())
     {}
 
-    CALLABLE_HOST TensorCtx(span<const size_t> &extents) 
+    CALLABLE_HOST TensorCtx(span<const size_t> &extents)
     : layout(extents)
-    , buffer(make_buffer<T,D>(layout.size() * 2)) 
+    , buffer(make_buffer<T, D>(layout.size() * 2))
     , data(layout, buffer.get())
-    , grad(layout, buffer.get() + layout.size()) {}
+    , grad(layout, buffer.get() + layout.size())
     {}
 
     CALLABLE_ANY size_t rank() const { return layout.rank(); }
@@ -107,7 +107,7 @@ void copy(std::shared_ptr<TensorCtx<T, DST>> &dst, const std::shared_ptr<TensorC
 }
 
 /**
- * @brief element-wise addition of two tensors
+ * @brief element-wise addition of a tensor and a scalar
  */
 template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T &rhs) {
     add(out->data, lhs->data, rhs);
@@ -132,21 +132,22 @@ template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, 
 // }
 
 /**
- * @brief element-wise addition of two tensors
+ * @brief element-wise subtraction of a tensor and a scalar
  */
 template <typename T, Device D> void subtract(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T &rhs) {
     subtract(out->data, lhs->data, rhs);
-
-    // if (no_grad_) {
-    //     return;
-    // }
-
-    // out->prev = {lhs};
-    // lhs->degrees++;
-    // out->op = "+";
-
-    // out->backward = [&out, &lhs]() {
-    //     add<T, D>(lhs.grad, lhs.grad, out.grad);
-    // };
 }
 
+/**
+ * @brief element-wise multiplication of a tensor and a scalar
+ */
+template <typename T, Device D> void multiply(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T& rhs) {
+    multiply(out->data, lhs->data, rhs);
+}
+
+/**
+ * @brief element-wise division of a tensor and a scalar
+ */
+template <typename T, Device D> void divide(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T& rhs) {
+    divide(out->data, lhs->data, rhs);
+}
