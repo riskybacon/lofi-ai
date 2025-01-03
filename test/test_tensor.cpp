@@ -82,9 +82,7 @@ template <typename T, Device D> void touch_broadcast_elements() {
         auto x_expected = Tensor<T, Device::CPU>::empty_like(x); // expected tensor on host
         x_expected = expected_value;
 
-        auto x_bcast_layout = x.data().layout().broadcast(bcast_extents);
-        auto x_bcast = x.data().with_layout(x_bcast_layout);
-
+        auto x_bcast = x.data().broadcast(bcast_extents);
         touch_elements_once(x_bcast, tile_extents);
         copy(x_host.data(), x.data());
         is_close(x_host.data(), x_expected.data());

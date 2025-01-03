@@ -76,7 +76,18 @@ class Vector {
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
 
-    
+    CALLABLE_HOST Vector broadcast(const std::vector<size_t> &extents) const {
+        return Vector(layout_.broadcast(extents), size_, data_);
+    }
+
+    CALLABLE_ANY Vector broadcast(span<const size_t> &extents) const {
+        return Vector(layout_.broadcast(extents), size_, data_);
+    }
+
+    CALLABLE_ANY Vector broadcast(span<const size_t> &&extents) const {
+        return broadcast(extents);
+    }
+
     CALLABLE_ANY const value_type &operator[](const size_t idx) const {
         if constexpr (_BOUNDS_CHECK) {
             vector_bounds_check(idx, size());
