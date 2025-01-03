@@ -47,9 +47,11 @@ class Vector {
     Vector(const Vector &) = delete;
     Vector &operator=(const Vector &) = delete;
 
-    CALLABLE_ANY const Layout &layout() const { return layout_; }
     CALLABLE_ANY value_type *data() const { return data_; }
     CALLABLE_ANY size_t size() const { return layout_.size(); }
+
+    CALLABLE_ANY const Layout &layout() const { return layout_; }
+    CALLABLE_ANY auto extents() const { return layout_.extents(); }
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
 

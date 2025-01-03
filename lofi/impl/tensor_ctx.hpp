@@ -125,11 +125,12 @@ template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, 
     // };
 }
 
-
-// template<typename T>
-// void add(TensorCtx<T, Device::CPU> &out, const TensorCtx<T, Device::CPU> &lhs, const T &rhs) {
-//     add_tensor(out.data, lhs.data, rhs);
-// }
+/**
+ * @brief element-wise addition of two tensors
+ */
+template <typename T, Device D> void add(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const std::shared_ptr<TensorCtx<T, D>> &rhs) {
+    add(out->data, lhs->data, rhs->data);
+}
 
 /**
  * @brief element-wise subtraction of a tensor and a scalar

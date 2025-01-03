@@ -208,6 +208,36 @@ template <typename T, Device D> void test_divide_scalar() {
     is_close(c_host.ctx()->data, c_expected.ctx()->data);
 }
 
+template <typename T, Device D>
+void test_add_tensor() {
+    Tensor<T, Device::CPU> a_host({10, 4, 30});
+    auto b_host = Tensor<T, Device::CPU>::empty_like(a_host);
+    auto c_expected = Tensor<T, Device::CPU>::empty_like(a_host);
+    auto c_host = Tensor<T, Device::CPU>::empty_like(a_host);
+
+    auto a = Tensor<T, D>::empty_like(a_host);
+    auto b = Tensor<T, D>::empty_like(a_host);
+
+    fill_tensor(a_host);
+    fill_tensor(b_host);
+
+    copy(a, a_host);
+    copy(b, b_host);
+
+    auto c = a + b;
+
+    auto &a_data = a_host.data();
+    auto &b_data = b_host.data();
+    auto &c_data = c_expected.data();
+
+    for (auto i : a_host.layout()) {
+        c_data[i] = a_data[i] + b_data[i];
+    }
+
+    copy(c_host, c);
+
+    is_close(c_host.data(), c_expected.data());
+}
 // template <typename T> void test_add_tensor() {
 //     Tensor<T> a({10, 4, 30});
 //     auto b = Tensor<T>::empty_like(a);
@@ -287,7 +317,7 @@ void run_tests() {
     test_subtract_scalar<T, D>();
     test_multiply_scalar<T, D>();
     test_divide_scalar<T, D>();
-    // test_add_tensor<float>();
+    test_add_tensor<T, D>();
 
     test_broadcast<T, D>();
     test_touch_elements_once<T, D>();

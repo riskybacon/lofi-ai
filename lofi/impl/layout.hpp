@@ -193,6 +193,14 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
     return broadcast_extents(bcast_exts, extent_a, extent_b);
 }
 
+CALLABLE_HOST std::vector<size_t> broadcast_extents(span<const size_t> &&extent_a, span<const size_t> &&extent_b) {
+    const size_t size = std::max(extent_a.size(), extent_b.size());
+    std::vector<size_t> bcast_extents(size);
+    span<size_t> bcast_span{bcast_extents};
+    broadcast_extents(bcast_span, extent_a, extent_b);
+    return bcast_extents;
+}
+
 struct TileDescriptor {
     const size_t rank;
     size_t extents[MAX_RANK]; //< Number of tiles in each dimension
@@ -211,6 +219,17 @@ struct TileDescriptor {
     }
 
     CALLABLE_ANY TileDescriptor(span<const size_t> &&layout_extents, const array<size_t, MAX_RANK> &tile_dims)
+        : rank(layout_extents.size()) {
+#ifdef __CUDA_ARCH__
+        assert(rank <= MAX_RANK);
+#endif
+        for (size_t i = 0; i < rank; ++i) {
+            dims[i] = tile_dims[i];
+            extents[i] = (layout_extents[i] + dims[i] - 1) / dims[i];
+        }
+    }
+
+    CALLABLE_ANY TileDescriptor(span<const size_t> &layout_extents, const array<size_t, MAX_RANK> &tile_dims)
         : rank(layout_extents.size()) {
 #ifdef __CUDA_ARCH__
         assert(rank <= MAX_RANK);

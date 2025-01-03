@@ -103,20 +103,27 @@ template <typename T, Device D> class Tensor {
         return out;
     }
 
+    CALLABLE_HOST Tensor operator+(const Tensor &rhs) {
+        auto bcast_extents = broadcast_extents(extents(), rhs.extents());
+        Tensor out(bcast_extents);
+        add(out.ctx_, ctx_, rhs.ctx_);
+        return out;
+    }
+
     CALLABLE_HOST Tensor operator-(const T &scalar) {
-        Tensor out(ctx_->extents());
+        Tensor out(extents());
         subtract(out.ctx_, ctx_, scalar);
         return out;
     }
 
     CALLABLE_HOST Tensor operator*(const T &scalar) {
-        Tensor out(ctx_->extents());
+        Tensor out(extents());
         multiply(out.ctx_, ctx_, scalar);
         return out;
     }
 
     CALLABLE_HOST Tensor operator/(const T &scalar) {
-        Tensor out(ctx_->extents());
+        Tensor out(extents());
         divide(out.ctx_, ctx_, scalar);
         return out;
     }
