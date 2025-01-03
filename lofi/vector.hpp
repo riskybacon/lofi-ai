@@ -32,6 +32,13 @@ CALLABLE_ANY bool vector_bounds_check(size_t idx, size_t n) {
 
 /**
  * @brief Non-owning vector-like container base class with a layout
+ *
+ * This is much like a Tensor, but without a gradient and without the syntatic
+ * sugar of a Tensor.
+ *
+ * This is different from a std::vector or an mdspan in that it has a layout,
+ * the iterator returns references to values in the data as specified by the
+ * layout, and it belongs to a specific device.
  */
 template <typename T, Device D>
     requires std::integral<T> || std::floating_point<T>
@@ -39,10 +46,24 @@ class Vector {
     using value_type = T;
     const Layout &layout_;
     value_type *data_ = nullptr;
+    const size_t size_;
 
   public:
-    CALLABLE_ANY Vector(const Layout &layout, T *data) : layout_(layout), data_(data) {};
-    CALLABLE_ANY Vector(const Layout &layout, Vector &data) : layout_(layout), data_(data.data_) {};
+    /**
+     * @brief Construct a new Vector object
+     *
+     * @param layout the structure of the data
+     * @param size  the total size of data, can be different from size of the layout
+     * @param data the data
+     */
+    CALLABLE_ANY Vector(const Layout &layout, const size_t size, T *data)
+        : layout_(layout), size_(size), data_(data) {};
+    CALLABLE_ANY Vector(const Layout &layout, Vector &data) : layout_(layout), size_(data.size_), data_(data.data_) {};
+
+    /**
+     * @brief Create a Vector with same data but different layout
+     */
+    CALLABLE_ANY Vector with_layout(const Layout &layout) const { return Vector(layout, size_, data_); }
 
     Vector(const Vector &) = delete;
     Vector &operator=(const Vector &) = delete;
@@ -69,8 +90,55 @@ class Vector {
         return data_[idx];
     }
 
-    CALLABLE_ANY auto begin() const { return data_; }
-    CALLABLE_ANY auto end() const { return data_ + size(); }
+    class Iterator {
+        value_type *data_;
+        Layout::Iterator offsets_;
+        const size_t size_;
+
+      public:
+        using value_type = T;
+        using reference = value_type &;
+        using pointer = value_type *;
+        using iterator_category = std::forward_iterator_tag;
+        using difference_type = std::ptrdiff_t;
+
+        Iterator() = default;
+
+        CALLABLE_ANY Iterator(value_type *data, Layout::Iterator offsets, const size_t size)
+            : data_(data), offsets_(offsets), size_(size) {}
+
+        CALLABLE_ANY bool operator==(Iterator const &other) const { return offsets_ == other.offsets_; }
+
+        CALLABLE_ANY bool operator!=(Iterator const &other) const { return !(*this == other); }
+
+        CALLABLE_ANY Iterator &operator++() {
+            ++offsets_;
+            return *this;
+        }
+
+        CALLABLE_ANY Iterator operator++(int) {
+            Iterator tmp = *this;
+            ++offsets_;
+            return tmp;
+        }
+
+        CALLABLE_ANY value_type &operator*() const {
+            const size_t offset = *offsets_;
+            if constexpr (_BOUNDS_CHECK) {
+                vector_bounds_check(offset, size_);
+            }
+
+            return data_[offset];
+        }
+    };
+
+    CALLABLE_ANY auto begin() const { return Iterator{data_, layout_.begin(), size_}; }
+
+    CALLABLE_ANY auto end() const { return Iterator{data_, layout_.end(), size_}; }
+
+    CALLABLE_ANY auto cbegin() const { return Iterator{data_, layout_.begin(), size_}; }
+
+    CALLABLE_ANY auto cend() const { return Iterator{data_, layout_.end(), size_}; }
 };
 
 #include <lofi/ops/cpu.hpp>

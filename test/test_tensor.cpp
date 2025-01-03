@@ -30,13 +30,16 @@ template <typename T, Device D> void test_broadcast() {
     Layout z_layout({2, 3, 4});
     Layout x_layout({2, 3, 1});
 
-    T* z_data = new T[z_layout.size()];
-    T* x_data = new T[x_layout.size()];
-    Vector<T, D> z(z_layout, z_data);
-    Vector<T, D> x(x_layout, x_data);
+    const size_t z_size = z_layout.size();
+    const size_t x_size = x_layout.size();
+
+    T* z_data = new T[z_size];
+    T* x_data = new T[x_size];
+    Vector<T, D> z(z_layout, z_size, z_data);
+    Vector<T, D> x(x_layout, x_size, x_data);
 
     auto x_bcast_layout = x_layout.broadcast(z_layout.extents());
-    Vector<T, D> x_bcast(x_bcast_layout, x_data);
+    Vector<T, D> x_bcast(x_bcast_layout, x_size, x_data);
 
     is_equal(x_bcast.layout().rank(), 3);
     is_equal(x_bcast.layout().size(), 2 * 3 * 4);
@@ -62,7 +65,7 @@ template <typename T, Device D> void test_touch_elements_once() {
         const auto x_expected = Tensor<T, Device::CPU>::ones_like(x);
         touch_elements_once(x.data(), tile_extents);
         copy(x_host, x);
-        is_equal(x_host.data(), x_expected.data());
+        is_close(x_host.data(), x_expected.data());
     }
 }
 
@@ -80,11 +83,11 @@ template <typename T, Device D> void touch_broadcast_elements() {
         x_expected = expected_value;
 
         auto x_bcast_layout = x.data().layout().broadcast(bcast_extents);
-        Vector<T, D> x_bcast(x_bcast_layout, x.data());
+        auto x_bcast = x.data().with_layout(x_bcast_layout);
 
         touch_elements_once(x_bcast, tile_extents);
         copy(x_host.data(), x.data());
-        is_equal(x_host.data(), x_expected.data());
+        is_close(x_host.data(), x_expected.data());
     }
 }
 

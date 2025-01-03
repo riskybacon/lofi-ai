@@ -76,7 +76,7 @@ template <typename T> CALLABLE_HOST void copy(Vector<T, Device::CPU> &dst, const
 template <typename T, typename Func>
 void eltwise_unary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, Func func) {
     const auto x_bcast_layout = x.layout().broadcast(z.layout().extents());
-    const auto x_bcast = Vector<T, Device::CPU>(x_bcast_layout, x.data());
+    const auto x_bcast = Vector<T, Device::CPU>(x_bcast_layout, x.size(), x.data());
     auto z_i = z.begin();
     auto x_i = x_bcast.begin();
     for (; z_i != z.end(); ++z_i, ++x_i) {
@@ -90,34 +90,41 @@ void eltwise_binary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU>
     auto z_expected_extents = broadcast_extents(x.extents(), y.extents());
     assert_equal_extents(z.extents(), z_expected_extents);
 
-    const auto x_bcast = x.layout().broadcast(z.extents()).view({z.size()});
-    const auto y_bcast = y.layout().broadcast(z.extents()).view({z.size()});
+    const auto x_bcast_layout = x.layout().broadcast(z.extents()).view({z.size()});
+    const auto y_bcast_layout = y.layout().broadcast(z.extents()).view({z.size()});
+    const auto &z_layout = z.layout();
 
-    auto z_i = z.layout().begin();
+    const auto x_bcast = x.with_layout(x_bcast_layout);
+    const auto y_bcast = y.with_layout(y_bcast_layout);
+
+    auto z_i = z.begin();
     auto x_i = x_bcast.begin();
     auto y_i = y_bcast.begin();
 
-    for (; z_i != z.layout().end(); ++z_i, ++x_i, ++y_i) {
-        z[*z_i] = func(x[*x_i], y[*y_i]);
+    for (; z_i != z.end(); ++z_i, ++x_i, ++y_i) {
+        *z_i = func(*x_i, *y_i);
     }
 
-    // auto tile_descr = tile_descriptor(z.extents(), z.size());
+    // auto tile_descr = tile_descriptor(z.extents(), num_threads());
 
     // for (size_t tid = 0; tid < num_threads(); ++tid) {
-    //     const auto [x_layout, x_in_bounds] = x_bcast.slice(tid, tile_descr);
-    //     const auto [y_layout, y_in_bounds] = y_bcast.slice(tid, tile_descr);
-    //     const auto [z_layout, z_in_bounds] = z.layout().slice(tid, tile_descr);
+    //     const auto [xt_layout, xt_in_bounds] = x_bcast_layout.slice(tid, tile_descr);
+    //     const auto [yt_layout, yt_in_bounds] = y_bcast_layout.slice(tid, tile_descr);
+    //     const auto [zt_layout, zt_in_bounds] = z_layout.slice(tid, tile_descr);
 
-    //     if (!x_in_bounds || !y_in_bounds || !z_in_bounds) {
+    //     if (!xt_in_bounds || !yt_in_bounds || !zt_in_bounds) {
     //         continue;
     //     }
 
-    //     auto x_i = x_layout.begin();
-    //     auto y_i = y_layout.begin();
-    //     auto z_i = z_layout.begin();
+    //     auto x_tile = x_bcast.with_layout(xt_layout);
+    //     auto y_tile = y_bcast.with_layout(yt_layout);
+    //     auto z_tile = z.with_layout(zt_layout);
+    //     auto x_i = x_tile.begin();
+    //     auto y_i = y_tile.begin();
+    //     auto z_i = z_tile.begin();
 
-    //     for (; z_i != z_layout.end(); ++z_i, ++x_i, ++y_i) {
-    //         z[*z_i] = func(x[*x_i], y[*y_i]);
+    //     for (; z_i != z_tile.end(); ++z_i, ++x_i, ++y_i) {
+    //         *z_i = func(*x_i, *y_i);
     //     }
     // }
 }
@@ -364,6 +371,7 @@ std::tuple<bool, std::string> is_close_helper(const Vector<T, Device::CPU> &a, c
         std::vector<size_t> coord(a.layout().rank());
         unravel_index(coord, max_idx, a.layout().extents());
         std::cerr << std::fixed << std::setprecision(16);
+        std::cerr << "[FAIL] (" << file << ":" << line << "): ";
         std::cerr << "a" << coord << "(" << max_a_i << ") != b" << coord << "(" << max_b_j << ")" << std::endl;
         num_failed++;
     } else {

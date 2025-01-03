@@ -42,15 +42,15 @@ template <typename T, Device D> struct TensorCtx {
     CALLABLE_HOST TensorCtx(const std::vector<size_t> &extents)
     : layout(extents)
     , buffer(make_buffer<T, D>(layout.size() * 2))
-    , data(layout, buffer.get())
-    , grad(layout, buffer.get() + layout.size())
+    , data(layout, layout.size(), buffer.get())
+    , grad(layout, layout.size(), buffer.get() + layout.size())
     {}
 
     CALLABLE_HOST TensorCtx(span<const size_t> &extents)
     : layout(extents)
     , buffer(make_buffer<T, D>(layout.size() * 2))
-    , data(layout, buffer.get())
-    , grad(layout, buffer.get() + layout.size())
+    , data(layout, layout.size(), buffer.get())
+    , grad(layout, layout.size(), buffer.get() + layout.size())
     {}
 
     CALLABLE_ANY size_t rank() const { return layout.rank(); }
