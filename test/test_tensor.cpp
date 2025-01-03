@@ -53,10 +53,16 @@ template <typename T, Device D> void test_broadcast() {
 
 template <typename T, Device D> void test_touch_elements_once() {
     std::vector<std::tuple<std::vector<size_t>, array<size_t, MAX_RANK>>> tests = {
-        {{20, 4, 8}, {1, 1, 1}}, // tensor extents, tile extents
-        {{20, 4, 8}, {1, 2, 2}},      {{20, 4, 8}, {1, 2, 3}}, {{20, 4, 8}, {1, 3, 3}},
-        {{20, 4, 8}, {1, 4, 1}},      {{20, 4, 8}, {6, 1, 1}}, {{2, 3, 4, 5}, {1, 1, 1, 1}},
-        {{2, 3, 4, 5}, {2, 1, 1, 5}}, {{100, 101}, {7, 8}},    {{100, 101}, {500, 500}},
+        {{20, 4, 8}, {1, 1, 1}},      // tensor extents, tile extents
+        {{20, 4, 8}, {1, 2, 2}},      // tensor extents, tile extents
+        {{20, 4, 8}, {1, 2, 3}},      // tensor extents, tile extents
+        {{20, 4, 8}, {1, 3, 3}},      // tensor extents, tile extents
+        {{20, 4, 8}, {1, 4, 1}},      // tensor extents, tile extents
+        {{20, 4, 8}, {6, 1, 1}},      // tensor extents, tile extents
+        {{2, 3, 4, 5}, {1, 1, 1, 1}}, // tensor extents, tile extents
+        {{2, 3, 4, 5}, {2, 1, 1, 5}}, // tensor extents, tile extents
+        {{100, 101}, {7, 8}},         // tensor extents, tile extents
+        {{100, 101}, {500, 500}},     // tensor extents, tile extents
     };
 
     for (auto [extents, tile_extents] : tests) {
