@@ -44,7 +44,7 @@ template <typename T, Device D>
     requires std::integral<T> || std::floating_point<T>
 class Vector {
     using value_type = T;
-    const Layout &layout_;
+    const Layout layout_;
     value_type *data_ = nullptr;
     const size_t size_;
 
@@ -76,6 +76,7 @@ class Vector {
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
 
+    
     CALLABLE_ANY const value_type &operator[](const size_t idx) const {
         if constexpr (_BOUNDS_CHECK) {
             vector_bounds_check(idx, size());
