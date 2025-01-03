@@ -152,7 +152,7 @@ template <typename T, Device D> void test_subtract_scalar() {
     auto c_host = Tensor<T, Device::CPU>::empty_like(c);
     copy(c_host, c);
 
-    is_close(c_host.ctx()->data, c_expected.ctx()->data);
+    is_close(c_host.data(), c_expected.data());
 }
 
 template <typename T, Device D> void test_multiply_scalar() {
@@ -182,7 +182,7 @@ template <typename T, Device D> void test_multiply_scalar() {
     auto c_host = Tensor<T, Device::CPU>::empty_like(c);
     copy(c_host, c);
 
-    is_close(c_host.ctx()->data, c_expected.ctx()->data);
+    is_close(c_host.data(), c_expected.data());
 }
 
 template <typename T, Device D> void test_divide_scalar() {
@@ -212,7 +212,7 @@ template <typename T, Device D> void test_divide_scalar() {
     auto c_host = Tensor<T, Device::CPU>::empty_like(c);
     copy(c_host, c);
 
-    is_close(c_host.ctx()->data, c_expected.ctx()->data);
+    is_close(c_host.data(), c_expected.data());
 }
 
 template <typename T, Device D>
