@@ -15,16 +15,76 @@
 #include <cuda/std/array>
 #include <cuda/std/tuple>
 using cuda::std::array;
+using cuda::std::make_tuple;
 using cuda::std::tuple;
 #else
 #include <array>
 #include <tuple>
 using std::array;
+using std::make_tuple;
 using std::tuple;
+#endif
+
+#ifdef BOUNDS_CHECK
+constexpr bool _BOUNDS_CHECK_VECTOR = true;
+#else
+constexpr bool _BOUNDS_CHECK_VECTOR = false;
 #endif
 
 enum class KeepDim { True, False };
 constexpr size_t MAX_RANK = 5;
+
+template <typename T> struct Array {
+    size_t size_;
+    T data_[MAX_RANK];
+
+    CALLABLE_ANY Array(size_t size) : size_(size) {
+        if (size > MAX_RANK) {
+#ifdef __CUDA_ARCH__
+            printf("Array: rank must be <= %d, got %d\n", MAX_RANK, size);
+#else
+            std::stringstream ss;
+            ss << "Array: rank must be <= " << MAX_RANK << ", got " << size;
+            throw std::invalid_argument(ss.str());
+#endif
+        }
+    }
+
+    Array(const Array &other) : size_(other.size_) {
+        for (size_t i = 0; i < size_; ++i) {
+            data_[i] = other.data_[i];
+        }
+    }
+
+    void _bounds_check(size_t i) const {
+        if constexpr (_BOUNDS_CHECK_VECTOR) {
+            if (i >= size_) {
+#ifdef __CUDA_ARCH__
+                printf("Array: index out of bounds, got %llu, rank=%llu\n", i, size_);
+                assert(false);
+#else
+                std::stringstream ss;
+                ss << "Array: index out of bounds, got " << i << ", rank=" << size_;
+                throw std::invalid_argument(ss.str());
+#endif
+            }
+        }
+    }
+
+    const T &operator[](size_t i) const {
+        _bounds_check(i);
+        return data_[i];
+    }
+
+    T &operator[](size_t i) {
+        _bounds_check(i);
+        return data_[i];
+    }
+
+    size_t size() const { return size_; }
+    auto begin() const { return data_; }
+    auto end() const { return data_ + size_; }
+};
 
 using extent_type = std::vector<size_t>;
 using stride_type = std::vector<ssize_t>;
@@ -126,10 +186,34 @@ CALLABLE_ANY void make_strides_row_major(ssize_t *strides, size_t *extents, cons
     }
 }
 
+CALLABLE_ANY void make_strides_row_major(Array<ssize_t> &strides, const Array<size_t> &extents) {
+    const size_t n = extents.size();
+    size_t next_stride = 1;
+    for (size_t j = 0; j < n; ++j) {
+        const size_t i = n - 1 - j;
+        if (extents[i] == 1) {
+            strides[i] = 0;
+        } else {
+            strides[i] = next_stride;
+            next_stride *= extents[i];
+        }
+    }
+}
+
 CALLABLE_ANY size_t num_elements(size_t const *const extents, const size_t n) {
     size_t size = 1;
     for (size_t i = 0; i < n; ++i) {
         size *= extents[i];
+    }
+    return size;
+}
+
+template <typename T>
+    requires std::integral<T>
+CALLABLE_ANY size_t num_elements(Array<T> &arr) {
+    size_t size = 1;
+    for (size_t i = 0; i < arr.size(); ++i) {
+        size *= arr[i];
     }
     return size;
 }
@@ -723,6 +807,60 @@ struct Layout {
 
     CALLABLE_ANY auto cbegin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
     CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
+};
+
+class ExtentIterator {
+    const size_t rank_ = 0;
+    array<size_t, MAX_RANK> extents_;
+    span<size_t> idxs_;
+
+  public:
+    using difference_type = int;
+    using value_type = array<size_t, MAX_RANK>;
+
+    ExtentIterator() = default;
+
+    CALLABLE_ANY ExtentIterator(const array<size_t, MAX_RANK> &extents, const size_t rank) : rank_(rank) {
+        for (size_t i = 0; i < rank; ++i) {
+            extents_[i] = extents[i];
+            idxs_[i] = 0;
+        }
+    }
+
+    CALLABLE_ANY bool operator==(const ExtentIterator &other) const {
+        for (size_t i = 0; i < rank_; ++i) {
+            if (idxs_[i] != other.idxs_[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    CALLABLE_ANY bool operator!=(const ExtentIterator &other) const { return !(*this == other); }
+
+    CALLABLE_ANY ExtentIterator &operator++() {
+        inc();
+        return *this;
+    }
+
+    CALLABLE_ANY ExtentIterator operator++(int) {
+        ExtentIterator tmp = *this;
+        inc();
+        return tmp;
+    }
+
+    void inc() {
+        for (size_t i = rank_ - 1; i >= 0; i--) {
+            if (idxs_[i] < extents_[i] - 1) {
+                idxs_[i]++;
+                break;
+            } else {
+                idxs_[i] = 0;
+            }
+        }
+    }
+
+    CALLABLE_ANY span<size_t> operator*() const { return idxs_; }
 };
 
 CALLABLE_HOST void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
