@@ -236,4 +236,42 @@ template <typename T> CALLABLE_HOST void fill_value(Vector<T, Device::CUDA> &ten
     fill_value_kernel<<<blocks, threads>>>(tensor.data(), tensor.size(), v);
 }
 
+template <typename T>
+__global__ void sum_impl_cuda(T *y, Layout *g_y_layout, const T* x, const Layout *g_x_layout, const size_t axis, const size_t size, const size_t chunk_size) {
+    const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+
+    extern __shared__ Layout layout[];
+
+    if (tid > size) {
+        return;
+    }
+
+    if (threadIdx.x == 0) {
+        layout[0] = *g_y_layout;
+        layout[1] = *g_x_layout;
+    }
+
+    __syncthreads();
+
+    Layout *y_layout = &layout[0];
+    Layout *x_layout = &layout[1];
+
+    sum_impl_kernel(y, y_layout, x, x_layout, axis, size, chunk_size, tid);
+}
+
+template <typename T> void sum_impl(Vector<T, Device::CUDA> &y, const Vector<T, Device::CUDA> &x, const size_t axis) {
+    T *y_data = y.data();
+    const T *x_data = x.data();
+    const Layout *y_layout = y.layout_ptr();
+    const Layout *x_layout = x.layout_ptr();
+
+    const unsigned int total_threads = y_layout->size(); // 1 element per thread
+    const unsigned int threads = 128; // number of threads per block
+    const unsigned int blocks = (total_threads + threads - 1) / threads;
+
+    const auto d_y_layout = copy_to_cuda(y_layout);
+    const auto d_x_layout = copy_to_cuda(x_layout);
+    const unsigned int shared_mem = sizeof(Layout) * 2;
+    sum_impl_cuda<<<blocks, threads, shared_mem>>>(y.data(), d_y_layout.get(), x.data(), d_x_layout.get(), axis, total_threads, 1);
+}
 #endif

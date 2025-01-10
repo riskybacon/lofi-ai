@@ -78,6 +78,7 @@ class Vector {
     CALLABLE_ANY size_t rank() const { return layout_.rank(); }
     CALLABLE_ANY size_t extents(const size_t i) const { return layout_.extents(i); }
     CALLABLE_ANY auto extents() const { return layout_.extents(); }
+    CALLABLE_ANY Layout const * layout_ptr() const { return &layout_; }
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
 
@@ -188,9 +189,7 @@ class Vector {
             return data_[offset];
         }
 
-        const auto coord() const {
-            return offsets_.coord();
-        }
+        const auto coord() const { return offsets_.coord(); }
     };
 
     CALLABLE_ANY auto begin() const { return Iterator{data_, layout_.begin(), size_}; }
@@ -202,5 +201,83 @@ class Vector {
     CALLABLE_ANY auto cend() const { return Iterator{data_, layout_.end(), size_}; }
 };
 
+void throw_unequal_extents(span<const size_t> &actual, span<const size_t> &expected, const char *file, const int line) {
+    std::stringstream ss;
+    ss << "[" << file << ":" << line << "]: Expected extents=" << expected << ", got " << actual;
+    throw std::invalid_argument(ss.str());
+}
+
+void _assert_equal_extents(span<const size_t> &&actual, span<const size_t> &&expected, const char *file,
+                           const int line) {
+    if (actual != expected) {
+        throw_unequal_extents(actual, expected, file, line);
+    }
+}
+
+#define assert_equal_extents(a, b) _assert_equal_extents(a, b, __FILE__, __LINE__)
+
+template <typename T>
+CALLABLE_ANY void sum_impl_kernel(T *y, const Layout *y_layout, const T *x, const Layout *x_layout, const size_t axis,
+                                  const size_t size, const size_t chunk_size, const size_t tid) {
+    const size_t s_pos = min(tid * chunk_size, size);
+    const size_t e_pos = min(s_pos + chunk_size, size);
+
+    Layout::Iterator start(s_pos, y_layout->extents(), y_layout->strides(), y_layout->offset(), y_layout->mod());
+    Layout::Iterator end(e_pos, y_layout->extents(), y_layout->strides(), y_layout->offset(), y_layout->mod());
+
+    tuple<size_t, size_t> x_slice_data[MAX_RANK];
+    span<tuple<size_t, size_t>> x_slice_params(x_slice_data, x_layout->rank());
+
+    // For each element in the output tensor
+    for (auto y_itr = start; y_itr != end; ++y_itr) {
+        // Slice the source tensor along axis, using the coordinate of the
+        // output tensor element as the slice coordinate
+        auto y_coord = y_itr.coord();
+
+        for (size_t i = 0; i < y_layout->rank(); ++i) {
+            x_slice_params[i] = {y_coord[i], y_coord[i] + 1};
+        }
+
+        x_slice_params[axis] = {0, x_layout->extents(axis)};
+
+        auto x_slice = x_layout->slice(x_slice_params);
+
+        // Sum along the 1-D slice
+        T sum = 0;
+        for (auto x_i : x_slice) {
+            sum += x[x_i];
+        }
+
+        // Store the sum in the output tensor
+        const size_t offset = *y_itr;
+        y[offset] = sum;
+    }
+}
+
 #include <lofi/ops/cpu.hpp>
 #include <lofi/ops/cuda.hpp>
+
+template <typename T, Device D> void sum(Vector<T, D> &y, const Vector<T, D> &x, const size_t axis) {
+    if (y.rank() != x.rank()) {
+        throw std::invalid_argument("y.rank() != x.rank()");
+    }
+
+    std::vector<size_t> expected_y_extents(x.rank());
+    for (size_t i = 0; i < x.rank(); ++i) {
+        expected_y_extents[i] = i == axis ? 1 : x.extents(i);
+    }
+
+    assert_equal_extents(y.extents(), expected_y_extents);
+
+    sum_impl(y, x, axis);
+}
+
+// TODO: Can this be reduced to lhs->grad += out->grad?
+template <typename T> void sum_bwd(Vector<T, Device::CPU> &dw, const Vector<T, Device::CPU> &dy) {
+    // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=1746
+    // lhs->grad += ones_like(lhs->data) * out->grad
+    Vector<T, Device::CPU> tmp(dw.extents());
+    fill_value(tmp, 1);
+    multiply(tmp, tmp, dy);
+    add(dw, dw, tmp);
+}

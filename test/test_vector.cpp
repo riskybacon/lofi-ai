@@ -284,26 +284,41 @@ template <typename T, Device D> void test_basic_ops() {
 
 template <typename T, Device D> void test_sum() {
     T data[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    auto x = Vector<T, D>({3, 3, 3}, 27, data);
+    auto x_host = Vector<T, Device::CPU>({3, 3, 3}, 27, data);
+    auto x = make_vector<T, D>({3, 3, 3});
+    copy(x, x_host);
 
     T expected_data0[] = {3, 6, 9, 12, 15, 18, 21, 24, 27};
-    auto x_expected0 = Vector<T, D>({1, 3, 3}, 9, expected_data0);
+    auto x_expected0 = Vector<T, Device::CPU>({1, 3, 3}, 9, expected_data0);
     auto x_sum0 = make_vector<T, D>({1, 3, 3});
+    auto x_sum0_host = make_vector<T, Device::CPU>(x_sum0.extents());
     sum(x_sum0, x, 0);
-    is_close(x_sum0, x_expected0);
+    
+    copy(x_sum0_host, x_sum0);
+    is_close(x_sum0_host, x_expected0);
     
     T expected_data1[] = {12, 15, 18, 12, 15, 18, 12, 15, 18};
-    auto x_expected1 = Vector<T, D>({3, 1, 3}, 9, expected_data1);
+    auto x_expected1 = Vector<T, Device::CPU>({3, 1, 3}, 9, expected_data1);
     auto x_sum1 = make_vector<T, D>({3, 1, 3});
     sum(x_sum1, x, 1);
-    is_close(x_sum1, x_expected1);
+    auto x_sum1_host = make_vector<T, Device::CPU>(x_sum1.extents());
+    copy(x_sum1_host, x_sum1);
+    is_close(x_sum1_host, x_expected1);
 
 
     T expected_data2[] = {6, 15, 24, 6, 15, 24, 6, 15, 24};
-    auto x_expected2 = Vector<T, D>({3, 3, 1}, 9, expected_data2);
+    auto x_expected2 = Vector<T, Device::CPU>({3, 3, 1}, 9, expected_data2);
     auto x_sum2 = make_vector<T, D>({3, 3, 1});
     sum(x_sum2, x, 2);
-    is_close(x_sum2, x_expected2);
+    auto x_sum2_host = make_vector<T, Device::CPU>(x_sum2.extents());
+    copy(x_sum2_host, x_sum2);
+    is_close(x_sum2_host, x_expected2);
+
+    free_vector(x);
+    free_vector(x_sum0);
+    free_vector(x_sum0_host);
+    free_vector(x_sum1_host);
+    free_vector(x_sum2_host);
 }
 
 template <typename T, Device D> void run_tests() {
