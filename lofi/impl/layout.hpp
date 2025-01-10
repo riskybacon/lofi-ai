@@ -50,13 +50,13 @@ template <typename T> struct Array {
         }
     }
 
-    Array(const Array &other) : size_(other.size_) {
+    CALLABLE_ANY Array(const Array &other) : size_(other.size_) {
         for (size_t i = 0; i < size_; ++i) {
             data_[i] = other.data_[i];
         }
     }
 
-    void _bounds_check(size_t i) const {
+    CALLABLE_ANY void _bounds_check(size_t i) const {
         if constexpr (_BOUNDS_CHECK_VECTOR) {
             if (i >= size_) {
 #ifdef __CUDA_ARCH__
@@ -71,19 +71,19 @@ template <typename T> struct Array {
         }
     }
 
-    const T &operator[](size_t i) const {
+    CALLABLE_ANY const T &operator[](size_t i) const {
         _bounds_check(i);
         return data_[i];
     }
 
-    T &operator[](size_t i) {
+    CALLABLE_ANY T &operator[](size_t i) {
         _bounds_check(i);
         return data_[i];
     }
 
-    size_t size() const { return size_; }
-    auto begin() const { return data_; }
-    auto end() const { return data_ + size_; }
+    CALLABLE_ANY size_t size() const { return size_; }
+    CALLABLE_ANY auto begin() const { return data_; }
+    CALLABLE_ANY auto end() const { return data_ + size_; }
 };
 
 using extent_type = std::vector<size_t>;
@@ -621,6 +621,64 @@ struct Layout {
         return layout;
     }
 
+    CALLABLE_ANY auto slice(span<tuple<size_t, size_t>> &params) const {
+        if (params.size() > rank()) {
+#ifdef __CUDA_ARCH__
+            printf("too many parameters for tensor of rank %llu\n", rank());
+            assert(false);
+#else
+            std::stringstream ss;
+            ss << "too many parameters for tensor of rank " << rank();
+            throw std::invalid_argument(ss.str());
+#endif
+        }
+
+        Layout layout;
+
+        for (size_t i = 0; i < rank(); ++i) {
+            layout.extents_[i] = extents_[i];
+            layout.strides_[i] = strides_[i];
+        }
+
+        for (size_t i = rank(); i < MAX_RANK; ++i) {
+            layout.extents_[i] = 0;
+            layout.strides_[i] = 0;
+        }
+
+        ssize_t new_offset = offset_;
+
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto [start, stop] = params[i];
+            if (stop < start) {
+#ifdef __CUDA_ARCH__
+                printf("slice: stop index is less than start index, start=%llu, stop=%llu\n", start, stop);
+                assert(false);
+#else
+                std::stringstream ss;
+                ss << "slice: stop index is less than start index, start=" << start << ", stop=" << stop;
+                throw std::invalid_argument(ss.str());
+#endif
+            }
+
+            layout.extents_[i] = stop - start;
+            new_offset += start * layout.strides_[i];
+        }
+
+        for (size_t i = params.size(); i < MAX_RANK; ++i) {
+            layout.extents_[i] = extents_[i];
+            layout.strides_[i] = strides_[i];
+        }
+
+        const size_t new_size = num_elements(layout.extents_, rank());
+
+        layout.rank_ = rank();
+        layout.offset_ = new_offset;
+        layout.size_ = new_size;
+        layout.mod_ = mod_;
+
+        return layout;
+    }
+
     CALLABLE_HOST auto slice(const std::vector<tuple<size_t, size_t>> &params) const {
         span spn{std::as_const(params)};
         return slice(spn);
@@ -739,7 +797,7 @@ struct Layout {
         size_t pos = 0;
         span<const size_t> extents;
         span<const ssize_t> strides;
-        ssize_t offset = 0;
+        ssize_t offset_ = 0;
         size_t idxs[MAX_RANK];
         size_t mod = 0;
 
@@ -751,9 +809,13 @@ struct Layout {
 
         CALLABLE_ANY Iterator(size_t pos, span<const size_t> &&extents, span<const ssize_t> &&strides, ssize_t offset,
                               size_t mod)
-            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, mod{mod} {
+            : pos{pos}, extents{extents}, strides{strides}, offset_{offset}, mod{mod} {
             span<size_t> idxs_span(idxs, extents.size());
             unravel_index(idxs_span, pos % mod, extents);
+            for (ssize_t i = extents.size() - 1; i >= 0; --i) {
+                const ssize_t inc_amount = idxs[i] * strides[i];
+                offset_ += idxs[i] * strides[i];
+            }
         }
 
         CALLABLE_ANY bool operator==(Iterator const &other) const { return pos == other.pos; }
@@ -765,41 +827,42 @@ struct Layout {
             return *this;
         }
 
-        CALLABLE_ANY Iterator operator++(int) {
-            Iterator tmp = *this;
-            inc();
-            return tmp;
-        }
+    CALLABLE_ANY Iterator operator++(int) {
+        Iterator tmp = *this;
+        inc();
+        return tmp;
+    }
 
-        CALLABLE_ANY void inc() {
-            ++pos;
-            for (ssize_t i = extents.size() - 1; i >= 0; i--) {
-                size_t &idx = idxs[i];
-                const size_t next_offset = offset + strides[i];
-                const size_t rewind_offset = offset - strides[i] * (extents[i] - 1);
-                const size_t next_idx = idx + 1;
-                const size_t rewind_idx = 0;
-                const bool is_last = idx == extents[i] - 1;
+    CALLABLE_ANY void inc() {
+        ++pos;
+        for (ssize_t i = extents.size() - 1; i >= 0; i--) {
+            size_t &idx = idxs[i];
+            const size_t next_offset = offset_ + strides[i];
+            const size_t rewind_offset = offset_ - strides[i] * (extents[i] - 1);
+            const size_t next_idx = idx + 1;
+            const size_t rewind_idx = 0;
+            const bool is_last = idx == extents[i] - 1;
 
-                idx = is_last ? rewind_idx : next_idx;
-                offset = is_last ? rewind_offset : next_offset;
+            idx = is_last ? rewind_idx : next_idx;
+            offset_ = is_last ? rewind_offset : next_offset;
 
-                if (!is_last) {
-                    break;
-                }
-
-                // if (idxs[i] < (*extents)[i] - 1) {
-                //     idxs[i]++;
-                //     offset += (*strides)[i];
-                //     break;
-                // } else {
-                //     idxs[i] = 0;
-                //     offset -= (*strides)[i] * ((*extents)[i] - 1);
-                // }
+            if (!is_last) {
+                break;
             }
-        }
 
-        CALLABLE_ANY value_type operator*() const { return offset % mod; }
+            // if (idxs[i] < (*extents)[i] - 1) {
+            //     idxs[i]++;
+            //     offset += (*strides)[i];
+            //     break;
+            // } else {
+            //     idxs[i] = 0;
+            //     offset -= (*strides)[i] * ((*extents)[i] - 1);
+            // }
+        }
+    }
+
+    CALLABLE_ANY value_type operator*() const { return offset_ % mod; }
+    CALLABLE_ANY span<const size_t> coord() const { return span<const size_t>(idxs, extents.size()); }
     };
 
     CALLABLE_ANY auto begin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
@@ -809,59 +872,59 @@ struct Layout {
     CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
 };
 
-class ExtentIterator {
-    const size_t rank_ = 0;
-    array<size_t, MAX_RANK> extents_;
-    span<size_t> idxs_;
+// class ExtentIterator {
+//     const size_t rank_ = 0;
+//     array<size_t, MAX_RANK> extents_;
+//     span<size_t> idxs_;
 
-  public:
-    using difference_type = int;
-    using value_type = array<size_t, MAX_RANK>;
+//   public:
+//     using difference_type = int;
+//     using value_type = array<size_t, MAX_RANK>;
 
-    ExtentIterator() = default;
+//     ExtentIterator() = default;
 
-    CALLABLE_ANY ExtentIterator(const array<size_t, MAX_RANK> &extents, const size_t rank) : rank_(rank) {
-        for (size_t i = 0; i < rank; ++i) {
-            extents_[i] = extents[i];
-            idxs_[i] = 0;
-        }
-    }
+//     CALLABLE_ANY ExtentIterator(const array<size_t, MAX_RANK> &extents, const size_t rank) : rank_(rank) {
+//         for (size_t i = 0; i < rank; ++i) {
+//             extents_[i] = extents[i];
+//             idxs_[i] = 0;
+//         }
+//     }
 
-    CALLABLE_ANY bool operator==(const ExtentIterator &other) const {
-        for (size_t i = 0; i < rank_; ++i) {
-            if (idxs_[i] != other.idxs_[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
+//     CALLABLE_ANY bool operator==(const ExtentIterator &other) const {
+//         for (size_t i = 0; i < rank_; ++i) {
+//             if (idxs_[i] != other.idxs_[i]) {
+//                 return false;
+//             }
+//         }
+//         return true;
+//     }
 
-    CALLABLE_ANY bool operator!=(const ExtentIterator &other) const { return !(*this == other); }
+//     CALLABLE_ANY bool operator!=(const ExtentIterator &other) const { return !(*this == other); }
 
-    CALLABLE_ANY ExtentIterator &operator++() {
-        inc();
-        return *this;
-    }
+//     CALLABLE_ANY ExtentIterator &operator++() {
+//         inc();
+//         return *this;
+//     }
 
-    CALLABLE_ANY ExtentIterator operator++(int) {
-        ExtentIterator tmp = *this;
-        inc();
-        return tmp;
-    }
+//     CALLABLE_ANY ExtentIterator operator++(int) {
+//         ExtentIterator tmp = *this;
+//         inc();
+//         return tmp;
+//     }
 
-    void inc() {
-        for (size_t i = rank_ - 1; i >= 0; i--) {
-            if (idxs_[i] < extents_[i] - 1) {
-                idxs_[i]++;
-                break;
-            } else {
-                idxs_[i] = 0;
-            }
-        }
-    }
+//     void inc() {
+//         for (size_t i = rank_ - 1; i >= 0; i--) {
+//             if (idxs_[i] < extents_[i] - 1) {
+//                 idxs_[i]++;
+//                 break;
+//             } else {
+//                 idxs_[i] = 0;
+//             }
+//         }
+//     }
 
-    CALLABLE_ANY span<size_t> operator*() const { return idxs_; }
-};
+//     CALLABLE_ANY span<size_t> operator*() const { return idxs_; }
+// };
 
 CALLABLE_HOST void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
     const size_t n = t.extents(0);

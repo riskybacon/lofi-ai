@@ -6,9 +6,25 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <lofi/vector.hpp>
+
 #include <lofi/test_helper.hpp>
 
 constexpr auto CPU = Device::CPU;
+
+// I can't get the template deduction to work
+// All of this is defined within the iterator class itself already
+// and at one point, that code worked, but now it doesn't.
+//
+// In the interest of actually getting things done, I'm writing the
+// code out manually.
+template <> struct std::iterator_traits<typename Vector<float, Device::CPU>::Iterator> {
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = float;
+    using difference_type = std::ptrdiff_t;
+    using pointer = float *;
+    using reference = float &;
+};
 
 void throw_unequal_extents(span<const size_t> &actual, span<const size_t> &expected, const char *file, const int line) {
     std::stringstream ss;
@@ -34,10 +50,10 @@ CALLABLE_HOST auto tile_descriptor(span<const size_t> &&layout_extents, const si
 
 template <typename T>
 CALLABLE_HOST void print(std::ostream &os, const Vector<T, Device::CPU> &t, const size_t indent) {
-    const size_t n = t.extents(0);
+    const size_t n = t.extents()[0];
 
     os << "[";
-    if (t.rank() == 1) {
+    if (t.layout().rank() == 1) {
         auto t_i = t.begin();
         for (size_t i = 0; i < n; ++i, ++t_i) {
             os << std::fixed << std::setw(11) << std::setprecision(6) << *t_i;
@@ -49,8 +65,7 @@ CALLABLE_HOST void print(std::ostream &os, const Vector<T, Device::CPU> &t, cons
         os << "]";
     } else {
         for (size_t i = 0; i < n; ++i) {
-            const auto slice_i_layout = t.layout().slice({{i, i + 1}}).squeeze_first();
-            const auto slice_i = t.with_layout(slice_i_layout);
+            const auto slice_i = t.slice({{i, i + 1}}).squeeze_first();
             print(os, slice_i, indent + 1);
             if (i < n - 1) {
                 os << ",\n" << std::string(indent + 1, ' ');
@@ -75,8 +90,7 @@ template <typename T> CALLABLE_HOST void copy(Vector<T, Device::CPU> &dst, const
 
 template <typename T, typename Func>
 void eltwise_unary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, Func func) {
-    const auto x_bcast_layout = x.layout().broadcast(z.layout().extents());
-    const auto x_bcast = Vector<T, Device::CPU>(x_bcast_layout, x.size(), x.data());
+    const auto x_bcast = x.broadcast(z.extents());
     auto z_i = z.begin();
     auto x_i = x_bcast.begin();
     for (; z_i != z.end(); ++z_i, ++x_i) {
@@ -90,57 +104,63 @@ void eltwise_binary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU>
     auto z_expected_extents = broadcast_extents(x.extents(), y.extents());
     assert_equal_extents(z.extents(), z_expected_extents);
 
-    const auto x_bcast_layout = x.layout().broadcast(z.extents()).view({z.size()});
-    const auto y_bcast_layout = y.layout().broadcast(z.extents()).view({z.size()});
-    const auto &z_layout = z.layout();
+    const auto x_bcast = x.broadcast(z.extents()).view({z.size()});
+    const auto y_bcast = y.broadcast(z.extents()).view({z.size()});
+    const auto z_bcast = z.view({z.size()});
 
-    const auto x_bcast = x.with_layout(x_bcast_layout);
-    const auto y_bcast = y.with_layout(y_bcast_layout);
+    auto tile_descr = tile_descriptor(z_bcast.extents(), z_bcast.size());
 
-    auto z_i = z.begin();
-    auto x_i = x_bcast.begin();
-    auto y_i = y_bcast.begin();
+#pragma omp parallel for
+    for (size_t tid = 0; tid < num_threads(); ++tid) {
+        const auto [xt, xt_in_bounds] = x_bcast.slice(tid, tile_descr);
+        const auto [yt, yt_in_bounds] = y_bcast.slice(tid, tile_descr);
+        const auto [zt, zt_in_bounds] = z_bcast.slice(tid, tile_descr);
 
-    for (; z_i != z.end(); ++z_i, ++x_i, ++y_i) {
-        *z_i = func(*x_i, *y_i);
+        if (!xt_in_bounds || !yt_in_bounds || !zt_in_bounds) {
+            continue;
+        }
+
+        auto x_i = xt.begin();
+        auto y_i = yt.begin();
+        auto z_i = zt.begin();
+
+        for (; z_i != zt.end(); ++z_i, ++x_i, ++y_i) {
+            *z_i = func(*x_i, *y_i);
+        }
     }
-
-    // auto tile_descr = tile_descriptor(z.extents(), num_threads());
-
-    // for (size_t tid = 0; tid < num_threads(); ++tid) {
-    //     const auto [xt_layout, xt_in_bounds] = x_bcast_layout.slice(tid, tile_descr);
-    //     const auto [yt_layout, yt_in_bounds] = y_bcast_layout.slice(tid, tile_descr);
-    //     const auto [zt_layout, zt_in_bounds] = z_layout.slice(tid, tile_descr);
-
-    //     if (!xt_in_bounds || !yt_in_bounds || !zt_in_bounds) {
-    //         continue;
-    //     }
-
-    //     auto x_tile = x_bcast.with_layout(xt_layout);
-    //     auto y_tile = y_bcast.with_layout(yt_layout);
-    //     auto z_tile = z.with_layout(zt_layout);
-    //     auto x_i = x_tile.begin();
-    //     auto y_i = y_tile.begin();
-    //     auto z_i = z_tile.begin();
-
-    //     for (; z_i != z_tile.end(); ++z_i, ++x_i, ++y_i) {
-    //         *z_i = func(*x_i, *y_i);
-    //     }
-    // }
 }
 
-// template <typename T>
-// CALLABLE_HOST void fillVector_with_layout_offsets(Vector<T,Device::CPU> &tensor) {
+template <typename T, typename Func>
+void eltwise_binary_func_acc(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x,
+                             const Vector<T, Device::CPU> &y, Func func) {
+    auto z_expected_extents = broadcast_extents(x.extents(), y.extents());
+    assert_equal_extents(z.extents(), z_expected_extents);
 
-//     auto t_i = tensor.begin();
-//     auto l_i = tensor.layout().begin();
+    const auto x_bcast = x.broadcast(z.extents()).view({z.size()});
+    const auto y_bcast = y.broadcast(z.extents()).view({z.size()});
+    const auto z_bcast = z.view({z.size()});
 
-//     while (t_i != tensor.end()) {
-//         *t_i = *l_i;
-//         ++t_i;
-//         ++l_i;
-//     }
-// }
+    auto tile_descr = tile_descriptor(z_bcast.extents(), z_bcast.size());
+
+#pragma omp parallel for
+    for (size_t tid = 0; tid < num_threads(); ++tid) {
+        const auto [xt, xt_in_bounds] = x_bcast.slice(tid, tile_descr);
+        const auto [yt, yt_in_bounds] = y_bcast.slice(tid, tile_descr);
+        const auto [zt, zt_in_bounds] = z_bcast.slice(tid, tile_descr);
+
+        if (!xt_in_bounds || !yt_in_bounds || !zt_in_bounds) {
+            continue;
+        }
+
+        auto x_i = xt.begin();
+        auto y_i = yt.begin();
+        auto z_i = zt.begin();
+
+        for (; z_i != zt.end(); ++z_i, ++x_i, ++y_i) {
+            *z_i += func(*x_i, *y_i);
+        }
+    }
+}
 
 /**
  * @brief Touch each element in the tensor once. Broadcasted tensors may have some elements repeated.
@@ -175,169 +195,15 @@ CALLABLE_HOST void fill_value(Vector<T, Device::CPU> &tensor, const T &v) {
     std::fill(std::begin(tensor), std::end(tensor), v);
 }
 
-// template <typename T, typename Func>
-// void eltwise_unary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, Func func) {
-//     eltwise_unary_func(z, x, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_unary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, Func func) {
-//     eltwise_unary_func(z, x, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_unary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, Func func) {
-//     eltwise_unary_func(z, x, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &&y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &&y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &&y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T, typename Func>
-// void eltwise_binary_func(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &&y,
-//                          Func func) {
-//     eltwise_binary_func(z, x, y, func);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
-//     std::cout << "CPU add" << std::endl;
-//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i + y_i; });
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T>
-// void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const Vector<T, Device::CPU> &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const T &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const T &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const T &y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &&x, const T &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &x, const T &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void add(Vector<T, Device::CPU> &&z, const Vector<T, Device::CPU> &&x, const T &&y) {
-//     add(z, x, y);
-// }
-
-// template <typename T> void subtract(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
-// }
-
-// template <typename T>
-// void subtract(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
-//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
-// }
-
-// template <typename T> void multiply(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
-// }
-
-// template <typename T>
-// void multiply(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
-//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
-// }
-
-// template <typename T> void divide(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-//     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
-// }
-
-// template <typename T>
-// void divide(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
-//     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
-// }
-
 template <typename T>
 std::tuple<bool, std::string> is_close_helper(const Vector<T, Device::CPU> &a, const Vector<T, Device::CPU> &b, const char *file, const int line) {
+    num_tests++;
+
     if (a.layout().extents() != b.layout().extents()) {
-        std::stringstream ss;
-        ss << "a.extents (" << a.layout().extents() << ") != b.extents (" << b.layout().extents() << ")";
-        return {false, ss.str()};
+        std::cerr << "a.extents (" << a.layout().extents() << ") != b.extents (" << b.layout().extents() << ")"
+                  << std::endl;
+        num_failed++;
+        return {false, ""};
     }
 
     bool close = true;
@@ -378,8 +244,6 @@ std::tuple<bool, std::string> is_close_helper(const Vector<T, Device::CPU> &a, c
         num_passed++;
     }
 
-    num_tests++;
-
     return {close, ss.str()};
 }
 
@@ -388,19 +252,8 @@ void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y)
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
 }
 
-template <typename T>
-void subtract(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
-}
-
-template <typename T>
-void multiply(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
-}
-
-template <typename T>
-void divide(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
+template <typename T> void add(Vector<T, Device::CPU> &z, const T &x, Vector<T, Device::CPU> &y) {
+    eltwise_unary_func(z, y, [&x](const T &y_i) { return x + y_i; });
 }
 
 template <typename T>
@@ -409,8 +262,26 @@ void add(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vecto
 }
 
 template <typename T>
+void subtract(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
+    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
+}
+
+template <typename T> void subtract(Vector<T, Device::CPU> &z, const T &x, Vector<T, Device::CPU> &y) {
+    eltwise_unary_func(z, y, [&x](const T &y_i) { return x - y_i; });
+}
+
+template <typename T>
 void subtract(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
+}
+
+template <typename T>
+void multiply(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
+    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
+}
+
+template <typename T> void multiply(Vector<T, Device::CPU> &z, const T &x, Vector<T, Device::CPU> &y) {
+    eltwise_unary_func(z, y, [&x](const T &y_i) { return x * y_i; });
 }
 
 template <typename T>
@@ -418,7 +289,110 @@ void multiply(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const 
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
 }
 
+template <typename T> void divide(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const T &y) {
+    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
+}
+
+template <typename T> void divide(Vector<T, Device::CPU> &z, const T &x, Vector<T, Device::CPU> &y) {
+    eltwise_unary_func(z, y, [&x](const T &y_i) { return x / y_i; });
+}
+
 template <typename T>
 void divide(Vector<T, Device::CPU> &z, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
+}
+
+template <typename T> void log(Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &x) {
+    eltwise_unary_func(y, x, [](const T &x_i) { return std::log(x_i); });
+}
+
+template <typename T>
+void log_bwd(Vector<T, Device::CPU> &dx, const Vector<T, Device::CPU> &x, const Vector<T, Device::CPU> &dy) {
+    // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=1201
+    eltwise_binary_func_acc(dx, dy, x, [](const T &dy_i, const T &x_i) { return dy_i / x_i; });
+}
+
+template <typename T> void tanh(Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &x) {
+    return eltwise_unary_func(y, x, [](const T &x_i) { return std::tanh(x_i); });
+}
+
+template <typename T>
+void tanh_bwd(Vector<T, Device::CPU> &dx, const Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &dy) {
+    eltwise_binary_func_acc(dx, dy, y, [](const T &dy_i, const T &y_i) { return dy_i * (1 - y_i * y_i); });
+}
+
+template <typename T> void exp(Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &x) {
+    return eltwise_unary_func(y, x, [](const T &x_i) { return std::exp(x_i); });
+}
+
+template <typename T>
+void exp_bwd(Vector<T, Device::CPU> &dx, const Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &dy) {
+    eltwise_binary_func_acc(dx, dy, y, [](const T &dy_i, const T &y_i) { return dy_i * y_i; });
+}
+
+template <typename T> void sum(Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &x, const size_t axis) {
+    if (y.rank() != x.rank()) {
+#ifdef __CUDA_ARCH__
+        printf("y.rank() != x.rank() - 1\n");
+        assert(false);
+#else
+        throw std::invalid_argument("y.rank() != x.rank()");
+#endif
+    }
+
+    std::vector<size_t> expected_y_extents(x.rank());
+    for (size_t i = 0; i < x.rank(); ++i) {
+        expected_y_extents[i] = i == axis ? 1 : x.extents(i);
+    }
+
+    assert_equal_extents(y.extents(), expected_y_extents);
+
+    const size_t size = y.layout().size();
+    const size_t chunk_size = (size + num_threads() - 1) / num_threads();
+
+    for (size_t tid = 0; tid < num_threads(); ++tid) {
+        const size_t s_pos = std::min(tid * chunk_size, size);
+        const size_t e_pos = std::min(s_pos + chunk_size, size);
+
+        Layout::Iterator start(s_pos, y.layout().extents(), y.layout().strides(), y.layout().offset(), y.layout().mod());
+        Layout::Iterator end(e_pos, y.layout().extents(), y.layout().strides(), y.layout().offset(), y.layout().mod());
+
+        tuple<size_t, size_t> x_slice_data[MAX_RANK];
+        span<tuple<size_t, size_t>> x_slice_params(x_slice_data, x.rank());
+
+        // For each element in the output tensor
+        for (auto y_itr = start; y_itr != end; ++y_itr) {
+            // Slice the source tensor along axis, using the coordinate of the
+            // output tensor element as the slice coordinate
+            auto y_coord = y_itr.coord();
+
+            for (size_t i = 0; i < y.rank(); ++i) {
+                x_slice_params[i] = {y_coord[i], y_coord[i] + 1};
+            }
+
+            x_slice_params[axis] = {0, x.extents(axis)};
+
+            auto x_slice = x.slice(x_slice_params);
+
+            // Sum along the 1-D slice
+            T sum = 0;
+            for (auto x_i : x_slice) {
+                sum += x_i;
+            }
+
+            // Store the sum in the output tensor
+            const size_t offset = *y_itr;
+            y[offset] = sum;
+        }
+    }
+}
+
+// TODO: Can this be reduced to lhs->grad += out->grad?
+template <typename T> void sum_bwd(Vector<T, Device::CPU> &dw, const Vector<T, Device::CPU> &dy) {
+    // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=1746
+    // lhs->grad += ones_like(lhs->data) * out->grad
+    Vector<T, Device::CPU> tmp(dw.extents());
+    fill_value(tmp, 1);
+    multiply(tmp, tmp, dy);
+    add(dw, dw, tmp);
 }

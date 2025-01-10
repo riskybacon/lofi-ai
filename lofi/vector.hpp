@@ -39,6 +39,9 @@ CALLABLE_ANY bool vector_bounds_check(size_t idx, size_t n) {
  * This is different from a std::vector or an mdspan in that it has a layout,
  * the iterator returns references to values in the data as specified by the
  * layout, and it belongs to a specific device.
+ *
+ * It has not been named `Tensor` to avoid confusion with the `Tensor` class,
+ * which is a more full-featured class that includes a gradient and an operation.
  */
 template <typename T, Device D>
     requires std::integral<T> || std::floating_point<T>
@@ -65,13 +68,15 @@ class Vector {
      */
     CALLABLE_ANY Vector with_layout(const Layout &layout) const { return Vector(layout, size_, data_); }
 
-    Vector(const Vector &) = delete;
-    Vector &operator=(const Vector &) = delete;
+    // Vector(const Vector &) = delete;
+    // Vector &operator=(const Vector &) = delete;
 
     CALLABLE_ANY value_type *data() const { return data_; }
     CALLABLE_ANY size_t size() const { return layout_.size(); }
 
     CALLABLE_ANY const Layout &layout() const { return layout_; }
+    CALLABLE_ANY size_t rank() const { return layout_.rank(); }
+    CALLABLE_ANY size_t extents(const size_t i) const { return layout_.extents(i); }
     CALLABLE_ANY auto extents() const { return layout_.extents(); }
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
@@ -84,9 +89,48 @@ class Vector {
         return Vector(layout_.broadcast(extents), size_, data_);
     }
 
-    CALLABLE_ANY Vector broadcast(span<const size_t> &&extents) const {
-        return broadcast(extents);
+    CALLABLE_ANY Vector broadcast(span<const size_t> &&extents) const { return broadcast(extents); }
+
+    CALLABLE_HOST Vector view(const std::vector<size_t> &extents) const {
+        return Vector(layout_.view(extents), size_, data_);
     }
+
+    CALLABLE_ANY Vector view(span<const size_t> &extents) const { return Vector(layout_.view(extents), size_, data_); }
+
+    CALLABLE_ANY Vector view(span<const size_t> &&extents) const { return Vector(layout_.view(extents), size_, data_); }
+
+    CALLABLE_HOST auto slice(const std::vector<tuple<size_t, size_t>> &params) const {
+        Layout layout = layout_.slice(params);
+        return Vector(layout, size_, data_);
+    }
+
+    CALLABLE_ANY auto slice(std::initializer_list<tuple<size_t, size_t>> params) const {
+        Layout layout = layout_.slice(params);
+        return Vector(layout, size_, data_);
+    }
+
+    CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
+        Layout layout = layout_.slice(params);
+        return Vector(layout, size_, data_);
+    }
+
+    CALLABLE_ANY auto slice(span<tuple<size_t, size_t>> &params) const {
+        Layout layout = layout_.slice(params);
+        return Vector(layout, size_, data_);
+    }
+
+    // CALLABLE_ANY auto slice(const array<tuple<size_t, size_t>, MAX_RANK> &params, size_t num_params) const {
+    //     Layout layout = layout_.slice(params);
+    //     return Vector(layout, size_, data_);
+    // }
+
+    CALLABLE_ANY tuple<Vector, bool> slice(const size_t idx, const TileDescriptor &tile) const {
+        auto [layout, in_bounds] = layout_.slice(idx, tile);
+        Vector out(layout, size_, data_);
+        return {out, in_bounds};
+    }
+
+    CALLABLE_ANY Vector squeeze_first() const { return Vector(layout_.squeeze_first(), size_, data_); }
 
     CALLABLE_ANY const value_type &operator[](const size_t idx) const {
         if constexpr (_BOUNDS_CHECK) {
@@ -103,17 +147,18 @@ class Vector {
     }
 
     class Iterator {
-        value_type *data_;
-        Layout::Iterator offsets_;
-        const size_t size_;
-
       public:
-        using value_type = T;
         using reference = value_type &;
         using pointer = value_type *;
         using iterator_category = std::forward_iterator_tag;
         using difference_type = std::ptrdiff_t;
 
+      private:
+        value_type *data_;
+        Layout::Iterator offsets_;
+        const size_t size_;
+
+      public:
         Iterator() = default;
 
         CALLABLE_ANY Iterator(value_type *data, Layout::Iterator offsets, const size_t size)
@@ -141,6 +186,10 @@ class Vector {
             }
 
             return data_[offset];
+        }
+
+        const auto coord() const {
+            return offsets_.coord();
         }
     };
 

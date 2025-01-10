@@ -60,6 +60,10 @@ template <typename T, Device D> struct TensorCtx {
     CALLABLE_ANY size_t extents(const size_t axis) const { return layout.extents(axis); }
     CALLABLE_ANY span<const size_t> extents() const { return layout.extents(); }
     CALLABLE_ANY span<const ssize_t> strides() const { return layout.strides(); }
+
+    void zero_grad() {
+        fill_value(grad, static_cast<T>(0));
+    }
 };
 
 /**
@@ -151,4 +155,8 @@ template <typename T, Device D> void multiply(std::shared_ptr<TensorCtx<T, D>> &
  */
 template <typename T, Device D> void divide(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const T& rhs) {
     divide(out->data, lhs->data, rhs);
+}
+
+template <typename T, Device D> void sum(std::shared_ptr<TensorCtx<T, D>> &out, const std::shared_ptr<TensorCtx<T, D>> &lhs, const size_t axis) {
+    sum(out->data, lhs->data, axis);
 }

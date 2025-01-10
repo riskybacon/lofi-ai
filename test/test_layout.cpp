@@ -256,8 +256,10 @@ template <Device D>
 Layout squeeze_first(const Layout &a) {
     if constexpr (D == Device::CPU) {
         return a.squeeze_first();
+#ifdef __CUDACC__
     } else if constexpr (D == Device::CUDA) {
         return squeeze_first_cuda(a);
+#endif
     } else {
         throw std::invalid_argument("Invalid device");
     }
@@ -267,8 +269,10 @@ template <Device D>
 Layout squeeze(const Layout &a) {
     if constexpr (D == Device::CPU) {
         return a.squeeze();
+#ifdef __CUDACC__
     } else if constexpr (D == Device::CUDA) {
         return squeeze_cuda(a);
+#endif
     } else {
         throw std::invalid_argument("Invalid device");
     }
@@ -277,8 +281,10 @@ Layout squeeze(const Layout &a) {
 template <Device D> std::vector<size_t> get_indices(const Layout &a) {
     if constexpr (D == Device::CPU) {
         return std::vector<size_t>(a.begin(), a.end());
+#ifdef __CUDACC__
     } else if constexpr (D == Device::CUDA) {
         return get_indices_cuda(a);
+#endif
     } else {
         throw std::invalid_argument("Invalid device");
     }
@@ -447,8 +453,10 @@ template <Device D>
 Layout broadcast(const Layout &a, span<const size_t> &bcast_extents) {
     if constexpr (D == Device::CPU) {
         return a.broadcast(bcast_extents);
+#ifdef __CUDACC__
     } else if constexpr (D == Device::CUDA) {
         return broadcast_cuda(a, bcast_extents);
+#endif
     } else {
         throw std::invalid_argument("Invalid device");
     }

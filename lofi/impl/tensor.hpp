@@ -127,6 +127,18 @@ template <typename T, Device D> class Tensor {
         divide(out.ctx_, ctx_, scalar);
         return out;
     }
+
+    void sum(Tensor &out, const size_t axis) const {
+        sum(out.ctx_, ctx_, axis);
+    }
+
+    Tensor sum(const size_t axis) const {
+        Layout out_layout(ctx_->extents());
+        out_layout.extents(axis) = 1;
+        Tensor out(out_layout);
+        sum(out.ctx_, ctx_, axis);
+        return out;
+    }
 };
 
 template <typename T, Device DST, Device SRC>

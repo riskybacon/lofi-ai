@@ -167,4 +167,5 @@ auto copy_to_host(std::shared_ptr<T> &src, size_t n = 1) {
 #define CALLABLE_HOST
 #define CALLABLE_DEVICE
 
+using std::min;
 #endif
