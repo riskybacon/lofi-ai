@@ -252,13 +252,34 @@ CALLABLE_ANY void unravel_index(std::vector<size_t> &out, size_t flat_idx, span<
 }
 
 // Broadcast two shapes
-CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a,
-                                    span<const size_t> &extent_b) {
-    size_t n = extent_a.size() > extent_b.size() ? extent_a.size() : extent_b.size();
+// CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a,
+//                                     span<const size_t> &extent_b) {
+//     size_t n = extent_a.size() > extent_b.size() ? extent_a.size() : extent_b.size();
+
+//     for (size_t i = 0; i < n; ++i) {
+//         size_t dim_a = (i < n - extent_a.size()) ? 1 : extent_a[i - (n - extent_a.size())];
+//         size_t dim_b = (i < n - extent_b.size()) ? 1 : extent_b[i - (n - extent_b.size())];
+//         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
+// #ifdef __CUDA_ARCH__
+//             printf("extents %llu and %llu cannot be broadcast together.\n", dim_a, dim_b);
+// #else
+//             std::stringstream ss;
+//             ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
+//             throw std::invalid_argument("extents cannot be broadcast together.");
+// #endif
+//         }
+//         bcast_exts[i] = dim_a > dim_b ? dim_a : dim_b;
+//     }
+// }
+
+// Broadcast two shapes
+CALLABLE_ANY void broadcast_extents(size_t *out, const size_t out_size, const size_t *extent_a, const size_t a_size,
+                                    const size_t *extent_b, const size_t b_size) {
+    size_t n = a_size > b_size ? a_size : b_size;
 
     for (size_t i = 0; i < n; ++i) {
-        size_t dim_a = (i < n - extent_a.size()) ? 1 : extent_a[i - (n - extent_a.size())];
-        size_t dim_b = (i < n - extent_b.size()) ? 1 : extent_b[i - (n - extent_b.size())];
+        size_t dim_a = (i < n - a_size) ? 1 : extent_a[i - (n - a_size)];
+        size_t dim_b = (i < n - b_size) ? 1 : extent_b[i - (n - b_size)];
         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
 #ifdef __CUDA_ARCH__
             printf("extents %llu and %llu cannot be broadcast together.\n", dim_a, dim_b);
@@ -268,8 +289,12 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
             throw std::invalid_argument("extents cannot be broadcast together.");
 #endif
         }
-        bcast_exts[i] = dim_a > dim_b ? dim_a : dim_b;
+        out[i] = dim_a > dim_b ? dim_a : dim_b;
     }
+}
+
+CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a, span<const size_t> &extent_b) {
+    return broadcast_extents(bcast_exts.data(), bcast_exts.size(), extent_a.data(), extent_a.size(), extent_b.data(), extent_b.size());
 }
 
 CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &&extent_a,
@@ -512,9 +537,8 @@ struct Layout {
     /**
      * Broadcast this layout to the given extents. Indexes returned by the iterator will be repeated
      */
-    CALLABLE_ANY Layout broadcast(span<const size_t> &bcast_extents) const {
-        const size_t src_size = extents().size();
-        const size_t dst_size = bcast_extents.size();
+    CALLABLE_ANY Layout broadcast(const size_t *bcast_extents, const size_t dst_size) const {
+        const size_t src_size = rank();
 
         if (dst_size < src_size) {
 #ifdef __CUDA_ARCH__
@@ -529,11 +553,8 @@ struct Layout {
 
         Layout layout;
 
-        size_t bcast_rank = src_size > dst_size ? src_size : dst_size;
-        span<size_t> out_extents(layout.extents_, bcast_rank);
-
         // Check that these two extents can be broadcast throws std::invalid_argument on failure
-        broadcast_extents(out_extents, extents(), bcast_extents);
+        broadcast_extents(layout.extents_, dst_size, bcast_extents, dst_size, extents_, src_size);
 
         const size_t size_diff = dst_size - src_size;
         for (size_t i = 0; i < size_diff; ++i) {
@@ -544,7 +565,7 @@ struct Layout {
             layout.strides_[j] = strides_[i];
         }
 
-        const size_t new_size = num_elements(bcast_extents.data(), bcast_extents.size());
+        const size_t new_size = num_elements(bcast_extents, dst_size);
 
         layout.rank_ = dst_size;
         layout.offset_ = offset_;
@@ -554,13 +575,19 @@ struct Layout {
         return layout;
     }
 
-    CALLABLE_HOST auto broadcast(const std::vector<size_t> &bcast_extents) const {
-        span spn{std::as_const(bcast_extents)};
-        return broadcast(spn);
+    /**
+     * Broadcast this layout to the given extents. Indexes returned by the iterator will be repeated
+     */
+    CALLABLE_ANY Layout broadcast(span<const size_t> &bcast_extents) const {
+        return broadcast(bcast_extents.data(), bcast_extents.size());
     }
 
-    CALLABLE_ANY Layout broadcast(span<const size_t> &&bcast_extents) const {
-        return broadcast(bcast_extents);
+    CALLABLE_HOST auto broadcast(const std::vector<size_t> &bcast_extents) const {
+        return broadcast(bcast_extents.data(), bcast_extents.size());
+    }
+
+    CALLABLE_ANY Layout broadcast(span<const size_t> &&bcast_extents) const { 
+        return broadcast(bcast_extents.data(), bcast_extents.size());
     }
 
     CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
@@ -700,15 +727,14 @@ struct Layout {
         return {layout, in_bounds};
     }
 
-    CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
+    CALLABLE_ANY auto view(const size_t *new_extents, const size_t new_rank) const {
         const size_t cur_rank = rank();
-        const size_t new_rank = extents_vec.size();
 
         size_t extents[MAX_RANK];
         ssize_t strides[MAX_RANK];
 
         for (size_t i = 0; i < new_rank; ++i) {
-            extents[i] = extents_vec[i];
+            extents[i] = new_extents[i];
         }
 
         const size_t new_size = num_elements(extents, new_rank);
@@ -728,8 +754,96 @@ struct Layout {
         return Layout{extents, strides, new_rank, offset(), new_size, mod()};
     }
 
+    CALLABLE_ANY auto view(const span<const size_t> &extents_vec) const {
+        return view(extents_vec.data(), extents_vec.size());
+        // const size_t cur_rank = rank();
+        // const size_t new_rank = extents_vec.size();
+
+        // size_t extents[MAX_RANK];
+        // ssize_t strides[MAX_RANK];
+
+        // for (size_t i = 0; i < new_rank; ++i) {
+        //     extents[i] = extents_vec[i];
+        // }
+
+        // const size_t new_size = num_elements(extents, new_rank);
+        // assert_size_eq(new_size, size());
+
+        // const size_t src_offset = cur_rank > new_rank ? cur_rank - new_rank : 0;
+        // const size_t dst_offset = cur_rank > new_rank ? 0 : new_rank - cur_rank;
+
+        // for (size_t i = src_offset, j = dst_offset; i < cur_rank; ++i, ++j) {
+        //     strides[j] = strides_[i];
+        // }
+
+        // for (size_t i = dst_offset; i > 0; --i) {
+        //     strides[i - 1] = strides[i] * extents[i];
+        // }
+
+        // return Layout{extents, strides, new_rank, offset(), new_size, mod()};
+    }
+
     CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
         return view(span<const size_t>(extents_vec));
+    }
+
+    /**
+     * @brief flattened or broadcasted view of a layout to a new rank
+     */
+    CALLABLE_ANY auto to_rank(const size_t new_rank) const {
+        if (new_rank > MAX_RANK) {
+#ifdef __CUDA_ARCH__
+            printf("new_rank must be <= %llu, got %llu\n", MAX_RANK, new_rank);
+            assert(false);
+#else
+            std::stringstream ss;
+            ss << "new_rank must be <= " << MAX_RANK << ", got " << new_rank;
+            throw std::invalid_argument(ss.str());
+#endif
+        }
+
+        if (new_rank == rank_) {
+            return *this;
+        }
+
+        // Broadcast
+        if (new_rank > rank_) {
+            size_t new_extents_data[MAX_RANK];
+            span<size_t> new_extents{new_extents_data, new_rank};
+
+            for (size_t i = 0; i < new_rank - rank_; ++i) {
+                new_extents[i] = 1;
+            }
+
+            for (size_t i = new_rank - rank_; i < new_rank; ++i) {
+                new_extents[i] = extents_[i - (new_rank - rank_)];
+            }
+
+            for (size_t i = new_rank; i < MAX_RANK; ++i) {
+                new_extents[i] = 0;
+            }
+
+            return broadcast(new_extents);
+        }
+
+        // Flatten
+        size_t new_extents[MAX_RANK];
+
+        size_t i = 0; // index into new_extents
+        size_t j = 0; // index into extents;
+        new_extents[i] = 1;
+
+        for (; j < rank() - new_rank; ++j) {
+            new_extents[i] *= extents_[j];
+        }
+
+        i++;
+
+        for (; j < rank(); ++i, ++j) {
+            new_extents[i] = extents_[j];
+        }
+
+        return view(new_extents, new_rank);
     }
 
     /**
@@ -743,7 +857,7 @@ struct Layout {
 #else
             throw std::invalid_argument("cannot squeeze first axis of a scalar tensor");
 #endif
-        }
+    }
 
         Layout layout;
         layout.rank_ = rank();
@@ -763,7 +877,7 @@ struct Layout {
         }
 
         return layout;
-    }
+}
 
     CALLABLE_ANY Layout squeeze() const {
         Layout layout;
@@ -807,8 +921,8 @@ struct Layout {
 
         Iterator() = default;
 
-        CALLABLE_ANY Iterator(size_t pos, span<const size_t> &&extents, span<const ssize_t> &&strides, ssize_t offset,
-                              size_t mod)
+        CALLABLE_ANY Iterator(size_t pos, span<const size_t> &&extents, span<const ssize_t> &&strides,
+                                ssize_t offset, size_t mod)
             : pos{pos}, extents{extents}, strides{strides}, offset_{offset}, mod{mod} {
             span<size_t> idxs_span(idxs, extents.size());
             unravel_index(idxs_span, pos % mod, extents);
@@ -827,48 +941,53 @@ struct Layout {
             return *this;
         }
 
-    CALLABLE_ANY Iterator operator++(int) {
-        Iterator tmp = *this;
-        inc();
-        return tmp;
-    }
-
-    CALLABLE_ANY void inc() {
-        ++pos;
-        for (ssize_t i = extents.size() - 1; i >= 0; i--) {
-            size_t &idx = idxs[i];
-            const size_t next_offset = offset_ + strides[i];
-            const size_t rewind_offset = offset_ - strides[i] * (extents[i] - 1);
-            const size_t next_idx = idx + 1;
-            const size_t rewind_idx = 0;
-            const bool is_last = idx == extents[i] - 1;
-
-            idx = is_last ? rewind_idx : next_idx;
-            offset_ = is_last ? rewind_offset : next_offset;
-
-            if (!is_last) {
-                break;
-            }
-
-            // if (idxs[i] < (*extents)[i] - 1) {
-            //     idxs[i]++;
-            //     offset += (*strides)[i];
-            //     break;
-            // } else {
-            //     idxs[i] = 0;
-            //     offset -= (*strides)[i] * ((*extents)[i] - 1);
-            // }
+        CALLABLE_ANY Iterator operator++(int) {
+            Iterator tmp = *this;
+            inc();
+            return tmp;
         }
-    }
 
-    CALLABLE_ANY value_type operator*() const { return offset_ % mod; }
-    CALLABLE_ANY span<const size_t> coord() const { return span<const size_t>(idxs, extents.size()); }
+        CALLABLE_ANY void inc() {
+            ++pos;
+            for (ssize_t i = extents.size() - 1; i >= 0; i--) {
+                size_t &idx = idxs[i];
+                const size_t next_offset = offset_ + strides[i];
+                const size_t rewind_offset = offset_ - strides[i] * (extents[i] - 1);
+                const size_t next_idx = idx + 1;
+                const size_t rewind_idx = 0;
+                const bool is_last = idx == extents[i] - 1;
+
+                idx = is_last ? rewind_idx : next_idx;
+                offset_ = is_last ? rewind_offset : next_offset;
+
+                if (!is_last) {
+                    break;
+                }
+
+                // if (idxs[i] < (*extents)[i] - 1) {
+                //     idxs[i]++;
+                //     offset += (*strides)[i];
+                //     break;
+                // } else {
+                //     idxs[i] = 0;
+                //     offset -= (*strides)[i] * ((*extents)[i] - 1);
+                // }
+            }
+        }
+
+        CALLABLE_ANY value_type operator*() const { return offset_ % mod; }
+        CALLABLE_ANY span<const size_t> coord() const { return span<const size_t>(idxs, extents.size()); }
     };
 
-    CALLABLE_ANY auto begin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
+    CALLABLE_ANY auto begin() const {
+        return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()};
+    }
     CALLABLE_ANY auto end() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
 
-    CALLABLE_ANY auto cbegin() const { return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()}; }
+    CALLABLE_ANY auto cbegin() const {
+        return Iterator{static_cast<size_t>(0), extents(), strides(), offset(), mod()};
+    }
+
     CALLABLE_ANY auto cend() const { return Iterator{size(), extents(), strides(), offset(), mod()}; }
 };
 
