@@ -321,6 +321,55 @@ template <typename T, Device D> void test_sum() {
     free_vector(x_sum2_host);
 }
 
+template <typename T> void test_matmul_ref_cpu() {
+    auto mat0 = make_vector<T, Device::CPU>({3, 3});
+    auto mat1 = make_vector<T, Device::CPU>(mat0.extents());
+    auto mat2 = make_vector<T, Device::CPU>(mat0.extents());
+
+    std::vector<T> expected_data = {
+      42.78954, 48.78954, 54.7895355,
+      97.97385, 112.97385, 127.97385,
+      153.15816, 177.158160, 201.15816,
+    };
+
+    Vector<T, Device::CPU> expected({3, 3}, 9, expected_data.data());
+
+    fill_vector(mat0);
+    fill_vector(mat1, static_cast<T>(3.13159));
+
+    matmul_ref(mat2, mat0, mat1);
+
+    is_close(mat2, expected);
+
+    free_vector(mat0);
+    free_vector(mat1);
+    free_vector(mat2);
+}
+
+template <typename T> void test_matmul_cpu() {
+    auto mat0 = make_vector<T, Device::CPU>({19, 19});
+    auto mat1 = make_vector<T, Device::CPU>(mat0.extents());
+    auto mat2 = make_vector<T, Device::CPU>(mat0.extents());
+    auto expected = make_vector<T, Device::CPU>(mat0.extents());
+
+
+    fill_vector(mat0);
+    fill_vector(mat1, static_cast<T>(3.13159));
+
+    matmul_ref(expected, mat0, mat1);
+    matmul_ref(mat2, mat0, mat1);
+
+    is_close(mat2, expected);
+
+    throws_exception(std::invalid_argument, matmul(mat0, mat0, mat1));
+    throws_exception(std::invalid_argument, matmul(mat1, mat0, mat1));
+
+    free_vector(mat0);
+    free_vector(mat1);
+    free_vector(mat2);
+    free_vector(expected);
+}
+
 template <typename T, Device D> void run_tests() {
     test_construct<T, D>();
     test_basic_ops_scalar<T, D>();
@@ -335,6 +384,8 @@ template <typename T, Device D> void run_tests() {
 
 int main(int argc, char **argv) {
     run_tests<float, Device::CPU>();
+    test_matmul_ref_cpu<float>();
+    test_matmul_cpu<float>();
 
 #ifdef __CUDACC__
     run_tests<float, Device::CUDA>();

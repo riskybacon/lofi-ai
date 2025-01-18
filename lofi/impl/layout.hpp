@@ -252,27 +252,6 @@ CALLABLE_ANY void unravel_index(std::vector<size_t> &out, size_t flat_idx, span<
 }
 
 // Broadcast two shapes
-// CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &extent_a,
-//                                     span<const size_t> &extent_b) {
-//     size_t n = extent_a.size() > extent_b.size() ? extent_a.size() : extent_b.size();
-
-//     for (size_t i = 0; i < n; ++i) {
-//         size_t dim_a = (i < n - extent_a.size()) ? 1 : extent_a[i - (n - extent_a.size())];
-//         size_t dim_b = (i < n - extent_b.size()) ? 1 : extent_b[i - (n - extent_b.size())];
-//         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
-// #ifdef __CUDA_ARCH__
-//             printf("extents %llu and %llu cannot be broadcast together.\n", dim_a, dim_b);
-// #else
-//             std::stringstream ss;
-//             ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
-//             throw std::invalid_argument("extents cannot be broadcast together.");
-// #endif
-//         }
-//         bcast_exts[i] = dim_a > dim_b ? dim_a : dim_b;
-//     }
-// }
-
-// Broadcast two shapes
 CALLABLE_ANY void broadcast_extents(size_t *out, const size_t out_size, const size_t *extent_a, const size_t a_size,
                                     const size_t *extent_b, const size_t b_size) {
     size_t n = a_size > b_size ? a_size : b_size;
@@ -299,14 +278,15 @@ CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t>
 
 CALLABLE_ANY void broadcast_extents(span<size_t> &bcast_exts, span<const size_t> &&extent_a,
                                     span<const size_t> &extent_b) {
-    return broadcast_extents(bcast_exts, extent_a, extent_b);
+    return broadcast_extents(bcast_exts.data(), bcast_exts.size(), extent_a.data(), extent_a.size(), extent_b.data(),
+                             extent_b.size());
 }
 
 CALLABLE_HOST std::vector<size_t> broadcast_extents(span<const size_t> &&extent_a, span<const size_t> &&extent_b) {
     const size_t size = std::max(extent_a.size(), extent_b.size());
     std::vector<size_t> bcast_extents(size);
-    span<size_t> bcast_span{bcast_extents};
-    broadcast_extents(bcast_span, extent_a, extent_b);
+    broadcast_extents(bcast_extents.data(), bcast_extents.size(), extent_a.data(), extent_a.size(), extent_b.data(),
+                      extent_b.size());
     return bcast_extents;
 }
 
@@ -363,7 +343,7 @@ struct TileDescriptor {
     /**
      * @brief Convert a flat index to a tile coordinate
      * @param idx The flat index to convert to a tile coordinate
-     * @return A fixed-sized array of length Layout::MAX_RANK containing the
+     * @return A fixed-sized array of length MAX_RANK containing the
      *   tile coordinate. Only the first `rank` elements are valid. The 2nd
      *   element of the tuple is true if the tile coordinate is within the
      *   bounds of the layout.
@@ -590,8 +570,8 @@ struct Layout {
         return broadcast(bcast_extents.data(), bcast_extents.size());
     }
 
-    CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
-        if (params.size() > rank()) {
+    CALLABLE_ANY auto slice(const tuple<size_t, size_t> *params, const size_t params_size) const {
+        if (params_size > rank()) {
 #ifdef __CUDA_ARCH__
             printf("too many parameters for tensor of rank %llu\n", rank());
             assert(false);
@@ -616,7 +596,7 @@ struct Layout {
 
         ssize_t new_offset = offset_;
 
-        for (size_t i = 0; i < params.size(); ++i) {
+        for (size_t i = 0; i < params_size; ++i) {
             const auto [start, stop] = params[i];
             if (stop < start) {
 #ifdef __CUDA_ARCH__
@@ -633,7 +613,7 @@ struct Layout {
             new_offset += start * layout.strides_[i];
         }
 
-        for (size_t i = params.size(); i < MAX_RANK; ++i) {
+        for (size_t i = params_size; i < MAX_RANK; ++i) {
             layout.extents_[i] = extents_[i];
             layout.strides_[i] = strides_[i];
         }
@@ -646,6 +626,10 @@ struct Layout {
         layout.mod_ = mod_;
 
         return layout;
+    }
+
+    CALLABLE_ANY auto slice(span<const tuple<size_t, size_t>> &params) const {
+        return slice(params.data(), params.size());
     }
 
     CALLABLE_ANY auto slice(span<tuple<size_t, size_t>> &params) const {
@@ -707,8 +691,7 @@ struct Layout {
     }
 
     CALLABLE_HOST auto slice(const std::vector<tuple<size_t, size_t>> &params) const {
-        span spn{std::as_const(params)};
-        return slice(spn);
+        return slice(params.data(), params.size());
     }
 
     CALLABLE_ANY auto slice(std::initializer_list<tuple<size_t, size_t>> params) const {
@@ -727,7 +710,7 @@ struct Layout {
         return {layout, in_bounds};
     }
 
-    CALLABLE_ANY auto view(const size_t *new_extents, const size_t new_rank) const {
+    CALLABLE_ANY auto view(const size_t new_extents[MAX_RANK], const size_t new_rank) const {
         const size_t cur_rank = rank();
 
         size_t extents[MAX_RANK];
@@ -784,7 +767,7 @@ struct Layout {
     }
 
     CALLABLE_HOST auto view(const std::vector<size_t> &extents_vec) const {
-        return view(span<const size_t>(extents_vec));
+        return view(extents_vec.data(), extents_vec.size());
     }
 
     /**
@@ -833,7 +816,7 @@ struct Layout {
         size_t j = 0; // index into extents;
         new_extents[i] = 1;
 
-        for (; j < rank() - new_rank; ++j) {
+        for (; j < rank() - new_rank + 1; ++j) {
             new_extents[i] *= extents_[j];
         }
 

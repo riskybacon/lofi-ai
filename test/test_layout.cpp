@@ -616,6 +616,27 @@ template <Device D> void test_broadcast2() {
     is_equal(x_bcast.mod(), 6);
 }
 
+template <Device D> void test_to_rank() {
+    Layout a({2, 3, 4});
+    auto a2 = a.to_rank(2);
+    is_equal(a2.rank(), 2);
+    is_equal(a2.size(), 2 * 3 * 4);
+    is_equal(a2.extents(), std::vector<size_t>({6, 4}));
+    is_equal(a2.strides(), std::vector<ssize_t>({4, 1}));
+
+    auto a3 = a.to_rank(a.rank());
+    is_equal(a3.rank(), 3);
+    is_equal(a3.size(), 2 * 3 * 4);
+    is_equal(a3.extents(), std::vector<size_t>({2, 3, 4}));
+    is_equal(a3.strides(), std::vector<ssize_t>({12, 4, 1}));
+
+    auto a4 = a.to_rank(4);
+    is_equal(a4.rank(), 4);
+    is_equal(a4.size(), 2 * 3 * 4);
+    is_equal(a4.extents(), std::vector<size_t>({1, 2, 3, 4}));
+    is_equal(a4.strides(), std::vector<ssize_t>({0, 12, 4, 1}));
+}
+
 #ifdef __CUDACC__
 void test_cuda() {
     const auto cuda = Device::CUDA;
@@ -637,6 +658,7 @@ void test_cpp() {
     test_slice<cpu>();
     test_broadcast<cpu>();
     test_broadcast2<cpu>();
+    test_to_rank<cpu>();
 }
 
 int main(int argc, char **argv) {

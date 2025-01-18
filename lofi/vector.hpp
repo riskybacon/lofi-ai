@@ -31,7 +31,7 @@ CALLABLE_ANY bool vector_bounds_check(size_t idx, size_t n) {
 }
 
 /**
- * @brief Non-owning vector-like container base class with a layout
+ * @brief Non-owning vector-like container base class with a memory layout.
  *
  * This is much like a Tensor, but without a gradient and without the syntatic
  * sugar of a Tensor.
@@ -81,6 +81,10 @@ class Vector {
     CALLABLE_ANY Layout const * layout_ptr() const { return &layout_; }
 
     CALLABLE_ANY ~Vector() { data_ = nullptr; }
+
+    CALLABLE_ANY Vector to_rank(size_t new_rank) const {
+        return Vector(layout_.to_rank(new_rank), size_, data_);
+    }
 
     CALLABLE_HOST Vector broadcast(const std::vector<size_t> &extents) const {
         return Vector(layout_.broadcast(extents), size_, data_);
@@ -199,6 +203,8 @@ class Vector {
     CALLABLE_ANY auto cbegin() const { return Iterator{data_, layout_.begin(), size_}; }
 
     CALLABLE_ANY auto cend() const { return Iterator{data_, layout_.end(), size_}; }
+
+    auto id() const { return reinterpret_cast<std::uintptr_t>(data_); }
 };
 
 void throw_unequal_extents(span<const size_t> &actual, span<const size_t> &expected, const char *file, const int line) {
@@ -273,11 +279,50 @@ template <typename T, Device D> void sum(Vector<T, D> &y, const Vector<T, D> &x,
 }
 
 // TODO: Can this be reduced to lhs->grad += out->grad?
-template <typename T> void sum_bwd(Vector<T, Device::CPU> &dw, const Vector<T, Device::CPU> &dy) {
+template <typename T, Device D> void sum_bwd(Vector<T, D> &dw, const Vector<T, D> &dy) {
     // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=1746
     // lhs->grad += ones_like(lhs->data) * out->grad
-    Vector<T, Device::CPU> tmp(dw.extents());
+    Vector<T, D> tmp(dw.extents());
     fill_value(tmp, 1);
     multiply(tmp, tmp, dy);
     add(dw, dw, tmp);
+}
+
+template <typename T, Device D> void matmul_ref(Vector<T, D> &out, const Vector<T, D> &lhs, const Vector<T, D> &rhs) {
+    if (out.rank() < 2) {
+        throw std::invalid_argument("out must have rank >= 2");
+    }
+
+    if (lhs.rank() < 2) {
+        throw std::invalid_argument("lhs must have rank >= 2");
+    }
+
+    if (rhs.rank() < 2) {
+        throw std::invalid_argument("rhs must have rank >= 2");
+    }
+
+    auto out3 = out.to_rank(3);
+    const auto lhs3 = lhs.to_rank(3);
+    const auto rhs3 = rhs.to_rank(3);
+
+    const auto out3_e0 = out3.extents(0);
+    const auto lhs3_e0 = lhs3.extents(0);
+    const auto rhs3_e0 = rhs3.extents(0);
+
+    const auto bcast_e0 = std::max({out3_e0, lhs3_e0, rhs3_e0});
+
+    if (out3_e0 != bcast_e0) {
+        throw std::invalid_argument("out3_e0 != bcast_e0");
+    }
+
+    const auto lhs3_bcast = lhs3.broadcast({bcast_e0, lhs3.extents(1), lhs3.extents(2)});
+    const auto rhs3_bcast = rhs3.broadcast({bcast_e0, rhs3.extents(1), rhs3.extents(2)});
+
+    for (size_t i = 0; i < bcast_e0; ++i) {
+        auto out3_i = out3.slice({i, i + 1});
+        const auto lhs3_i = lhs3_bcast.slice({i, i + 1});
+        const auto rhs3_i = rhs3_bcast.slice({i, i + 1});
+
+        matmul_inner(out3_i, lhs3_i, rhs3_i);
+    }
 }

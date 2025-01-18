@@ -6,6 +6,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <cblas.h>
+
 #include <lofi/vector.hpp>
 
 #include <lofi/test_helper.hpp>
@@ -27,12 +29,6 @@ template <> struct std::iterator_traits<typename Vector<float, Device::CPU>::Ite
 };
 
 size_t num_threads() { return 8; }
-
-CALLABLE_HOST auto tile_descriptor(span<const size_t> &&layout_extents, const size_t size) {
-    const size_t threads = num_threads();
-    const size_t elems_per_thread = (size + threads - 1) / threads;
-    return TileDescriptor(layout_extents, {elems_per_thread});
-}
 
 template <typename T>
 CALLABLE_HOST void print(std::ostream &os, const Vector<T, Device::CPU> &t, const size_t indent) {
@@ -61,9 +57,15 @@ CALLABLE_HOST void print(std::ostream &os, const Vector<T, Device::CPU> &t, cons
     }
 }
 
-template <typename T> CALLABLE_HOST std::ostream &operator<<(std::ostream &os, Vector<T, Device::CPU> &t) {
+template <typename T> CALLABLE_HOST std::ostream &operator<<(std::ostream &os, const Vector<T, Device::CPU> &t) {
     print(os, t, 0);
     return os;
+}
+
+CALLABLE_HOST auto tile_descriptor(span<const size_t> &&layout_extents, const size_t size) {
+    const size_t threads = num_threads();
+    const size_t elems_per_thread = (size + threads - 1) / threads;
+    return TileDescriptor(layout_extents, {elems_per_thread});
 }
 
 template <typename T> CALLABLE_HOST void copy(Vector<T, Device::CPU> &dst, const Vector<T, Device::CPU> &src) {
@@ -329,4 +331,215 @@ void sum_impl(Vector<T, Device::CPU> &y, const Vector<T, Device::CPU> &x, const 
     for (size_t tid = 0; tid < num_threads(); ++tid) {
         sum_impl_kernel(y_data, y_layout, x_data, x_layout, axis, size, chunk_size, tid);
     }
+}
+
+/**
+ * @brief Multiplies two matrices and returns the resulting matrix.
+ *
+ * This function performs matrix multiplication on two input matrices `lhs` and `rhs`.
+ * The number of columns in the left-hand side matrix (`lhs`) must match the number of
+ * rows in the right-hand side matrix (`rhs`) for the multiplication to be valid.
+ *
+ * The resulting matrix will have dimensions equal to the number of rows in `lhs`
+ * and the number of columns in `rhs`.
+ *
+ * @param lhs The left-hand side matrix (vector of vectors of floats).
+ *            Must have dimensions (m x n), where `m` is the number of rows and `n` is the number of columns.
+ * @param rhs The right-hand side matrix (vector of vectors of floats).
+ *            Must have dimensions (n x p), where `n` is the number of rows (matching `lhs` columns),
+ *            and `p` is the number of columns.
+ *
+ * @return A matrix (vector of vectors of floats) that represents the product of `lhs` and `rhs`.
+ *         The result will have dimensions (m x p), where `m` is the number of rows in `lhs`
+ *         and `p` is the number of columns in `rhs`.
+ *
+ * @throws std::invalid_argument if the number of columns in `lhs` does not match the number of rows in `rhs`.
+ */
+template <typename T>
+void matmul_ref_inner(Vector<T, Device::CPU> &out, const Vector<T, Device::CPU> &lhs,
+                      const Vector<T, Device::CPU> &rhs) {
+    const size_t lhs_rows = lhs.extents(0);
+    const size_t lhs_cols = lhs.extents(1);
+    const size_t rhs_rows = rhs.extents(0);
+    const size_t rhs_cols = rhs.extents(1);
+
+    if (out.id() == lhs.id()) {
+        throw std::invalid_argument("out and lhs cannot point to the same data");
+    }
+
+    if (out.id() == rhs.id()) {
+        throw std::invalid_argument("out and rhs cannot point to the same data");
+    }
+
+    if (lhs_cols != rhs_rows) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    if (lhs_rows != out.extents(0)) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    if (rhs_cols != out.extents(1)) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    auto dot = [](const Vector<T, Device::CPU> &a, const Vector<T, Device::CPU> &b) {
+        T sum = 0;
+        auto a_itr = a.begin();
+        auto b_itr = b.begin();
+        for (; a_itr != a.end(); ++a_itr, ++b_itr) {
+            sum += *a_itr * *b_itr;
+        }
+        return sum;
+    };
+
+    auto o_itr = out.begin();
+
+    for (size_t i = 0; i < lhs_rows; ++i) {
+        const auto lhs_i = lhs.slice({{i, i + 1}, {0, lhs_cols}});
+        for (size_t j = 0; j < rhs_cols; ++j, ++o_itr) {
+            const auto rhs_j = rhs.slice({{0, rhs_rows}, {j, j + 1}});
+            *o_itr = dot(lhs_i, rhs_j);
+        }
+    }
+}
+
+template <typename T>
+void matmul_ref(Vector<T, Device::CPU> &out, const Vector<T, Device::CPU> &lhs, const Vector<T, Device::CPU> &rhs) {
+    if (out.rank() < 2) {
+        throw std::invalid_argument("out must have rank >= 2");
+    }
+
+    if (lhs.rank() < 2) {
+        throw std::invalid_argument("lhs must have rank >= 2");
+    }
+
+    if (rhs.rank() < 2) {
+        throw std::invalid_argument("rhs must have rank >= 2");
+    }
+
+    auto out3 = out.to_rank(3);
+    const auto lhs3 = lhs.to_rank(3);
+    const auto rhs3 = rhs.to_rank(3);
+
+    const auto out3_e0 = out3.extents(0);
+    const auto lhs3_e0 = lhs3.extents(0);
+    const auto rhs3_e0 = rhs3.extents(0);
+
+    const auto bcast_e0 = std::max({out3_e0, lhs3_e0, rhs3_e0});
+
+    if (out3_e0 != bcast_e0) {
+        throw std::invalid_argument("out3_e0 != bcast_e0");
+    }
+
+    const auto lhs3_bcast = lhs3.broadcast({bcast_e0, lhs3.extents(1), lhs3.extents(2)});
+    const auto rhs3_bcast = rhs3.broadcast({bcast_e0, rhs3.extents(1), rhs3.extents(2)});
+
+    for (size_t i = 0; i < bcast_e0; ++i) {
+        auto out3_i = out3.slice({{i, i + 1}}).squeeze_first();
+        const auto lhs3_i = lhs3_bcast.slice({{i, i + 1}}).squeeze_first();
+        const auto rhs3_i = rhs3_bcast.slice({{i, i + 1}}).squeeze_first();
+        matmul_ref_inner(out3_i, lhs3_i, rhs3_i);
+    }
+}
+
+/**
+ * @brief Multiplies two rank 2 vectors and returns the resulting vector
+ *
+ * Assumes all vectors are rank 2, results undefined if not.
+ */
+template <typename T>
+void gemm_2d(const enum CBLAS_TRANSPOSE trans_a, const enum CBLAS_TRANSPOSE trans_b, Vector<T, Device::CPU> &mat_c,
+             const Vector<T, Device::CPU> &mat_a, const Vector<T, Device::CPU> &mat_b, T alpha, T beta) {
+    size_t m = trans_a == CblasNoTrans ? mat_a.extents(0) : mat_a.extents(1);
+    size_t n = trans_b == CblasNoTrans ? mat_b.extents(1) : mat_b.extents(0);
+    size_t k = trans_a == CblasNoTrans ? mat_a.extents(1) : mat_a.extents(0);
+
+    size_t lda = mat_a.extents(1);
+    size_t ldb = mat_b.extents(1);
+    size_t ldc = mat_c.extents(1);
+
+    const T *a = mat_a.data();
+    const T *b = mat_b.data();
+    T *c = mat_c.data();
+
+    if constexpr (std::is_same<T, float>::value) {
+        cblas_sgemm(CblasRowMajor, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    } else if constexpr (std::is_same<T, double>::value) {
+        cblas_dgemm(CblasRowMajor, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    } else {
+        throw std::invalid_argument("Unsupported data type for CBLAS matmul.");
+    }
+}
+
+template <typename T>
+void gemm(const enum CBLAS_TRANSPOSE trans_a, const enum CBLAS_TRANSPOSE trans_b, Vector<T, Device::CPU> &c,
+          const Vector<T, Device::CPU> &a, const Vector<T, Device::CPU> &b, T alpha, T beta) {
+
+    if (c.rank() < 2) {
+        throw std::invalid_argument("c must have rank >= 2");
+    }
+
+    if (a.rank() < 2) {
+        throw std::invalid_argument("a must have rank >= 2");
+    }
+
+    if (b.rank() < 2) {
+        throw std::invalid_argument("b must have rank >= 2");
+    }
+
+    auto c3 = c.to_rank(3);
+    const auto a3 = a.to_rank(3);
+    const auto b3 = b.to_rank(3);
+
+    const auto c3_e0 = c3.extents(0);
+    const auto a3_e0 = a3.extents(0);
+    const auto b3_e0 = b3.extents(0);
+
+    const auto bcast_e0 = std::max({c3_e0, a3_e0, b3_e0});
+
+    if (c3_e0 != bcast_e0) {
+        throw std::invalid_argument("c3_e0 != bcast_e0");
+    }
+
+    const auto a3_bcast = a3.broadcast({bcast_e0, a3.extents(1), a3.extents(2)});
+    const auto b3_bcast = b3.broadcast({bcast_e0, b3.extents(1), b3.extents(2)});
+
+    for (size_t i = 0; i < bcast_e0; ++i) {
+        auto c3_i = c3.slice({{i, i + 1}}).squeeze_first();
+        const auto a3_i = a3_bcast.slice({{i, i + 1}}).squeeze_first();
+        const auto b3_i = b3_bcast.slice({{i, i + 1}}).squeeze_first();
+
+        gemm_2d(trans_a, trans_b, c3_i, a3_i, b3_i, alpha, beta);
+    }
+}
+
+template <typename T>
+void matmul(Vector<T, Device::CPU> &out, const Vector<T, Device::CPU> &lhs, const Vector<T, Device::CPU> &rhs) {
+    const size_t lhs_rows = lhs.extents(0);
+    const size_t lhs_cols = lhs.extents(1);
+    const size_t rhs_rows = rhs.extents(0);
+    const size_t rhs_cols = rhs.extents(1);
+
+    if (out.id() == lhs.id()) {
+        throw std::invalid_argument("out and lhs cannot point to the same data");
+    }
+
+    if (out.id() == rhs.id()) {
+        throw std::invalid_argument("out and rhs cannot point to the same data");
+    }
+
+    if (lhs_cols != rhs_rows) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    if (lhs_rows != out.extents(0)) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    if (rhs_cols != out.extents(1)) {
+        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
+    }
+
+    gemm(CblasNoTrans, CblasNoTrans, out, lhs, rhs, static_cast<T>(1), static_cast<T>(0));
 }
