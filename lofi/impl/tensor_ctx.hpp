@@ -208,7 +208,8 @@ void multiply(std::shared_ptr<TensorCtx<T, D>> &out, std::shared_ptr<TensorCtx<T
     out->backward = [weak]() {
         // (m x n) = (m x n) * (m x n)
         auto [out, lhs, rhs] = lock_weak(weak);
-        multiply_bwd(lhs->grad, rhs->grad, lhs->data, rhs->data, out->grad);
+        multiply_bwd(lhs->grad, rhs->data, out->grad);
+        multiply_bwd(rhs->grad, lhs->data, out->grad);
     };
 }
 

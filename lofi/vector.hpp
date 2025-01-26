@@ -76,7 +76,9 @@ class Vector {
 
     CALLABLE_ANY const Layout &layout() const { return layout_; }
     CALLABLE_ANY size_t rank() const { return layout_.rank(); }
+    // TODO: delete extents(i) and replace extents(i) with extent(i)
     CALLABLE_ANY size_t extents(const size_t i) const { return layout_.extents(i); }
+    CALLABLE_ANY size_t extent(const size_t i) const { return layout_.extents(i); }
     CALLABLE_ANY auto extents() const { return layout_.extents(); }
     CALLABLE_ANY Layout const * layout_ptr() const { return &layout_; }
 
@@ -84,6 +86,10 @@ class Vector {
 
     CALLABLE_ANY Vector to_rank(size_t new_rank) const {
         return Vector(layout_.to_rank(new_rank), size_, data_);
+    }
+
+    CALLABLE_ANY Vector flatten() const {
+        return Vector(layout_.flatten(), size_, data_);
     }
 
     CALLABLE_HOST Vector broadcast(const std::vector<size_t> &extents) const {

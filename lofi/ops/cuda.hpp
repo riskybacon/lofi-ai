@@ -1,7 +1,5 @@
 #pragma once
 
-#ifdef __CUDACC__
-
 #include <lofi/device.hpp>
 
 constexpr Device CUDA = Device::CUDA;
@@ -274,4 +272,41 @@ template <typename T> void sum_impl(Vector<T, Device::CUDA> &y, const Vector<T, 
     const unsigned int shared_mem = sizeof(Layout) * 2;
     sum_impl_cuda<<<blocks, threads, shared_mem>>>(y.data(), d_y_layout.get(), x.data(), d_x_layout.get(), axis, total_threads, 1);
 }
-#endif
+
+/**
+ * @brief select embeddings from a batch of contexts. Each context is a list of tokens.
+ * 
+ * Dimensions:
+ *   embeddings = (num_tokens, embedding_size)
+ *   batch = (batch_size, context_size)
+ *   out = (batch_size, context_size, embedding_size)
+ *
+ * @param out The output tensor, must have extents (batch_size, context_size, embedding_size)
+ * @param embeddings The embeddings tensor, must have extents (num_tokens, embedding_size)
+ * @param batch The batch tensor, must have extents (batch_size, context_size)
+ */
+template<typename T>
+void select_embeddings(Vector<T, Device::CUDA> &out, const Vector<T, Device::CUDA> &embeddings, const Vector<size_t, Device::CUDA> &batch) {
+    // TODO: Move to CUDA
+
+    // Uses the CPU implementation. The data is copied from the device, to the host,
+    // the cpu implementation is called, and the result is copied back to the device.
+    T* out_host_data = new T[out.size()];
+    T* embeddings_host_data = new T[embeddings.size()];
+    size_t* batch_host_data = new size_t[batch.size()];
+
+    Vector<T, Device::CPU> out_host(out.layout(), out.size(), out_host_data);
+    Vector<T, Device::CPU> embeddings_host(embeddings.layout(), embeddings.size(), embeddings_host_data);
+    Vector<size_t, Device::CPU> batch_host(batch.layout(), batch.size(), batch_host_data);
+
+    copy(embeddings_host, embeddings);
+    copy(batch_host, batch);
+
+    select_embeddings(out_host, embeddings_host, batch_host);
+
+    copy(out, out_host);
+
+    delete out_host_data;
+    delete embeddings_host_data;
+    delete batch_host_data;
+}

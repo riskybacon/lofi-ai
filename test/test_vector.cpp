@@ -352,7 +352,6 @@ template <typename T> void test_matmul_cpu() {
     auto mat2 = make_vector<T, Device::CPU>(mat0.extents());
     auto expected = make_vector<T, Device::CPU>(mat0.extents());
 
-
     fill_vector(mat0);
     fill_vector(mat1, static_cast<T>(3.13159));
 
@@ -370,6 +369,60 @@ template <typename T> void test_matmul_cpu() {
     free_vector(expected);
 }
 
+template <typename T, Device D> void test_select_embeddings() {
+    const size_t batch_size = 6;
+    const size_t num_tokens = 10;
+    const size_t embedding_size = 5;
+    const size_t context_len = 2;
+
+    auto embeddings_host = make_vector<T, Device::CPU>({num_tokens, 5});
+    auto batch_host = make_vector<size_t, Device::CPU>({batch_size, context_len});
+    auto out_host = make_vector<T, Device::CPU>({batch_size, context_len, embedding_size});
+    auto out_expected = make_vector<T, Device::CPU>(out_host.extents());
+
+    fill_vector(embeddings_host);
+    fill_vector(batch_host);
+
+    for (size_t b_i = 0; b_i < batch_size; ++b_i) {
+        auto batch_slice = batch_host.slice({{b_i, b_i + 1}});
+        auto token = batch_slice.begin();
+
+        for (size_t c_i = 0; c_i < context_len; ++c_i, ++token) {
+            const size_t i = *token;
+            auto embedding = embeddings_host.slice({{i, i + 1}});
+            auto out_slice = out_expected.slice({{b_i, b_i + 1}, {c_i, c_i + 1}});
+            copy(out_slice, embedding);
+        }
+    }
+
+    auto embeddings = make_vector<T, D>(embeddings_host.extents());
+    auto batch = make_vector<size_t, D>(batch_host.extents());
+    auto out = make_vector<T, D>(out_host.extents());
+
+    copy(embeddings, embeddings_host);
+    copy(batch, batch_host);
+
+    select_embeddings(out, embeddings, batch);
+
+    copy(out_host, out);
+
+    is_close(out_host, out_expected);
+
+    // std::cout << "embeddings:\n" << embeddings_host << std::endl;
+    // std::cout << "batch:\n" << batch_host << std::endl;
+    // std::cout << "out:\n" << out_host << std::endl;
+    // std::cout << "out_expected:\n" << out_expected << std::endl;
+
+    free_vector(embeddings_host);
+    free_vector(batch_host);
+    free_vector(out_host);
+    free_vector(out_expected);
+
+    free_vector(embeddings);
+    free_vector(batch);
+    free_vector(out);
+}
+
 template <typename T, Device D> void run_tests() {
     test_construct<T, D>();
     test_basic_ops_scalar<T, D>();
@@ -380,6 +433,8 @@ template <typename T, Device D> void run_tests() {
     touch_broadcast_elements<T, D>();
 
     test_sum<T, D>();
+
+    test_select_embeddings<T, D>();
 }
 
 int main(int argc, char **argv) {

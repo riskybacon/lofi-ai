@@ -830,6 +830,19 @@ struct Layout {
     }
 
     /**
+     * @brief flatten the layout to 1D
+     */
+    CALLABLE_ANY auto flatten() const {
+        size_t extent = 1;
+        for (size_t i = 0; i < rank(); ++i) {
+            extent *= extents_[i];
+        }
+        size_t extents[MAX_RANK];
+        extents[0] = extent;
+        return view(extents, 1);
+    }
+
+    /**
      * @brief squeeze the tensor extents by removing extent 0 if it is one.
      */
     CALLABLE_ANY Layout squeeze_first() const {

@@ -889,7 +889,7 @@ template <typename T> void divide_bwd(MatrixStorage<T> &lhs_grad, MatrixStorage<
 }
 
 /**
- * @brief Multiplies two matrices and returns the resulting matrix.
+ * @brief Multiplies two rank 2 vectors (matrices) and returns the resulting matrix.
  *
  * This function performs matrix multiplication on two input matrices `lhs` and `rhs`.
  * The number of columns in the left-hand side matrix (`lhs`) must match the number of
@@ -911,10 +911,9 @@ template <typename T> void divide_bwd(MatrixStorage<T> &lhs_grad, MatrixStorage<
  * @throws std::invalid_argument if the number of columns in `lhs` does not match the number of rows in `rhs`.
  */
 template <typename T> void matmul_ref(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
-    const size_t lhs_rows = lhs.shape[0];
-    const size_t lhs_cols = lhs.shape[1];
-    const size_t rhs_rows = rhs.shape[0];
-    const size_t rhs_cols = rhs.shape[1];
+    if (lhs.rank() != 2 || rhs.rank() != 2 || out.rank() != 2) {
+        throw std::invalid_argument("out, lhs, and rhs must be a rank 2 vectors");
+    }
 
     if (out.id() == lhs.id()) {
         throw std::invalid_argument("out and lhs cannot point to the same data");
@@ -924,15 +923,12 @@ template <typename T> void matmul_ref(MatrixStorage<T> &out, const MatrixStorage
         throw std::invalid_argument("out and rhs cannot point to the same data");
     }
 
-    if (lhs_cols != rhs_rows) {
-        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
-    }
+    const size_t lhs_rows = lhs.shape[0];
+    const size_t lhs_cols = lhs.shape[1];
+    const size_t rhs_rows = rhs.shape[0];
+    const size_t rhs_cols = rhs.shape[1];
 
-    if (lhs_rows != out.shape[0]) {
-        throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
-    }
-
-    if (rhs_cols != out.shape[1]) {
+    if (lhs_cols != rhs_rows || lhs_rows != out.shape[0] || rhs_cols != out.shape[1]) {
         throw std::invalid_argument("Matrix dimensions do not match for multiplication.");
     }
 
