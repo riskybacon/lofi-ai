@@ -2,6 +2,7 @@
 #include <iomanip>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <ranges>
 #include <sstream>
@@ -96,6 +97,50 @@ class Layout {
     ssize_t offset_ = 0;
     size_t size_ = 0;
     size_t mod_ = 0;
+
+    /**
+     * @brief The strides that visit the elements in the same order with other extents, if there are any
+     *
+     * Works from the last dimension to the first. Dimensions that are next to each other in memory
+     * act as one block. A block can be divided into new dimensions, but a new dimension can't cover
+     * parts of two blocks, because the step between its elements would have to change on the way.
+     */
+    std::optional<stride_type> view_strides(const extent_type &new_extents) const {
+        if (size() == 0) {
+            return make_strides_row_major(new_extents);
+        }
+
+        // Dimensions of size 1 have no effect on the order
+        const Layout src = squeeze();
+        size_t src_axis = src.rank();
+        size_t dst_axis = new_extents.size();
+        stride_type new_strides(new_extents.size());
+
+        while (src_axis > 0) {
+            --src_axis;
+            const ssize_t stride = src.strides_[src_axis];
+            size_t block_size = src.extents_[src_axis];
+            while (src_axis > 0 && src.strides_[src_axis - 1] == stride * static_cast<ssize_t>(block_size)) {
+                --src_axis;
+                block_size *= src.extents_[src_axis];
+            }
+
+            size_t covered = 1;
+            while (covered < block_size) {
+                --dst_axis;
+                if (new_extents[dst_axis] != 1) {
+                    new_strides[dst_axis] = stride * static_cast<ssize_t>(covered);
+                    covered *= new_extents[dst_axis];
+                }
+            }
+
+            if (covered != block_size) {
+                return std::nullopt;
+            }
+        }
+
+        return new_strides;
+    }
 
   public:
     Layout() = default;
@@ -231,29 +276,29 @@ class Layout {
             });
     }
 
-    auto view(const extent_type &extents) const {
-        const size_t new_size = std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
-
-        if (new_size != size()) {
+    /**
+     * @brief View the same elements, in the same order, with other extents
+     *
+     * This never copies. It throws std::invalid_argument if there are no strides that visit the
+     * elements in the right order, for example when flattening some of the columns of a matrix. The
+     * elements then have to be copied first.
+     */
+    auto view(const extent_type &new_extents) const {
+        if (num_elements(new_extents) != size()) {
             std::stringstream ss;
-            ss << "extents `" << extents << "` is invalid for input size " << size();
+            ss << "extents `" << new_extents << "` is invalid for input size " << size();
             throw std::invalid_argument(ss.str());
         }
 
-        const size_t cur_dims = extents_.size();
-        const size_t new_dims = extents.size();
-
-        stride_type strides(new_dims);
-
-        const size_t src_offset = cur_dims > new_dims ? cur_dims - new_dims : 0;
-        const size_t dst_offset = cur_dims > new_dims ? 0 : new_dims - cur_dims;
-
-        std::copy(strides_.begin() + src_offset, strides_.end(), strides.begin() + dst_offset);
-
-        for (size_t i = dst_offset; i > 0; --i) {
-            strides[i - 1] = strides[i] * extents[i];
+        const auto new_strides = view_strides(new_extents);
+        if (!new_strides) {
+            std::stringstream ss;
+            ss << "cannot view extents `" << extents() << "` with strides `" << strides() << "` as `" << new_extents
+               << "` without copying the elements";
+            throw std::invalid_argument(ss.str());
         }
-        return Layout{extents, strides, offset(), num_elements(extents), mod()};
+
+        return Layout{new_extents, *new_strides, offset(), size(), mod()};
     }
 
     Layout squeeze() const {

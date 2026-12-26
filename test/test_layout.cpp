@@ -113,6 +113,37 @@ void test_view() {
     is_equal(e, e_expected);
 
     throws_exception(std::invalid_argument, a.view({999999}));
+
+    // Whole rows are next to each other, so they can be flattened
+    const Layout f({4, 5});
+    is_equal(f.slice({{1, 3}}).view({10}), iota(5u, 15u));
+    is_equal(f.slice({{1, 3}}).view({5, 2}), iota(5u, 15u));
+
+    // Parts of rows have gaps between them
+    const auto g = f.slice({{1, 3}, {1, 3}});
+    throws_exception(std::invalid_argument, g.view({4}));
+    is_equal(g.view({2, 1, 2}), std::vector<size_t>({6, 7, 11, 12}));
+
+    // Every row can still be divided, just not joined with the next one
+    const auto h = Layout({3, 8}).slice({{0, 3}, {0, 6}});
+    is_equal(h.view({3, 2, 3}).strides(), std::vector<ssize_t>({8, 3, 1}));
+    throws_exception(std::invalid_argument, h.view({2, 9}));
+
+    // A single column has a stride
+    is_equal(f.slice({{0, 4}, {2, 3}}).view({4}), std::vector<size_t>({2, 7, 12, 17}));
+    is_equal(f.slice({{0, 4}, {2, 3}}).view({2, 2}), std::vector<size_t>({2, 7, 12, 17}));
+
+    // Repeated elements
+    is_equal(Layout({3, 1}).broadcast({3, 4}).view({3, 2, 2}).strides(), std::vector<ssize_t>({1, 0, 0}));
+    throws_exception(std::invalid_argument, Layout({3, 1}).broadcast({3, 4}).view({12}));
+    throws_exception(std::invalid_argument, Layout({4}).broadcast({3, 4}).view({12}));
+    is_equal(Layout({1}).broadcast({3, 4}).view({12}), std::vector<size_t>(12, 0));
+
+    // Dimensions of size 1, scalars and empty layouts
+    is_equal(Layout({1, 6, 1}).view({2, 1, 3}), iota(0u, 6u));
+    is_equal(Layout({1, 1}).view({1}), iota(0u, 1u));
+    is_equal(Layout({1, 1}).view(extent_type()).rank(), 0);
+    is_equal(f.slice({{2, 2}}).view({5, 0}).size(), 0);
 }
 
 void test_slice() {
