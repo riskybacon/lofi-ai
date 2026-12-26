@@ -88,6 +88,49 @@ template <typename T> void test_functions() {
     }
 }
 
+template <typename T> void test_in_place() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
+    Tensor<T> row({3});
+    fill_tensor(row, static_cast<T>(1));
+
+    // Not tracked by the graph, so not allowed while there is one
+    throws_exception(std::logic_error, a += row);
+
+    no_grad ng_;
+    const auto view = a.transpose(0, 1);
+    a += row;
+    is_equal(a, std::vector<T>({2, 4, 6, 5, 7, 9}));
+    is_equal(view, std::vector<T>({2, 5, 4, 7, 6, 9}));
+    a -= row;
+    a *= row;
+    is_equal(a, std::vector<T>({1, 4, 9, 4, 10, 18}));
+    a /= row;
+    a += 1;
+    a -= 2;
+    a *= 4;
+    a /= 2;
+    is_equal(a, std::vector<T>({0, 2, 4, 6, 8, 10}));
+
+    // Only part of the elements
+    a.select(1, 0) += 100;
+    is_equal(a, std::vector<T>({100, 2, 4, 106, 8, 10}));
+
+    // Must use the values from before the change
+    Tensor<T> b({3, 3});
+    fill_tensor(b);
+    b += b.transpose(0, 1);
+    is_equal(b, std::vector<T>({0, 4, 8, 4, 8, 12, 8, 12, 16}));
+    row.slice({{1, 3}}) += row.slice({{0, 2}});
+    is_equal(row, std::vector<T>({1, 3, 5}));
+    row += row;
+    is_equal(row, std::vector<T>({2, 6, 10}));
+
+    // Can't become larger, and repeated elements would change more than once
+    throws_exception(std::invalid_argument, row += b);
+    throws_exception(std::invalid_argument, row.broadcast({2, 3}) += 1);
+}
+
 template <typename T> void test_data_size() {
     auto data = std::make_shared<T[]>(6);
     for (size_t i = 0; i < 6; ++i) {
@@ -135,6 +178,7 @@ int main(int argc, char **argv) {
     test_math<float>();
     test_scalar_math<float>();
     test_functions<float>();
+    test_in_place<float>();
     test_data_size<float>();
     test_fill_view<float>();
     test_at<float>();

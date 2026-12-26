@@ -133,6 +133,41 @@ template <typename T> class Tensor {
         });
     }
 
+    /**
+     * @brief x = func(x, y) for all elements x of this tensor
+     */
+    template <typename Func> Tensor &update(Func func, const Tensor &y) {
+        if (!no_grad_) {
+            throw std::logic_error("changing a tensor in place, for example with +=, is only possible inside of "
+                                   "no_grad, because it isn't part of the graph");
+        }
+        if (layout().has_repeats()) {
+            throw std::invalid_argument("can't change a broadcast tensor in place, because its elements are repeated");
+        }
+
+        // If y is another view of the same elements, some of them could change before they are used
+        const bool same_data = node_->data == y.node_->data && layout() != y.layout();
+        const Tensor from = same_data ? elementwise([](T y) { return y; }, y) : y;
+
+        T *x_data = node_->data->values();
+        const T *y_data = from.node_->data->values();
+        for_each_row<2>({layout(), from.layout().broadcast(extents())},
+                        [=](const auto &offsets, const auto &strides, const size_t n) {
+                            for (size_t i = 0; i < n; ++i) {
+                                T &x = x_data[offsets[0] + i * strides[0]];
+                                x = func(x, y_data[offsets[1] + i * strides[1]]);
+                            }
+                        });
+        node_->data->mark_changed();
+        return *this;
+    }
+
+    static Tensor scalar(const T &value) {
+        Tensor out{extent_type()};
+        out.fill_value(value);
+        return out;
+    }
+
   public:
     Tensor() : Tensor(std::make_shared<node_type>(std::make_shared<Buffer<T>>(0), Layout())) {}
 
@@ -202,6 +237,18 @@ template <typename T> class Tensor {
         fill_value(value);
         return *this;
     }
+
+    // Math that changes the elements in place. All views of them change as well.
+
+    Tensor &operator+=(const Tensor &y) { return update([](T x, T y) { return x + y; }, y); }
+    Tensor &operator-=(const Tensor &y) { return update([](T x, T y) { return x - y; }, y); }
+    Tensor &operator*=(const Tensor &y) { return update([](T x, T y) { return x * y; }, y); }
+    Tensor &operator/=(const Tensor &y) { return update([](T x, T y) { return x / y; }, y); }
+
+    Tensor &operator+=(const T &y) { return *this += scalar(y); }
+    Tensor &operator-=(const T &y) { return *this -= scalar(y); }
+    Tensor &operator*=(const T &y) { return *this *= scalar(y); }
+    Tensor &operator/=(const T &y) { return *this /= scalar(y); }
 
     // Views. They never copy elements.
 

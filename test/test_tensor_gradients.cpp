@@ -333,6 +333,47 @@ void test_graph() {
     }
 }
 
+void test_changed_values() {
+    auto x = input({3});
+    auto y = input({3});
+
+    const auto backward_after_change = [&](const auto &func) {
+        auto h = x * 1;
+        auto out = func(h);
+        {
+            no_grad ng_;
+            h += 1;
+        }
+        out.backward(Ten::ones(out.extents()));
+    };
+
+    // The gradient would be computed with the wrong values
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return h * y; }));
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return h.log(); }));
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return y / h.slice({{0, 1}}); }));
+
+    // These don't need the values
+    x.zero_grad();
+    backward_after_change([&](auto &h) { return h + y; });
+    backward_after_change([&](auto &h) { return h.exp() * 0 + h * 2; });
+    is_equal(x.grad(), std::vector<value_type>({3, 3, 3}));
+
+    // exp() uses its result, so that can't change
+    auto e = x.exp();
+    e = 1;
+    throws_exception(std::runtime_error, e.backward(Ten::ones({3})));
+
+    // Typical for training: change the weights after backward()
+    auto w = input({3});
+    for (size_t i = 0; i < 2; ++i) {
+        auto loss = (w * x).slice({{0, 1}});
+        loss.zero_grad();
+        loss.backward();
+        no_grad ng_;
+        w -= 0.1 * w.grad();
+    }
+}
+
 int main(int argc, char **argv) {
     test_views();
     test_view_gradients();
@@ -344,6 +385,7 @@ int main(int argc, char **argv) {
     test_binary();
     test_math_with_views();
     test_graph();
+    test_changed_values();
 
     return report_results(argv[0]);
 }
