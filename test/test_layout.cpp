@@ -274,6 +274,27 @@ void test_slice() {
     throws_exception(std::invalid_argument, b.slice({{0u, 10u}, {0u, 2u}, {0u, 1u}, {0u, 1u}}));
 }
 
+void test_slice_bounds() {
+    const Layout a({4, 3});
+
+    throws_exception(std::invalid_argument, a.slice({{2, 6}}));
+    throws_exception(std::invalid_argument, a.slice({{0, 4}, {0, 4}}));
+    throws_exception(std::invalid_argument, a.slice({{5, 5}}));
+    throws_exception(std::invalid_argument, a.slice({{3, 2}}));
+
+    // A slice of a slice is limited by the slice, not by the original layout
+    const auto b = a.slice({{1, 3}});
+    is_equal(b, iota(3u, 9u));
+    is_equal(b.slice({{1, 2}}), iota(6u, 9u));
+    throws_exception(std::invalid_argument, b.slice({{1, 3}}));
+
+    // Empty slices are allowed, and have nothing to iterate over
+    const auto c = a.slice({{2, 2}});
+    is_equal(c.size(), 0);
+    is_equal(c, std::vector<size_t>());
+    is_equal(a.slice({{4, 4}}), std::vector<size_t>());
+}
+
 void test_lambda_slices() {
     // Inside of the slices() method, there is a lambda. That lambda
     // needs to capture the layout correctly, and if captured incorrectly,
@@ -442,6 +463,22 @@ void test_broadcast() {
     is_equal(dd.strides(), d.strides());
     is_equal(dd.mod(), d.mod());
     is_equal(dd, d);
+
+    // A slice of size 1 still has the stride of the original layout, but must be repeated
+    const auto row = Layout({4, 3}).slice({{1, 2}});
+    is_equal(row.broadcast({2, 3}), std::vector<size_t>({3, 4, 5, 3, 4, 5}));
+    const auto col = Layout({4, 3}).slice({{0, 4}, {1, 2}});
+    is_equal(col.broadcast({4, 2}), std::vector<size_t>({1, 1, 4, 4, 7, 7, 10, 10}));
+
+    // Broadcasting can't make a dimension smaller
+    throws_exception(std::invalid_argument, Layout({3}).broadcast({1}));
+    throws_exception(std::invalid_argument, Layout({4, 3}).broadcast({4, 1}));
+
+    // An empty layout has no element to repeat
+    const auto empty = Layout({4, 3}).slice({{4, 4}});
+    throws_exception(std::invalid_argument, empty.broadcast({1, 3}));
+    is_equal(Layout({1, 3}).broadcast({0, 3}).size(), 0);
+    is_equal(broadcast_extents({0, 3}, {1, 1}), std::vector<size_t>({0, 3}));
 }
 
 int main(int argc, char **argv) {
@@ -453,6 +490,7 @@ int main(int argc, char **argv) {
     test_construct();
     test_view();
     test_slice();
+    test_slice_bounds();
     test_lambda_slices();
     test_slices();
     test_broadcast();

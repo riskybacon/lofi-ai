@@ -34,9 +34,10 @@ extent_type broadcast_extents(const extent_type &extent_a, const extent_type &ex
         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
             std::stringstream ss;
             ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
-            throw std::invalid_argument("extents cannot be broadcast together.");
+            throw std::invalid_argument(ss.str());
         }
-        bcast_exts[i] = std::max(dim_a, dim_b);
+        // Not the larger of the two, because an empty dimension stays empty
+        bcast_exts[i] = dim_a == 1 ? dim_b : dim_a;
     }
 
     return bcast_exts;
@@ -139,18 +140,19 @@ class Layout {
             throw std::invalid_argument(ss.str());
         }
 
-        // Check that these two extents can be broadcast throws std::invalid_argument on failure
-        broadcast_extents(extents(), bcast_extents);
-
-        stride_type bcast_strides(bcast_extents.size());
-
-        const size_t size_diff = dst_size - src_size;
-        for (size_t i = 0; i < size_diff; ++i) {
-            bcast_strides[i] = 0;
+        // Throws std::invalid_argument if the extents are incompatible. If the result is different, then
+        // bcast_extents has a 1 where this layout has more elements, and some of them would be lost.
+        if (broadcast_extents(extents(), bcast_extents) != bcast_extents) {
+            std::stringstream ss;
+            ss << "cannot broadcast from `" << extents() << "` to the smaller `" << bcast_extents << "`";
+            throw std::invalid_argument(ss.str());
         }
 
-        for (size_t i = 0, j = size_diff; i < src_size; ++i, ++j) {
-            bcast_strides[j] = strides_[i];
+        // Repeated dimensions keep a stride of 0. A dimension of size 1 can have another stride, for
+        // example if it is a slice, so the stride must not be copied.
+        stride_type bcast_strides(dst_size);
+        for (size_t i = 0, j = dst_size - src_size; i < src_size; ++i, ++j) {
+            bcast_strides[j] = extents_[i] == bcast_extents[j] ? strides_[i] : 0;
         }
 
         const size_t new_size = num_elements(bcast_extents);
@@ -158,6 +160,14 @@ class Layout {
         return Layout(bcast_extents, bcast_strides, offset(), new_size, mod());
     }
 
+    /**
+     * @brief Select a range of each dimension
+     *
+     * Unlike in NumPy, a range that ends outside of the layout is an error. It is not shortened.
+     *
+     * @param params (start, stop) for each dimension, where stop is not included. Dimensions that
+     *               are left out at the end are kept whole.
+     */
     auto slice(const Dims<std::tuple<size_t, size_t>> &params) const {
         if (params.size() > extents_.size()) {
             std::stringstream ss;
@@ -176,6 +186,12 @@ class Layout {
             if (stop < start) {
                 std::stringstream ss;
                 ss << "slice: stop index is less than start index, start=" << start << ", stop=" << stop;
+                throw std::invalid_argument(ss.str());
+            }
+
+            if (stop > extent) {
+                std::stringstream ss;
+                ss << "slice: stop=" << stop << " is out of range for extents `" << extents() << "`";
                 throw std::invalid_argument(ss.str());
             }
 
@@ -285,11 +301,10 @@ class Layout {
 
         Iterator() = default;
 
+        // pos must be 0 or the size of the layout
         Iterator(size_t pos, const extent_type *extents, const stride_type *strides, ssize_t offset,
                  size_t mod)
-            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, mod{mod} {
-            idxs = unravel_index(pos % mod, *extents);
-        }
+            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, idxs(extents->size()), mod{mod} {}
 
         bool operator==(Iterator const &other) const { return pos == other.pos; }
 
