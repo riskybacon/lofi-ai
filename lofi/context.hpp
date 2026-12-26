@@ -8,6 +8,7 @@
 #include <memory>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -40,7 +41,6 @@ template <typename T> struct Context {
     std::string op;
     std::function<void()> backward = []() {};
     std::vector<std::shared_ptr<Context>> prev;
-    ssize_t degrees = 0;
 
     // Used for backward pass for max()
     std::vector<size_t> indices;
@@ -105,8 +105,6 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, std
     }
 
     out->prev = {lhs, rhs};
-    lhs->degrees++;
-    rhs->degrees++;
     out->op = "+";
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
@@ -128,7 +126,6 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "+";
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
@@ -149,8 +146,6 @@ void subtract(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs
     }
 
     out->prev = {lhs, rhs};
-    lhs->degrees++;
-    rhs->degrees++;
     out->op = "-";
 
     auto weak = make_weak(out, lhs, rhs);
@@ -173,8 +168,6 @@ void multiply(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs
     }
 
     out->prev = {lhs, rhs};
-    lhs->degrees++;
-    rhs->degrees++;
     out->op = "*";
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
@@ -196,7 +189,6 @@ void multiply(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "*";
     auto weak = make_weak(out, lhs);
     out->backward = [weak, rhs]() {
@@ -217,8 +209,6 @@ void divide(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, 
     }
 
     out->prev = {lhs, rhs};
-    lhs->degrees++;
-    rhs->degrees++;
     out->op = "/";
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
@@ -240,8 +230,6 @@ void matmul(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, 
     }
 
     out->prev = {lhs, rhs};
-    lhs->degrees++;
-    rhs->degrees++;
     out->op = "@";
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
@@ -263,7 +251,6 @@ template <typename T> void tanh(std::shared_ptr<Context<T>> &out, std::shared_pt
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "tanh";
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
@@ -283,7 +270,6 @@ template <typename T> void exp(std::shared_ptr<Context<T>> &out, std::shared_ptr
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "exp";
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
@@ -303,7 +289,6 @@ template <typename T> void log(std::shared_ptr<Context<T>> &out, std::shared_ptr
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "log";
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
@@ -323,7 +308,6 @@ template <typename T> void pow(std::shared_ptr<Context<T>> &out, std::shared_ptr
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     std::stringstream ss;
     ss << "pow(" << rhs << ")";
     out->op = ss.str();
@@ -347,7 +331,6 @@ void select_rows_and_cols(std::shared_ptr<Context<T>> &out, std::shared_ptr<Cont
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "select";
     auto weak = make_weak(out, lhs);
     out->backward = [weak, idx]() {
@@ -366,7 +349,6 @@ void select_embeddings(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context
     }
 
     out->prev = {emb};
-    emb->degrees++;
     out->op = "select";
     auto weak = make_weak(out, emb);
     out->backward = [weak, idx]() {
@@ -388,7 +370,6 @@ void broadcast_rows(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>
     }
 
     out->prev = {src};
-    src->degrees++;
     out->op = "broadcast";
     auto weak = make_weak(out, src);
     out->backward = [weak, idx]() {
@@ -408,7 +389,6 @@ template <typename T> void sum(std::shared_ptr<Context<T>> &out, std::shared_ptr
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     std::stringstream ss;
     ss << "sum(" << axis << ")";
     out->op = ss.str();
@@ -427,7 +407,6 @@ template <typename T> void mean(std::shared_ptr<Context<T>> &out, std::shared_pt
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     std::stringstream ss;
     ss << "mean(" << axis << ")";
     out->op = ss.str();
@@ -447,7 +426,6 @@ void max(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     std::stringstream ss;
     ss << "max(axis=" << axis << ")";
     out->op = ss.str();
@@ -466,7 +444,6 @@ template <typename T> void stddev(std::shared_ptr<Context<T>> &out, std::shared_
     }
 
     out->prev = {lhs};
-    lhs->degrees++;
     out->op = "std";
     auto weak = make_weak(out, lhs);
     out->backward = [weak, axis]() {
@@ -486,8 +463,6 @@ void batchnorm_1d(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> 
     }
 
     out->prev = {rhs, gamma};
-    rhs->degrees++;
-    gamma->degrees++;
     out->op = "batchnorm_1d";
 
     auto weak = make_weak(out, rhs, gamma);
@@ -507,7 +482,6 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
     }
 
     out->prev = {logits};
-    logits->degrees++;
     out->op = "cross_entropy_loss";
 
     auto weak = make_one_weak(logits);
@@ -517,12 +491,14 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
     };
 }
 
+/**
+ * @brief Call func once for each node that root depends on, including root
+ */
 template <typename T, typename Func> void bfs(std::shared_ptr<Context<T>> &root, Func func) {
     using ptr_t = std::shared_ptr<Context<T>>;
     std::unordered_set<ptr_t> visited;
     std::queue<ptr_t> q;
 
-    root->degrees = 0;
     q.push(root);
     visited.insert(root);
 
@@ -540,25 +516,35 @@ template <typename T, typename Func> void bfs(std::shared_ptr<Context<T>> &root,
     }
 }
 
+/**
+ * @brief Call func once for each node that root depends on, including root. A node is visited only
+ *        after every node that uses it, so that its gradient is complete.
+ *
+ * Uses are counted here, starting from root, and not when an operation is created. A node can also
+ * be used by operations that root doesn't depend on. Those are never visited, so waiting for them
+ * would mean that the node is never visited either.
+ */
 template <typename T, typename Func> void topo(std::shared_ptr<Context<T>> &root, Func func) {
     using ptr_t = std::shared_ptr<Context<T>>;
-    std::unordered_set<ptr_t> visited;
+    std::unordered_map<ptr_t, size_t> uses;
     std::queue<ptr_t> q;
 
-    root->degrees = 0;
+    bfs(root, [&uses](const auto &ctx) {
+        for (const auto &child : ctx->prev) {
+            uses[child]++;
+        }
+    });
+
     q.push(root);
-    visited.insert(root);
 
     while (q.size() > 0) {
         auto ctx = q.front();
         q.pop();
         func(ctx);
 
-        for (auto &child : ctx->prev) {
-            child->degrees--;
-            if (child->degrees == 0 && !visited.contains(child)) {
+        for (const auto &child : ctx->prev) {
+            if (--uses[child] == 0) {
                 q.push(child);
-                visited.insert(child);
             }
         }
     }

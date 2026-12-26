@@ -349,6 +349,69 @@ template <typename T> void test_select_rows_and_cols() {
     is_close(rhs->grad, expected_grad);
 }
 
+/**
+ * @brief A node used by paths of different lengths must collect every gradient before it runs
+ */
+template <typename T> void test_backward_unequal_paths() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto h2 = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    // out = h + 2h, h = x * x, so d(out)/d(x) = 6x
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(h2, h, static_cast<T>(2));
+    add(out, h, h2);
+    backward(out);
+
+    MatrixStorage<T> expected_grad(shape, 18);
+    is_close(x->grad, expected_grad);
+}
+
+/**
+ * @brief Using a node for something outside of the loss must not change its gradient
+ */
+template <typename T> void test_backward_unused_branch() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto metric = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    // out = 2h, h = x * x, so d(out)/d(x) = 4x
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(metric, h, static_cast<T>(5));
+    multiply(out, h, static_cast<T>(2));
+    backward(out);
+
+    MatrixStorage<T> expected_grad(shape, 12);
+    is_close(x->grad, expected_grad);
+}
+
+/**
+ * @brief A graph can be traversed more than once
+ */
+template <typename T> void test_backward_twice() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(out, h, static_cast<T>(2));
+
+    MatrixStorage<T> expected_grad(shape, 12);
+    for (size_t i = 0; i < 2; i++) {
+        zero_grad(out);
+        backward(out);
+        is_close(x->grad, expected_grad);
+    }
+}
+
 int main(int argc, char **argv) {
     test_constructor<float>();
     test_assign<float>();
@@ -362,6 +425,9 @@ int main(int argc, char **argv) {
     test_mean<float>(0);
     test_mean<float>(1);
     test_select_rows_and_cols<float>();
+    test_backward_unequal_paths<float>();
+    test_backward_unused_branch<float>();
+    test_backward_twice<float>();
 
     return report_results(argv[0]);
 }
