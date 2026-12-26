@@ -23,4 +23,9 @@ target_include_directories(test_tensor PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_tensor PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_tensor COMMAND test_tensor)
 
+add_executable(test_gradients test_gradients.cpp)
+target_include_directories(test_gradients PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_gradients PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_gradients COMMAND test_gradients)
+
 add_subdirectory(pytorch)

@@ -622,43 +622,6 @@ void eltwise_binary_func(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, con
     }
 }
 
-template <typename T, typename Func>
-void apply_binary_func(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs, Func func) {
-    auto throw_exception = [&]() {
-        std::stringstream ss;
-        ss << "Shapes incompatible in apply_binary_func: out.shape=" << out.shape << ", lhs.shape=" << lhs.shape
-           << ", rhs.shape=" << rhs.shape;
-        throw std::invalid_argument(ss.str());
-    };
-
-    // TODO: this proabably doesn't belong here, but when I try to put it somewhere else,
-    // I get code duplication. This is here for the backward pass
-    bool broadcast_out = false;
-    size_t axis = 0;
-    const shape_type out_shape = max_shape(lhs.shape, rhs.shape);
-    if (out.shape != out_shape) {
-        if (out.shape[0] == 1 && out.shape[1] == lhs.shape[1]) {
-            axis = 0;
-        } else if (out.shape[1] == 1 && out.shape[0] == lhs.shape[0]) {
-            axis = 1;
-        } else {
-            throw_exception();
-        }
-        broadcast_out = true;
-    }
-
-    MatrixStorage<T> *out_tmp = broadcast_out ? new MatrixStorage<T>(out_shape) : &out;
-    eltwise_binary_func(*out_tmp, lhs, rhs, func);
-
-    // TODO: summing across an axis for output broadcast seems like hidden behavior
-    // and belongs elsewhere, but I'm not sure how best to architect that.
-    // This is used in the backward pass
-    if (broadcast_out) {
-        sum(out, *out_tmp, axis);
-        delete out_tmp;
-    }
-}
-
 /**
  * @brief Element-wise addition of two matrices
  *
@@ -684,7 +647,7 @@ void apply_binary_func(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const
  *         of rows and `n` is the number of columns
  */
 template <typename T> void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
-    apply_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a + b; });
+    eltwise_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a + b; });
 }
 
 template <typename T> void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
@@ -702,7 +665,7 @@ template <typename T> MatrixStorage<T> operator+(const T &rhs, const MatrixStora
 }
 
 template <typename T> void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
-    apply_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a - b; });
+    eltwise_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a - b; });
 }
 
 template <typename T> void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
@@ -744,7 +707,7 @@ template <typename T> MatrixStorage<T> operator-(const T &rhs, const MatrixStora
  *         number of rows and `n` is the number of columns.
  */
 template <typename T> void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
-    apply_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a * b; });
+    eltwise_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a * b; });
 }
 
 template <typename T> void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
@@ -808,58 +771,69 @@ void multiply_bwd(MatrixStorage<T> &lhs_grad, const T &rhs_data, const MatrixSto
     add(lhs_grad, lhs_grad, tmp);
 }
 
+/**
+ * @brief Finds the element of an operand that was used at (row, col) of a broadcast result
+ *
+ * A dimension of size 1 is repeated, which is the same as giving it a stride of 0. Adding a gradient
+ * through these offsets therefore sums it over the repeated dimensions, which is what the backward
+ * pass of a broadcast needs.
+ */
+struct BroadcastOffset {
+    size_t row_stride;
+    size_t col_stride;
+
+    BroadcastOffset(const shape_type &shape, const shape_type &out_shape)
+        : row_stride(shape[0] == 1 ? 0 : shape[1]), col_stride(shape[1] == 1 ? 0 : 1) {
+        for (size_t i = 0; i < shape.size(); i++) {
+            if (shape[i] != 1 && shape[i] != out_shape[i]) {
+                std::stringstream ss;
+                ss << "Cannot broadcast shape=" << shape << " to " << out_shape;
+                throw std::invalid_argument(ss.str());
+            }
+        }
+    }
+
+    size_t operator()(size_t row, size_t col) const { return row * row_stride + col * col_stride; }
+};
+
+/**
+ * @brief Backward pass for z = x + y with respect to one of the operands, which may be broadcast
+ *
+ * @param dx The gradient of the operand
+ * @param dz The gradient of the output
+ * @param sign 1 if the operand is added, -1 if it is subtracted
+ */
+template <typename T> void add_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dz, const T sign = 1) {
+    const BroadcastOffset x_offset(dx.shape, dz.shape);
+
+    for (size_t r = 0; r < dz.shape[0]; r++) {
+        for (size_t c = 0; c < dz.shape[1]; c++) {
+            dx[x_offset(r, c)] += sign * dz[{r, c}];
+        }
+    }
+}
+
+/**
+ * @brief Backward pass for z = x * y. Either operand may be broadcast.
+ */
 template <typename T>
 void multiply_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y, const MatrixStorage<T> &dz) {
-    if (x.shape == y.shape) {
-        fma(dx, dz, y, dx);
-        fma(dy, dz, x, dy);
-    } else if (x.shape[0] == 1 and y.shape == dz.shape) {
+    const BroadcastOffset x_offset(x.shape, dz.shape);
+    const BroadcastOffset y_offset(y.shape, dz.shape);
+
+    for (size_t r = 0; r < dz.shape[0]; r++) {
         for (size_t c = 0; c < dz.shape[1]; c++) {
-            T acc = 0;
-            const T x_val = x[{0, c}];
-            for (size_t r = 0; r < dz.shape[0]; r++) {
-                acc += dz[{r, c}] * y[{r, c}];
-                dy[{r, c}] += dz[{r, c}] * x_val;
-            }
-            dx[{0, c}] += acc;
+            const size_t i = x_offset(r, c);
+            const size_t j = y_offset(r, c);
+            const T g = dz[{r, c}];
+            dx[i] += g * y[j];
+            dy[j] += g * x[i];
         }
-    } else if (x.shape[1] == 1 and y.shape == dz.shape) {
-        for (size_t r = 0; r < dz.shape[0]; r++) {
-            const T x_val = x[{r, 0}];
-            T acc = 0;
-            for (size_t c = 0; c < dz.shape[1]; c++) {
-                acc  += dz[{r, c}] * y[{r, c}];
-                dy[{r, c}] += dz[{r, c}] * x_val;
-            }
-            dx += acc;
-        }
-    } else if (y.shape[0] == 1 and x.shape == dz.shape) {
-        for (size_t c = 0; c < dx.shape[1]; c++) {
-            const T y_val = y[{0, c}];
-            T acc = 0;
-            for (size_t r = 0; r < dx.shape[0]; r++) {
-                dx[{r, c}] += dz[{r, c}] * y_val;
-                acc += dz[{r, c}] * x[{r, c}];
-            }
-            dy[{0, c}] += acc;
-        }
-     } else if (y.shape[1] == 1 and x.shape == dz.shape) {
-        for (size_t r = 0; r < dx.shape[0]; r++) {
-            const T y_val = y[{r, 0}];
-            T acc = 0;
-            for (size_t c = 0; c < dx.shape[1]; c++) {
-                dx[{r, c}] += dz[{r, c}] * y_val;
-                acc += dz[{r, c}] * x[{r, c}];
-            }
-            dy[{r, 0}] += acc;
-        }
-    } else {
-        throw std::invalid_argument("Shapes are incompatible for multiply_bwd");
     }
 }
 
 template <typename T> void divide(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
-    apply_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a / b; });
+    eltwise_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a / b; });
 }
 
 template <typename T> void divide(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
@@ -876,15 +850,25 @@ template <typename T> MatrixStorage<T> operator/(const T &rhs, const MatrixStora
     return out;
 }
 
-template <typename T> void divide_bwd(MatrixStorage<T> &lhs_grad, MatrixStorage<T> &rhs_grad, const MatrixStorage<T> &lhs_data, const MatrixStorage<T> &rhs_data, const MatrixStorage<T> &out_grad) {
-    // Gradient with respect to lhs (x): ∂(x/y)/∂x = 1/y
-    // Gradient with respect to rhs (y): ∂(x/y)/∂y = -x/y^2
-    for (size_t i = 0; i < lhs_grad.data.size(); i++) {
-        T g = out_grad[i];
-        T x = lhs_data[i];
-        T y = static_cast<T>(1) / rhs_data[i];
-        lhs_grad[i] += g * y;
-        rhs_grad[i] -= x * g * y * y;
+/**
+ * @brief Backward pass for z = x / y. Either operand may be broadcast.
+ */
+template <typename T>
+void divide_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y, const MatrixStorage<T> &dz) {
+    const BroadcastOffset x_offset(x.shape, dz.shape);
+    const BroadcastOffset y_offset(y.shape, dz.shape);
+
+    // Gradient with respect to x: ∂(x/y)/∂x = 1/y
+    // Gradient with respect to y: ∂(x/y)/∂y = -x/y^2
+    for (size_t r = 0; r < dz.shape[0]; r++) {
+        for (size_t c = 0; c < dz.shape[1]; c++) {
+            const size_t i = x_offset(r, c);
+            const size_t j = y_offset(r, c);
+            const T g = dz[{r, c}];
+            const T y_inv = static_cast<T>(1) / y[j];
+            dx[i] += g * y_inv;
+            dy[j] -= g * x[i] * y_inv * y_inv;
+        }
     }
 }
 
@@ -1221,12 +1205,15 @@ template <typename T> void max(MatrixStorage<T> &out, std::vector<size_t> &indic
 }
 
 template <typename T>
-void max_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const std::vector<size_t> &indices) {
-    // route the gradient from out to the correct column in lhs
-    MatrixStorage<T> one_h(dw.shape);
-    one_hot(one_h, indices);
-    multiply(one_h, one_h, dy);
-    add(dw, dw, one_h);
+void max_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const std::vector<size_t> &indices, const size_t axis) {
+    // Route the gradient to the element that was the maximum of each column (axis 0) or row (axis 1)
+    for (size_t i = 0; i < indices.size(); i++) {
+        if (axis == 0) {
+            dw[{indices[i], i}] += dy[{0, i}];
+        } else {
+            dw[{i, indices[i]}] += dy[{i, 0}];
+        }
+    }
 }
 
 template <typename T> void sqrt(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
@@ -1317,6 +1304,24 @@ void broadcast_rows(MatrixStorage<T> &dst, MatrixStorage<T> &src, const MatrixSt
     }
 }
 
+/**
+ * @brief Backward pass for copying the rows idx of a matrix to the rows of dy
+ *
+ * A row can be selected more than once. Its gradient is then the sum over all of its copies, so the
+ * rows must not be processed in parallel.
+ */
+template <typename T, typename U>
+void broadcast_rows_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const MatrixStorage<U> &idx) {
+    assert_expected_shape(dy.shape, shape_type({idx.shape[0], dw.shape[1]}));
+
+    for (size_t r = 0; r < dy.shape[0]; r++) {
+        const size_t src_row = idx[{r, 0}];
+        for (size_t c = 0; c < dy.shape[1]; c++) {
+            dw[{src_row, c}] += dy[{r, c}];
+        }
+    }
+}
+
 shape_type select_embeddings_shape(const shape_type &a, const shape_type &b) { return shape_type({b[0], b[1] * a[1]}); }
 
 /**
@@ -1391,7 +1396,6 @@ template <typename T>
 void select_embeddings_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const MatrixStorage<size_t> &x) {
     // Dimensionality / number of values in a single embedding
     size_t dims = dw.shape[1];
-    fill_value(dw, static_cast<T>(0));
 
     // Route the gradient from dy into dw
     for (size_t r = 0; r < x.shape[0]; r++) {
@@ -1457,24 +1461,32 @@ void batchnorm_1d(MatrixStorage<T> &y, MatrixStorage<T> &mean_running, MatrixSto
     }
 }
 
+/**
+ * @brief Backward pass for y = gamma * (x - mean(x)) / sqrt(var(x) + eps) + beta
+ */
 template <typename T>
-void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const MatrixStorage<T> &x,
-                      const MatrixStorage<T> &gamma, const T eps) {
+void batchnorm_1d_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dgamma, MatrixStorage<T> &dbeta,
+                      const MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &gamma,
+                      const T eps) {
     // https://youtu.be/q8SA3rM6ckI?t=6463
-    const shape_type gamma_shape = {1, dx.shape[1]};
+    const shape_type gamma_beta_shape = {1, dx.shape[1]};
     assert_expected_shape(dy.shape, dx.shape);
-    assert_expected_shape(gamma.shape, gamma_shape);
+    assert_expected_shape(gamma.shape, gamma_beta_shape);
+    assert_expected_shape(dgamma.shape, gamma_beta_shape);
+    assert_expected_shape(dbeta.shape, gamma_beta_shape);
 
     auto x_slices = x.slices(1, 0);
     auto dx_slices = dx.slices(1, 0);
     auto dy_slices = dy.slices(1, 0);
     auto gamma_slice = gamma.slice(1, 0);
+    auto dgamma_slice = dgamma.slice(1, 0);
+    auto dbeta_slice = dbeta.slice(1, 0);
 
     const T n = static_cast<T>(x.shape[0]);
-    const T n1 = n / (n - 1);
 
 #pragma omp parallel for
-    for (auto [x_slice, dx_slice, dy_slice, gamma_i] : zip(x_slices, dx_slices, dy_slices, gamma_slice)) {
+    for (auto [x_slice, dx_slice, dy_slice, gamma_i, dgamma_i, dbeta_i] :
+         zip(x_slices, dx_slices, dy_slices, gamma_slice, dgamma_slice, dbeta_slice)) {
         const T sum = std::accumulate(begin(x_slice), end(x_slice), static_cast<T>(0));
         const T mean_i = sum / n;
 
@@ -1484,7 +1496,8 @@ void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const Ma
             var_i += diff_i * diff_i;
         }
 
-        var_i /= (n - 1);
+        // Must match the forward pass, which doesn't use Bessel's correction
+        var_i /= n;
 
         const T std_inv_i = 1 / std::sqrt(var_i + eps);
 
@@ -1501,10 +1514,13 @@ void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const Ma
             dy_x_hat_sum_i += dy_j * x_hat_j;
         }
 
+        dgamma_i += dy_x_hat_sum_i;
+        dbeta_i += dy_sum_i;
+
         const T scale = gamma_i * std_inv_i / n;
 
         for (auto [dx_i, dy_i, x_hat_i] : zip(dx_slice, dy_slice, x_hat)) {
-            dx_i = scale * (n * dy_i - dy_sum_i - n1 * x_hat_i * dy_x_hat_sum_i);
+            dx_i += scale * (n * dy_i - dy_sum_i - x_hat_i * dy_x_hat_sum_i);
         }
     }
 }
@@ -1562,25 +1578,35 @@ void cross_entropy_loss(MatrixStorage<T> &loss, const MatrixStorage<T> &logits, 
     negative_log_likelihood(loss, probs, labels);
 }
 
+/**
+ * @brief Backward pass for loss = cross_entropy_loss(logits, labels)
+ *
+ * @param dlogits The gradient of the logits
+ * @param dloss The gradient of the loss, which is 1 only if nothing else is done with the loss
+ */
 template <typename T, typename U>
-void cross_entropy_loss_bwd(MatrixStorage<T> &dlogits, const MatrixStorage<T> &logits, const MatrixStorage<U> &labels, const size_t axis) {
-    // dlogits = F.softmax(logits, 1)
-    // dlogits[range(n), y] -= 1
-    // dlogits /= n
+void cross_entropy_loss_bwd(MatrixStorage<T> &dlogits, const MatrixStorage<T> &dloss, const MatrixStorage<T> &logits,
+                            const MatrixStorage<U> &labels, const size_t axis) {
+    // probs = F.softmax(logits, 1)
+    // probs[range(n), y] -= 1
+    // dlogits += probs / n * dloss
 
     assert_expected_shape(dlogits.shape, logits.shape);
+    assert_expected_shape(dloss.shape, shape_type({1, 1}));
     const size_t outer_axis = axis == 0 ? 1 : 0;
 
-    softmax(dlogits, logits, axis);
+    MatrixStorage<T> probs(logits.shape);
+    softmax(probs, logits, axis);
 
-    const T n_inv = 1 / static_cast<T>(logits.shape[outer_axis]);
+    const T scale = dloss[{0, 0}] / static_cast<T>(logits.shape[outer_axis]);
     auto dlogits_slices = dlogits.slices(outer_axis, axis);
+    auto probs_slices = probs.slices(outer_axis, axis);
     auto labels_slice = labels.slice(0, 0);
 
-    for (auto [dlogits_slice, label] : zip(dlogits_slices, labels_slice)) {
-        for (auto [dlogit, i] : zip(dlogits_slice, iota(size_t(0), dlogits_slice.size()))) {
-            T dl = i == label ? dlogit - static_cast<T>(1) : dlogit;
-            dlogit = dl * n_inv;
+    for (auto [dlogits_slice, probs_slice, label] : zip(dlogits_slices, probs_slices, labels_slice)) {
+        for (auto [dlogit, prob, i] : zip(dlogits_slice, probs_slice, iota(size_t(0), dlogits_slice.size()))) {
+            const T dl = i == label ? prob - static_cast<T>(1) : prob;
+            dlogit += dl * scale;
         }
     }
 }

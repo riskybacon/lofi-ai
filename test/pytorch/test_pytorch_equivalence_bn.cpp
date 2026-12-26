@@ -9,6 +9,7 @@
 
 #include <lofi/engine.hpp>
 #include <lofi/graphviz.hpp>
+#include <lofi/nn.hpp>
 #include <lofi/test_helper.hpp>
 
 template <typename T> void test_mlp_bn() {

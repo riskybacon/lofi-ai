@@ -109,8 +109,8 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, std
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
         auto [out, lhs, rhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
-        add(rhs->grad, rhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
+        add_bwd(rhs->grad, out->grad);
     };
 }
 
@@ -130,7 +130,7 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
         auto [out, lhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
     };
 }
 
@@ -151,8 +151,8 @@ void subtract(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
         auto [out, lhs, rhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
-        subtract(rhs->grad, rhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
+        add_bwd(rhs->grad, out->grad, static_cast<T>(-1));
     };
 }
 
@@ -374,7 +374,7 @@ void broadcast_rows(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>
     auto weak = make_weak(out, src);
     out->backward = [weak, idx]() {
         auto [out, src] = lock_weak(weak);
-        broadcast_rows(src->grad, out->grad, idx->data, accumulate_op<T>);
+        broadcast_rows_bwd(src->grad, out->grad, idx->data);
     };
 }
 
@@ -430,9 +430,9 @@ void max(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     ss << "max(axis=" << axis << ")";
     out->op = ss.str();
     auto weak = make_weak(out, lhs);
-    out->backward = [weak]() {
+    out->backward = [weak, axis]() {
         auto [out, lhs] = lock_weak(weak);
-        max_bwd(lhs->grad, out->grad, out->indices);
+        max_bwd(lhs->grad, out->grad, out->indices, axis);
     };
 }
 
@@ -462,13 +462,13 @@ void batchnorm_1d(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> 
         return;
     }
 
-    out->prev = {rhs, gamma};
+    out->prev = {rhs, gamma, beta};
     out->op = "batchnorm_1d";
 
-    auto weak = make_weak(out, rhs, gamma);
+    auto weak = make_weak(out, rhs, gamma, beta);
     out->backward = [weak, eps]() {
-        auto [out, rhs, gamma] = lock_weak(weak);
-        batchnorm_1d_bwd(rhs->grad, out->grad, rhs->data, gamma->data, eps);
+        auto [out, rhs, gamma, beta] = lock_weak(weak);
+        batchnorm_1d_bwd(rhs->grad, gamma->grad, beta->grad, out->grad, rhs->data, gamma->data, eps);
     };
 }
 
@@ -484,10 +484,10 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
     out->prev = {logits};
     out->op = "cross_entropy_loss";
 
-    auto weak = make_one_weak(logits);
+    auto weak = make_weak(out, logits);
     out->backward = [weak, labels, axis]() {
-        auto logits = lock_one_weak(weak);
-        cross_entropy_loss_bwd(logits->grad, logits->data, labels->data, axis);
+        auto [out, logits] = lock_weak(weak);
+        cross_entropy_loss_bwd(logits->grad, out->grad, logits->data, labels->data, axis);
     };
 }
 
