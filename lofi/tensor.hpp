@@ -8,14 +8,34 @@
 template <typename T> class Tensor {
     Layout layout_;
     std::shared_ptr<T[]> data_;
+    size_t data_size_ = 0;
+
+    /**
+     * @brief Another view of the data of this tensor
+     */
+    Tensor with_layout(const Layout &layout) const { return Tensor(layout, data_, data_size_); }
 
   public:
     Tensor() {}
-    Tensor(const std::vector<size_t> &extents) : layout_(extents), data_(std::make_shared<T[]>(layout_.size())) {}
+    Tensor(const extent_type &extents)
+        : layout_(extents), data_(std::make_shared<T[]>(layout_.size())), data_size_(layout_.size()) {}
 
-    Tensor(const Layout &layout, std::shared_ptr<T[]> data) : layout_(layout), data_(data) {}
+    /**
+     * @brief Use existing data
+     *
+     * @param data_size The number of elements in data. Must be enough for all indexes of layout.
+     */
+    Tensor(const Layout &layout, std::shared_ptr<T[]> data, const size_t data_size)
+        : layout_(layout), data_(data), data_size_(data_size) {
+        if (layout.required_size() > data_size) {
+            std::stringstream ss;
+            ss << "layout " << layout << " needs " << layout.required_size() << " elements, but there are only "
+               << data_size;
+            throw std::invalid_argument(ss.str());
+        }
+    }
 
-    static Tensor zeros(const std::vector<size_t> &extents) {
+    static Tensor zeros(const extent_type &extents) {
         Tensor t(extents);
         t.fill_value(static_cast<T>(0));
         return t;
@@ -23,7 +43,7 @@ template <typename T> class Tensor {
 
     static Tensor zeros_like(const Tensor &other) { return zeros(other.extents()); }
 
-    static Tensor ones(const std::vector<size_t> &extents) {
+    static Tensor ones(const extent_type &extents) {
         Tensor t(extents);
         t.fill_value(static_cast<T>(1));
         return t;
@@ -33,7 +53,14 @@ template <typename T> class Tensor {
 
     static Tensor empty_like(const Tensor &t) { return Tensor(t.extents()); }
 
-    void fill_value(const T &value) { std::fill(data_.get(), data_.get() + size(), value); }
+    /**
+     * @brief Set every element of this view, and no other elements of the data
+     */
+    void fill_value(const T &value) {
+        for (auto &x : *this) {
+            x = value;
+        }
+    }
 
     Tensor &operator=(const T &value) {
         fill_value(value);
@@ -43,16 +70,16 @@ template <typename T> class Tensor {
     size_t rank() const { return layout_.rank(); }
     size_t size() const { return layout_.size(); }
 
-    const std::vector<size_t> &extents() const { return layout_.extents(); }
-    const std::vector<ssize_t> &strides() const { return layout_.strides(); }
+    const extent_type &extents() const { return layout_.extents(); }
+    const stride_type &strides() const { return layout_.strides(); }
     const Layout &layout() const { return layout_; }
 
     size_t extents(size_t axis) const { return layout_.extents(axis); }
 
-    auto broadcast(const std::vector<size_t> &extents) const { return Tensor(layout_.broadcast(extents), data_); }
+    auto broadcast(const extent_type &extents) const { return with_layout(layout_.broadcast(extents)); }
 
-    auto slice(const std::vector<std::tuple<size_t, size_t>> &params) const {
-        return Tensor(layout_.slice(params), data_);
+    auto slice(const Dims<std::tuple<size_t, size_t>> &params) const {
+        return with_layout(layout_.slice(params));
     }
 
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
@@ -62,22 +89,24 @@ template <typename T> class Tensor {
             throw std::invalid_argument(ss.str());
         }
 
-        Layout layout(layout_);
-        auto data = data_;
-
-        return layout.slices(axis, keepdim) |
-            transform([this, layout, data](const Layout &l) { return Tensor(l, data); });
+        // Capture a copy, because this tensor may be gone when the slices are used
+        return layout_.slices(axis, keepdim) |
+            transform([tensor = *this](const Layout &layout) { return tensor.with_layout(layout); });
     }
 
     auto slices(KeepDim keepdim = KeepDim::False) const {
         return slices(0u, keepdim);
     }
 
-    auto view(const std::vector<size_t> &extents) const { return Tensor(layout_.view(extents), data_); }
+    auto view(const extent_type &extents) const { return with_layout(layout_.view(extents)); }
 
-    auto squeeze() const { return Tensor(layout_.squeeze(), data_); }
+    auto transpose(const size_t axis0, const size_t axis1) const {
+        return with_layout(layout_.transpose(axis0, axis1));
+    }
 
-    auto squeeze(const std::unordered_set<size_t> &axes) const { return Tensor(layout_.squeeze(axes), data_); }
+    auto squeeze() const { return with_layout(layout_.squeeze()); }
+
+    auto squeeze(const std::unordered_set<size_t> &axes) const { return with_layout(layout_.squeeze(axes)); }
 
     class Iterator {
         std::shared_ptr<T[]> data;
@@ -116,6 +145,12 @@ template <typename T> class Tensor {
     auto cbegin() const { return Iterator{data_, layout_.begin()}; }
 
     auto cend() const { return Iterator{data_, layout_.end()}; }
+
+    /**
+     * @brief One element, for example at(row, col). Always checked.
+     */
+    template <std::integral... Idx> const T &at(const Idx... idx) const { return data_[layout_.at(idx...)]; }
+    template <std::integral... Idx> T &at(const Idx... idx) { return data_[layout_.at(idx...)]; }
 
     const T& item() const {
         if (size() != 1) {
@@ -327,7 +362,7 @@ template <typename T> std::tuple<bool, std::string> is_close(const Tensor<T> &a,
     std::stringstream ss;
 
     if (!close) {
-        std::vector<size_t> coord = unravel_index(max_i, a.extents());
+        extent_type coord = unravel_index(max_i, a.extents());
         ss << std::fixed << std::setprecision(16);
         ss << "a" << coord << "(" << max_a_i << ") != b" << coord << "(" << max_b_i << ")";
     }

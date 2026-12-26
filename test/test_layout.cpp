@@ -12,6 +12,38 @@
 
 using std::views::iota;
 
+void test_dims() {
+    Dims<size_t> a{2, 3, 4};
+    is_equal(a.size(), 3);
+    is_equal(a, std::vector<size_t>({2, 3, 4}));
+    is_equal(a, Dims<size_t>(std::vector<size_t>({2, 3, 4})));
+
+    auto b = a;
+    b[1] = 7;
+    is_equal(a[1], 3);
+    not_equal(a, b);
+
+    // Values that were cut off don't come back
+    b.resize(1);
+    b.resize(3);
+    is_equal(b, std::vector<size_t>({2, 0, 0}));
+
+    throws_exception(std::out_of_range, a.at(3));
+    throws_exception(std::invalid_argument, Dims<size_t>({1, 2, 3, 4, 5, 6}));
+    throws_exception(std::invalid_argument, Layout({1, 2, 3, 4, 5, 6}));
+}
+
+void test_copy() {
+    // A copy must not depend on the original
+    Layout a({2, 3});
+    {
+        const Layout b({4, 5, 6});
+        a = b;
+    }
+    is_equal(a, Layout({4, 5, 6}));
+    is_equal(a, iota(0u, 4u * 5u * 6u));
+}
+
 void test_iterator_traits() {
     // Layout::Iterator:
     // * needs to be default constructible.
@@ -62,8 +94,32 @@ void test_construct() {
     is_equal(a.rank(), 4);
     is_equal(a.size(), 3 * 4 * 5 * 6);
     is_equal(a.offset(), 0);
-    is_equal(a.mod(), a.size());
+    is_equal(a.required_size(), a.size());
     is_equal(a, iota(0u, a.size()));
+}
+
+void test_required_size() {
+    const Layout a({4, 3});
+    is_equal(a.required_size(), 12);
+
+    // Up to the last element of the slice, including the ones before it
+    is_equal(a.slice({{1, 3}, {0, 2}}).required_size(), 8);
+    is_equal(a.slice({{3, 4}, {2, 3}}).required_size(), 12);
+    is_equal(a.slice({{4, 4}}).required_size(), 0);
+
+    // Repeated elements are only needed once
+    is_equal(Layout({3}).broadcast({1000, 3}).required_size(), 3);
+
+    // Backwards, starting from the last element
+    const Layout reversed({4}, {-1}, 3);
+    is_equal(reversed, std::vector<size_t>({3, 2, 1, 0}));
+    is_equal(reversed.required_size(), 4);
+    throws_exception(std::invalid_argument, Layout({4}, {-1}, 2));
+    throws_exception(std::invalid_argument, Layout({4}, {1}, -1));
+    throws_exception(std::invalid_argument, Layout({4, 3}, {1}, 0));
+
+    // More elements than fit in an int
+    is_equal(Layout({1}).broadcast({70000, 70000}).size(), 4900000000u);
 }
 
 void test_view() {
@@ -81,6 +137,37 @@ void test_view() {
     is_equal(e, e_expected);
 
     throws_exception(std::invalid_argument, a.view({999999}));
+
+    // Whole rows are next to each other, so they can be flattened
+    const Layout f({4, 5});
+    is_equal(f.slice({{1, 3}}).view({10}), iota(5u, 15u));
+    is_equal(f.slice({{1, 3}}).view({5, 2}), iota(5u, 15u));
+
+    // Parts of rows have gaps between them
+    const auto g = f.slice({{1, 3}, {1, 3}});
+    throws_exception(std::invalid_argument, g.view({4}));
+    is_equal(g.view({2, 1, 2}), std::vector<size_t>({6, 7, 11, 12}));
+
+    // Every row can still be divided, just not joined with the next one
+    const auto h = Layout({3, 8}).slice({{0, 3}, {0, 6}});
+    is_equal(h.view({3, 2, 3}).strides(), std::vector<ssize_t>({8, 3, 1}));
+    throws_exception(std::invalid_argument, h.view({2, 9}));
+
+    // A single column has a stride
+    is_equal(f.slice({{0, 4}, {2, 3}}).view({4}), std::vector<size_t>({2, 7, 12, 17}));
+    is_equal(f.slice({{0, 4}, {2, 3}}).view({2, 2}), std::vector<size_t>({2, 7, 12, 17}));
+
+    // Repeated elements
+    is_equal(Layout({3, 1}).broadcast({3, 4}).view({3, 2, 2}).strides(), std::vector<ssize_t>({1, 0, 0}));
+    throws_exception(std::invalid_argument, Layout({3, 1}).broadcast({3, 4}).view({12}));
+    throws_exception(std::invalid_argument, Layout({4}).broadcast({3, 4}).view({12}));
+    is_equal(Layout({1}).broadcast({3, 4}).view({12}), std::vector<size_t>(12, 0));
+
+    // Dimensions of size 1, scalars and empty layouts
+    is_equal(Layout({1, 6, 1}).view({2, 1, 3}), iota(0u, 6u));
+    is_equal(Layout({1, 1}).view({1}), iota(0u, 1u));
+    is_equal(Layout({1, 1}).view(extent_type()).rank(), 0);
+    is_equal(f.slice({{2, 2}}).view({5, 0}).size(), 0);
 }
 
 void test_slice() {
@@ -242,6 +329,27 @@ void test_slice() {
     throws_exception(std::invalid_argument, b.slice({{0u, 10u}, {0u, 2u}, {0u, 1u}, {0u, 1u}}));
 }
 
+void test_slice_bounds() {
+    const Layout a({4, 3});
+
+    throws_exception(std::invalid_argument, a.slice({{2, 6}}));
+    throws_exception(std::invalid_argument, a.slice({{0, 4}, {0, 4}}));
+    throws_exception(std::invalid_argument, a.slice({{5, 5}}));
+    throws_exception(std::invalid_argument, a.slice({{3, 2}}));
+
+    // A slice of a slice is limited by the slice, not by the original layout
+    const auto b = a.slice({{1, 3}});
+    is_equal(b, iota(3u, 9u));
+    is_equal(b.slice({{1, 2}}), iota(6u, 9u));
+    throws_exception(std::invalid_argument, b.slice({{1, 3}}));
+
+    // Empty slices are allowed, and have nothing to iterate over
+    const auto c = a.slice({{2, 2}});
+    is_equal(c.size(), 0);
+    is_equal(c, std::vector<size_t>());
+    is_equal(a.slice({{4, 4}}), std::vector<size_t>());
+}
+
 void test_lambda_slices() {
     // Inside of the slices() method, there is a lambda. That lambda
     // needs to capture the layout correctly, and if captured incorrectly,
@@ -294,6 +402,24 @@ void test_slices() {
         is_equal(a_outer.extents(), std::vector<size_t>({1, 1, 1}));
         is_equal(a_outer.strides(), std::vector<ssize_t>({1, 0, 0}));
     }
+
+    // The columns of a 2 x 3 layout
+    const Layout b({2, 3});
+    size_t num_cols = 0;
+    for (const auto col : b.slices(1)) {
+        is_equal(col, std::vector<size_t>({num_cols, num_cols + 3}));
+        ++num_cols;
+    }
+    is_equal(num_cols, 3);
+
+    // The last axis of a 2 x 3 x 4 layout
+    const Layout c({2, 3, 4});
+    for (auto [i, c_i] : zip(iota(0u, c.extents(2)), c.slices(2, KeepDim::True))) {
+        is_equal(c_i.extents(), std::vector<size_t>({2, 3, 1}));
+        is_equal(c_i, std::vector<size_t>({i, i + 4, i + 8, i + 12, i + 16, i + 20}));
+    }
+
+    throws_exception(std::invalid_argument, c.slices(3));
 }
 
 void test_broadcast() {
@@ -306,7 +432,7 @@ void test_broadcast() {
     is_equal(ab.size(), 10);
     is_equal(ab.extents(), std::vector<size_t>({10}));
     is_equal(ab.strides(), std::vector<ssize_t>({0}));
-    is_equal(ab.mod(), 1);
+    is_equal(ab.required_size(), 1);
     is_equal(ab, expected);
 
     auto ac = a.broadcast({10, 1});
@@ -314,7 +440,7 @@ void test_broadcast() {
     is_equal(ac.size(), 10);
     is_equal(ac.extents(), std::vector<size_t>({10, 1}));
     is_equal(ac.strides(), std::vector<ssize_t>({0, 0}));
-    is_equal(ac.mod(), 1);
+    is_equal(ac.required_size(), 1);
     is_equal(ac, expected);
 
     Layout b({3});
@@ -323,7 +449,7 @@ void test_broadcast() {
     is_equal(bb.size(), 12);
     is_equal(bb.extents(), std::vector<size_t>({4, 3}));
     is_equal(bb.strides(), std::vector<ssize_t>({0, 1}));
-    is_equal(bb.mod(), 3);
+    is_equal(bb.required_size(), 3);
 
     expected.clear();
     for (size_t i = 0; i < bb.extents(0); ++i) {
@@ -340,7 +466,7 @@ void test_broadcast() {
     is_equal(cb.size(), 3 * 4 * 5);
     is_equal(cb.extents(), std::vector<size_t>({3, 4, 5}));
     is_equal(cb.strides(), std::vector<ssize_t>({1, 0, 0}));
-    is_equal(cb.mod(), 3);
+    is_equal(cb.required_size(), 3);
 
     expected.clear();
     for (size_t i = 0; i < cb.extents(0); ++i) {
@@ -364,7 +490,7 @@ void test_broadcast() {
     is_equal(db.size(), 3 * 4 * 5);
     is_equal(db.extents(), std::vector<size_t>({1, 3, 4, 5}));
     is_equal(db.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-    is_equal(db.mod(), 3 * 4 * 5);
+    is_equal(db.required_size(), 3 * 4 * 5);
 
     expected.clear();
     for (size_t i = 0; i < db.extents(0); ++i) {
@@ -386,7 +512,7 @@ void test_broadcast() {
     is_equal(dc.size(), 2 * 3 * 4 * 5);
     is_equal(dc.extents(), std::vector<size_t>({2, 3, 4, 5}));
     is_equal(dc.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-    is_equal(dc.mod(), 3 * 4 * 5);
+    is_equal(dc.required_size(), 3 * 4 * 5);
 
     expected.clear();
     for (size_t i = 0; i < dc.extents(0); ++i) {
@@ -408,19 +534,96 @@ void test_broadcast() {
     is_equal(dd.size(), d.size());
     is_equal(dd.extents(), d.extents());
     is_equal(dd.strides(), d.strides());
-    is_equal(dd.mod(), d.mod());
+    is_equal(dd.required_size(), d.required_size());
     is_equal(dd, d);
+
+    // A slice of size 1 still has the stride of the original layout, but must be repeated
+    const auto row = Layout({4, 3}).slice({{1, 2}});
+    is_equal(row.broadcast({2, 3}), std::vector<size_t>({3, 4, 5, 3, 4, 5}));
+    const auto col = Layout({4, 3}).slice({{0, 4}, {1, 2}});
+    is_equal(col.broadcast({4, 2}), std::vector<size_t>({1, 1, 4, 4, 7, 7, 10, 10}));
+
+    // Broadcasting can't make a dimension smaller
+    throws_exception(std::invalid_argument, Layout({3}).broadcast({1}));
+    throws_exception(std::invalid_argument, Layout({4, 3}).broadcast({4, 1}));
+
+    // An empty layout has no element to repeat
+    const auto empty = Layout({4, 3}).slice({{4, 4}});
+    throws_exception(std::invalid_argument, empty.broadcast({1, 3}));
+    is_equal(Layout({1, 3}).broadcast({0, 3}).size(), 0);
+    is_equal(broadcast_extents({0, 3}, {1, 1}), std::vector<size_t>({0, 3}));
+}
+
+void test_squeeze() {
+    const Layout a({1, 4, 1, 3});
+    is_equal(a.squeeze().extents(), std::vector<size_t>({4, 3}));
+    is_equal(a.squeeze({0}).extents(), std::vector<size_t>({4, 1, 3}));
+    is_equal(a.squeeze({0, 2}), a.squeeze());
+    is_equal(a.squeeze({}), a);
+
+    throws_exception(std::invalid_argument, a.squeeze({1}));
+    throws_exception(std::invalid_argument, a.squeeze({0, 1}));
+    throws_exception(std::invalid_argument, a.squeeze({4}));
+}
+
+void test_transpose() {
+    const Layout a({2, 3});
+    const auto b = a.transpose(0, 1);
+    is_equal(b.extents(), std::vector<size_t>({3, 2}));
+    is_equal(b, std::vector<size_t>({0, 3, 1, 4, 2, 5}));
+    is_equal(b.transpose(1, 0), a);
+
+    // Split the last dimension of (tokens, channels) into heads, and put the heads first
+    const auto heads = Layout({3, 4}).view({3, 2, 2}).transpose(0, 1);
+    is_equal(heads.extents(), std::vector<size_t>({2, 3, 2}));
+    is_equal(heads, std::vector<size_t>({0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11}));
+
+    // Joining the heads again needs the original order, or a copy
+    is_equal(heads.transpose(0, 1).view({3, 4}), Layout({3, 4}));
+    throws_exception(std::invalid_argument, heads.view({3, 4}));
+
+    throws_exception(std::invalid_argument, a.transpose(0, 2));
+}
+
+void test_at() {
+    const Layout a({4, 3});
+    is_equal(a.at(0, 0), 0);
+    is_equal(a.at(3, 2), 11);
+
+    // Agrees with iterating, also for a view of a view
+    const auto b = a.slice({{1, 4}, {0, 2}}).transpose(0, 1);
+    auto itr = b.begin();
+    for (size_t i = 0; i < b.extents(0); ++i) {
+        for (size_t j = 0; j < b.extents(1); ++j) {
+            is_equal(b.at(i, j), *itr++);
+        }
+    }
+
+    throws_exception(std::out_of_range, a.at(4, 0));
+    throws_exception(std::out_of_range, a.at(0, 3));
+    throws_exception(std::out_of_range, a.at(-1, 0));
+    throws_exception(std::out_of_range, b.at(2, 0));
+    throws_exception(std::out_of_range, a.slice({{2, 2}}).at(0, 0));
+    throws_exception(std::invalid_argument, a.at(1));
+    throws_exception(std::invalid_argument, a.at(1, 1, 1));
 }
 
 int main(int argc, char **argv) {
+    test_dims();
+    test_copy();
     test_iterator_traits();
     test_make_strides_row_major();
     test_eq();
     test_construct();
+    test_required_size();
     test_view();
     test_slice();
+    test_slice_bounds();
     test_lambda_slices();
     test_slices();
     test_broadcast();
+    test_squeeze();
+    test_transpose();
+    test_at();
     return report_results(argv[0]);
 }

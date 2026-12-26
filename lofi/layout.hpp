@@ -1,14 +1,19 @@
 #pragma once
+#include <concepts>
 #include <iomanip>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
 #include <unordered_set>
-#include <vector>
+#include <utility>
 
+#include <lofi/dims.hpp>
 #include <lofi/util.hpp>
 
 using std::ranges::views::zip;
@@ -16,15 +21,15 @@ using std::views::iota;
 using std::views::join;
 using std::views::transform;
 
-using extent_type = std::vector<size_t>;
-using stride_type = std::vector<ssize_t>;
+using extent_type = Dims<size_t>;
+using stride_type = Dims<ssize_t>;
 
 enum class KeepDim { True, False };
 
 // Broadcast two shapes
-std::vector<size_t> broadcast_extents(const extent_type &extent_a, const extent_type &extent_b) {
+extent_type broadcast_extents(const extent_type &extent_a, const extent_type &extent_b) {
     size_t n = std::max(extent_a.size(), extent_b.size());
-    extent_type bcast_exts(n, 1);
+    extent_type bcast_exts(n);
 
     for (size_t i = 0; i < n; ++i) {
         size_t dim_a = (i < n - extent_a.size()) ? 1 : extent_a[i - (n - extent_a.size())];
@@ -32,9 +37,10 @@ std::vector<size_t> broadcast_extents(const extent_type &extent_a, const extent_
         if (dim_a != dim_b && dim_a != 1 && dim_b != 1) {
             std::stringstream ss;
             ss << "extents " << extent_a << " and " << extent_b << " cannot be broadcast together.";
-            throw std::invalid_argument("extents cannot be broadcast together.");
+            throw std::invalid_argument(ss.str());
         }
-        bcast_exts[i] = std::max(dim_a, dim_b);
+        // Not the larger of the two, because an empty dimension stays empty
+        bcast_exts[i] = dim_a == 1 ? dim_b : dim_a;
     }
 
     return bcast_exts;
@@ -54,8 +60,8 @@ void _assert_equal_extents(const extent_type &actual, const extent_type &expecte
 
 #define assert_equal_extents(a, b) _assert_equal_extents(a, b, __FILE__, __LINE__)
 
-std::vector<size_t> unravel_index(size_t flat_idx, const std::vector<size_t> &extents) {
-    std::vector<size_t> idx(extents.size(), 0);
+extent_type unravel_index(size_t flat_idx, const extent_type &extents) {
+    extent_type idx(extents.size());
     for (size_t i = 0; i < extents.size(); ++i) {
         size_t stride = 1;
         for (size_t j = i + 1; j < extents.size(); ++j) {
@@ -66,9 +72,9 @@ std::vector<size_t> unravel_index(size_t flat_idx, const std::vector<size_t> &ex
     return idx;
 }
 
-std::vector<ssize_t> make_strides_row_major(const std::vector<size_t> &extents) {
+stride_type make_strides_row_major(const extent_type &extents) {
     const size_t n = extents.size();
-    std::vector<ssize_t> strides(n);
+    stride_type strides(n);
     size_t next_stride = 1;
     for (size_t j = 0; j < n; ++j) {
         const size_t i = n - 1 - j;
@@ -83,48 +89,116 @@ std::vector<ssize_t> make_strides_row_major(const std::vector<size_t> &extents) 
     return strides;
 }
 
-size_t num_elements(const std::vector<size_t> &extents) {
-    return std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
+size_t num_elements(const extent_type &extents) {
+    return std::accumulate(std::cbegin(extents), std::cend(extents), size_t{1}, std::multiplies<>());
 }
 
+/**
+ * @brief Describes which elements of a buffer a view contains, and in which order
+ *
+ * Every layout is checked when it is created, and a view of a layout can only contain elements that
+ * the layout also contains. It is therefore enough to check once that a buffer has at least
+ * required_size() elements. After that, no index from the layout or from any view of it is outside
+ * of the buffer.
+ */
 class Layout {
-    const std::vector<size_t> extents_ = {};
-    const std::vector<ssize_t> strides_ = {};
-    const ssize_t offset_ = 0;
-    const size_t size_ = 0;
-    const size_t mod_ = 0;
+    extent_type extents_;
+    stride_type strides_;
+    ssize_t offset_ = 0;
+    size_t size_ = 0;
+
+    /**
+     * @brief The strides that visit the elements in the same order with other extents, if there are any
+     *
+     * Works from the last dimension to the first. Dimensions that are next to each other in memory
+     * act as one block. A block can be divided into new dimensions, but a new dimension can't cover
+     * parts of two blocks, because the step between its elements would have to change on the way.
+     */
+    std::optional<stride_type> view_strides(const extent_type &new_extents) const {
+        if (size() == 0) {
+            return make_strides_row_major(new_extents);
+        }
+
+        // Dimensions of size 1 have no effect on the order
+        const Layout src = squeeze();
+        size_t src_axis = src.rank();
+        size_t dst_axis = new_extents.size();
+        stride_type new_strides(new_extents.size());
+
+        while (src_axis > 0) {
+            --src_axis;
+            const ssize_t stride = src.strides_[src_axis];
+            size_t block_size = src.extents_[src_axis];
+            while (src_axis > 0 && src.strides_[src_axis - 1] == stride * static_cast<ssize_t>(block_size)) {
+                --src_axis;
+                block_size *= src.extents_[src_axis];
+            }
+
+            size_t covered = 1;
+            while (covered < block_size) {
+                --dst_axis;
+                if (new_extents[dst_axis] != 1) {
+                    new_strides[dst_axis] = stride * static_cast<ssize_t>(covered);
+                    covered *= new_extents[dst_axis];
+                }
+            }
+
+            if (covered != block_size) {
+                return std::nullopt;
+            }
+        }
+
+        return new_strides;
+    }
 
   public:
     Layout() = default;
 
-    Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset)
-        : extents_(extents), strides_(strides), offset_(offset), size_(num_elements(extents)), mod_(size_) {}
+    Layout(const extent_type &extents) : Layout(extents, make_strides_row_major(extents), 0) {}
 
-    Layout(const std::vector<size_t> &extents, const std::vector<ssize_t> &strides, const ssize_t offset,
-           const size_t size, const size_t mod)
-        : extents_(extents), strides_(strides), offset_(offset), size_(size), mod_(mod) {}
+    Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset)
+        : extents_(extents), strides_(strides), offset_(offset), size_(num_elements(extents)) {
+        if (extents.size() != strides.size()) {
+            std::stringstream ss;
+            ss << "extents `" << extents << "` and strides `" << strides << "` have different sizes";
+            throw std::invalid_argument(ss.str());
+        }
 
-    Layout(std::vector<size_t> &&extents, std::vector<ssize_t> &&strides, const ssize_t offset, const size_t size,
-           const size_t mod)
-        : extents_(std::move(extents)), strides_(std::move(strides)), offset_(offset), size_(size), mod_(mod) {}
-
-    Layout(const std::vector<size_t> &extents)
-        : extents_(extents), strides_(make_strides_row_major(extents)), offset_(0), size_(num_elements(extents)),
-          mod_(size_) {}
-
-    Layout(const Layout &other)
-        : extents_(other.extents_), strides_(other.strides_), offset_(other.offset_), size_(other.size_),
-          mod_(other.mod_) {}
+        ssize_t first = offset_;
+        for (size_t i = 0; i < rank(); ++i) {
+            first += std::min<ssize_t>(0, strides_[i] * (static_cast<ssize_t>(extents_[i]) - 1));
+        }
+        if (size_ > 0 && first < 0) {
+            std::stringstream ss;
+            ss << "strides `" << strides << "` with offset " << offset << " go below index 0";
+            throw std::invalid_argument(ss.str());
+        }
+    }
 
     size_t rank() const { return extents_.size(); }
     size_t size() const { return size_; }
     size_t extents(const size_t axis) const { return extents_.at(axis); }
     ssize_t strides(const size_t axis) const { return strides_.at(axis); }
     ssize_t offset() const { return offset_; }
-    size_t mod() const { return mod_; }
 
-    const std::vector<size_t> &extents() const { return extents_; }
-    const std::vector<ssize_t> &strides() const { return strides_; }
+    /**
+     * @brief The number of elements that a buffer needs, so that every index of this layout is inside of it
+     *
+     * Broadcast elements are shared, and a slice can skip elements, so this isn't the same as size().
+     */
+    size_t required_size() const {
+        if (size_ == 0) {
+            return 0;
+        }
+        ssize_t last = offset_;
+        for (size_t i = 0; i < rank(); ++i) {
+            last += std::max<ssize_t>(0, strides_[i] * (static_cast<ssize_t>(extents_[i]) - 1));
+        }
+        return static_cast<size_t>(last) + 1;
+    }
+
+    const extent_type &extents() const { return extents_; }
+    const stride_type &strides() const { return strides_; }
 
     bool operator==(const Layout &other) const {
         return extents() == other.extents() && strides() == other.strides() && offset() == other.offset();
@@ -135,7 +209,7 @@ class Layout {
     /**
      * Broadcast this layout to the given extents. Indexes returned by the iterator will be repeated
      */
-    auto broadcast(const std::vector<size_t> &bcast_extents) const {
+    auto broadcast(const extent_type &bcast_extents) const {
         const size_t src_size = extents().size();
         const size_t dst_size = bcast_extents.size();
 
@@ -145,34 +219,41 @@ class Layout {
             throw std::invalid_argument(ss.str());
         }
 
-        // Check that these two extents can be broadcast throws std::invalid_argument on failure
-        broadcast_extents(extents(), bcast_extents);
-
-        std::vector<ssize_t> bcast_strides(bcast_extents.size());
-
-        const size_t size_diff = dst_size - src_size;
-        for (size_t i = 0; i < size_diff; ++i) {
-            bcast_strides[i] = 0;
+        // Throws std::invalid_argument if the extents are incompatible. If the result is different, then
+        // bcast_extents has a 1 where this layout has more elements, and some of them would be lost.
+        if (broadcast_extents(extents(), bcast_extents) != bcast_extents) {
+            std::stringstream ss;
+            ss << "cannot broadcast from `" << extents() << "` to the smaller `" << bcast_extents << "`";
+            throw std::invalid_argument(ss.str());
         }
 
-        for (size_t i = 0, j = size_diff; i < src_size; ++i, ++j) {
-            bcast_strides[j] = strides_[i];
+        // Repeated dimensions keep a stride of 0. A dimension of size 1 can have another stride, for
+        // example if it is a slice, so the stride must not be copied.
+        stride_type bcast_strides(dst_size);
+        for (size_t i = 0, j = dst_size - src_size; i < src_size; ++i, ++j) {
+            bcast_strides[j] = extents_[i] == bcast_extents[j] ? strides_[i] : 0;
         }
 
-        const size_t new_size = num_elements(bcast_extents);
-
-        return Layout(bcast_extents, bcast_strides, offset(), new_size, mod());
+        return Layout(bcast_extents, bcast_strides, offset());
     }
 
-    auto slice(const std::vector<std::tuple<size_t, size_t>> &params) const {
+    /**
+     * @brief Select a range of each dimension
+     *
+     * Unlike in NumPy, a range that ends outside of the layout is an error. It is not shortened.
+     *
+     * @param params (start, stop) for each dimension, where stop is not included. Dimensions that
+     *               are left out at the end are kept whole.
+     */
+    auto slice(const Dims<std::tuple<size_t, size_t>> &params) const {
         if (params.size() > extents_.size()) {
             std::stringstream ss;
             ss << "too many parameters for tensor of rank " << rank();
             throw std::invalid_argument(ss.str());
         }
 
-        std::vector<size_t> new_extents{extents()};
-        std::vector<ssize_t> new_strides{strides()};
+        extent_type new_extents{extents()};
+        stride_type new_strides{strides()};
 
         ssize_t new_offset = offset_;
 
@@ -185,14 +266,22 @@ class Layout {
                 throw std::invalid_argument(ss.str());
             }
 
+            if (stop > extent) {
+                std::stringstream ss;
+                ss << "slice: stop=" << stop << " is out of range for extents `" << extents() << "`";
+                throw std::invalid_argument(ss.str());
+            }
+
             extent = stop - start;
             new_offset += start * stride;
         }
 
-        const size_t new_size = num_elements(new_extents);
-        return Layout(std::move(new_extents), std::move(new_strides), new_offset, new_size, mod());
+        return Layout(new_extents, new_strides, new_offset);
     }
 
+    /**
+     * @brief A layout for each index of an axis, for example each row (axis 0) or column (axis 1)
+     */
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
         if (axis >= rank()) {
             std::stringstream ss;
@@ -204,60 +293,91 @@ class Layout {
 
         return iota(static_cast<size_t>(0), extents(axis)) |
             transform([axis, layout, keepdim](size_t i) {
-                auto new_layout = layout.slice({{i, i + 1}});
+                Dims<std::tuple<size_t, size_t>> params;
+                for (size_t j = 0; j < axis; ++j) {
+                    params.push_back({0, layout.extents(j)});
+                }
+                params.push_back({i, i + 1});
+
+                auto new_layout = layout.slice(params);
                 if (keepdim == KeepDim::False) {
-                    return new_layout.squeeze({0});
+                    return new_layout.squeeze({axis});
                 }
                 return new_layout;
             });
     }
 
-    auto view(const std::vector<size_t> &extents) const {
-        const size_t new_size = std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
-
-        if (new_size != size()) {
+    /**
+     * @brief View the same elements, in the same order, with other extents
+     *
+     * This never copies. It throws std::invalid_argument if there are no strides that visit the
+     * elements in the right order, for example when flattening some of the columns of a matrix. The
+     * elements then have to be copied first.
+     */
+    auto view(const extent_type &new_extents) const {
+        if (num_elements(new_extents) != size()) {
             std::stringstream ss;
-            ss << "extents `" << extents << "` is invalid for input size " << size();
+            ss << "extents `" << new_extents << "` is invalid for input size " << size();
             throw std::invalid_argument(ss.str());
         }
 
-        const size_t cur_dims = extents_.size();
-        const size_t new_dims = extents.size();
-
-        std::vector<ssize_t> strides(new_dims);
-
-        const size_t src_offset = cur_dims > new_dims ? cur_dims - new_dims : 0;
-        const size_t dst_offset = cur_dims > new_dims ? 0 : new_dims - cur_dims;
-
-        std::copy(strides_.begin() + src_offset, strides_.end(), strides.begin() + dst_offset);
-
-        for (size_t i = dst_offset; i > 0; --i) {
-            strides[i - 1] = strides[i] * extents[i];
+        const auto new_strides = view_strides(new_extents);
+        if (!new_strides) {
+            std::stringstream ss;
+            ss << "cannot view extents `" << extents() << "` with strides `" << strides() << "` as `" << new_extents
+               << "` without copying the elements";
+            throw std::invalid_argument(ss.str());
         }
-        return Layout{extents, strides, offset(), num_elements(extents), mod()};
+
+        return Layout{new_extents, *new_strides, offset()};
+    }
+
+    /**
+     * @brief Swap two dimensions
+     */
+    Layout transpose(const size_t axis0, const size_t axis1) const {
+        if (axis0 >= rank() || axis1 >= rank()) {
+            std::stringstream ss;
+            ss << "cannot transpose axes " << axis0 << " and " << axis1 << " of extents `" << extents() << "`";
+            throw std::invalid_argument(ss.str());
+        }
+
+        Layout out(*this);
+        std::swap(out.extents_[axis0], out.extents_[axis1]);
+        std::swap(out.strides_[axis0], out.strides_[axis1]);
+        return out;
     }
 
     Layout squeeze() const {
-        std::vector<size_t> sq_extents;
-        std::vector<ssize_t> sq_strides;
-        size_t size = 1;
+        extent_type sq_extents;
+        stride_type sq_strides;
         for (auto [extent, stride] : zip(extents(), strides())) {
             if (extent != 1) {
                 sq_extents.push_back(extent);
                 sq_strides.push_back(stride);
-                size *= extent;
             }
         }
 
-        return Layout(std::move(sq_extents), std::move(sq_strides), offset(), size, mod());
+        return Layout(sq_extents, sq_strides, offset());
     }
 
+    /**
+     * @brief Remove the given dimensions, which must have size 1
+     */
     Layout squeeze(const std::unordered_set<size_t> &axes) const {
-        std::vector<size_t> sq_extents;
-        std::vector<ssize_t> sq_strides;
+        for (const size_t axis : axes) {
+            if (axis >= rank() || extents_[axis] != 1) {
+                std::stringstream ss;
+                ss << "cannot squeeze axis " << axis << " of extents `" << extents() << "`, its size must be 1";
+                throw std::invalid_argument(ss.str());
+            }
+        }
+
+        extent_type sq_extents;
+        stride_type sq_strides;
 
         for (size_t axis = 0; axis < rank(); ++axis) {
-            if (axes.contains(axis) && extents(axis) == 1) {
+            if (axes.contains(axis)) {
                 continue;
             }
 
@@ -265,7 +385,35 @@ class Layout {
             sq_strides.push_back(strides_[axis]);
         }
 
-        return Layout(sq_extents, sq_strides, offset(), size(), mod());
+        return Layout(sq_extents, sq_strides, offset());
+    }
+
+    /**
+     * @brief The index of one element, for example at(row, col)
+     *
+     * Always checked, so it is safe to use with positions from outside of the program. To visit all
+     * elements, iterate over the layout, which needs no checks.
+     */
+    template <std::integral... Idx> size_t at(const Idx... idx) const {
+        if (sizeof...(idx) != rank()) {
+            std::stringstream ss;
+            ss << "at: got " << sizeof...(idx) << " indexes for extents `" << extents() << "`";
+            throw std::invalid_argument(ss.str());
+        }
+
+        ssize_t index = offset();
+        size_t axis = 0;
+        const auto add = [&](const auto i) {
+            if (std::cmp_less(i, 0) || std::cmp_greater_equal(i, extents_[axis])) {
+                std::stringstream ss;
+                ss << "at: index " << i << " is out of range for axis " << axis << " of extents `" << extents() << "`";
+                throw std::out_of_range(ss.str());
+            }
+            index += static_cast<ssize_t>(i) * strides_[axis];
+            ++axis;
+        };
+        (add(idx), ...);
+        return index;
     }
 
     size_t item() const {
@@ -279,11 +427,10 @@ class Layout {
 
     class Iterator {
         size_t pos = 0;
-        const std::vector<size_t> *extents = nullptr;
-        const std::vector<ssize_t> *strides = nullptr;
+        const extent_type *extents = nullptr;
+        const stride_type *strides = nullptr;
         ssize_t offset = 0;
-        std::vector<size_t> idxs;
-        size_t mod = 0;
+        extent_type idxs;
 
       public:
         using difference_type = int;
@@ -291,11 +438,9 @@ class Layout {
 
         Iterator() = default;
 
-        Iterator(size_t pos, const std::vector<size_t> *extents, const std::vector<ssize_t> *strides, ssize_t offset,
-                 size_t mod)
-            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, mod{mod} {
-            idxs = unravel_index(pos % mod, *extents);
-        }
+        // pos must be 0 or the size of the layout
+        Iterator(size_t pos, const extent_type *extents, const stride_type *strides, ssize_t offset)
+            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, idxs(extents->size()) {}
 
         bool operator==(Iterator const &other) const { return pos == other.pos; }
 
@@ -340,15 +485,18 @@ class Layout {
             }
         }
 
-        value_type operator*() const { return offset % mod; }
+        value_type operator*() const { return offset; }
     };
 
-    auto begin() const { return Iterator{0, &extents_, &strides_, offset_, mod_}; }
-    auto end() const { return Iterator{size(), &extents_, &strides_, offset_, mod_}; }
+    auto begin() const { return Iterator{0, &extents_, &strides_, offset_}; }
+    auto end() const { return Iterator{size(), &extents_, &strides_, offset_}; }
 
-    auto cbegin() const { return Iterator{0, &extents_, &strides_, offset_, mod_}; }
-    auto cend() const { return Iterator{size(), &extents_, &strides_, offset_, mod_}; }
+    auto cbegin() const { return Iterator{0, &extents_, &strides_, offset_}; }
+    auto cend() const { return Iterator{size(), &extents_, &strides_, offset_}; }
 };
+
+// Layouts are passed around by value, also to threads and later to CUDA kernels
+static_assert(std::is_trivially_copyable_v<Layout>);
 
 void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
     const size_t n = t.extents(0);
@@ -387,7 +535,6 @@ void print_indexes(std::ostream &os, const Layout &t) {
 }
 
 std::ostream &operator<<(std::ostream &os, const Layout &t) {
-    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
-       << ")";
+    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ")";
     return os;
 }

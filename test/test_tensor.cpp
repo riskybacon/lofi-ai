@@ -157,6 +157,48 @@ template <typename T> void test_add_tensor() {
     throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
 }
 
+template <typename T> void test_data_size() {
+    auto data = std::make_shared<T[]>(6);
+    for (size_t i = 0; i < 6; ++i) {
+        data[i] = static_cast<T>(i);
+    }
+
+    const Tensor<T> a(Layout({2, 3}), data, 6);
+    is_equal(a.slice({{1, 2}}), std::vector<T>({3, 4, 5}));
+
+    // Would read past the end of data
+    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 4}), data, 6));
+    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 3}, {3, 1}, 1), data, 6));
+}
+
+template <typename T> void test_fill_view() {
+    auto a = Tensor<T>::zeros({4, 3});
+
+    auto row = a.slice({{2, 3}});
+    row = static_cast<T>(7);
+    is_equal(a, std::vector<T>({0, 0, 0, 0, 0, 0, 7, 7, 7, 0, 0, 0}));
+
+    auto col = a.slice({{0, 4}, {1, 2}});
+    col = static_cast<T>(5);
+    is_equal(a, std::vector<T>({0, 5, 0, 0, 5, 0, 7, 5, 7, 0, 5, 0}));
+
+    // Has more elements than the data
+    auto b = Tensor<T>::zeros({3});
+    auto b_bcast = b.broadcast({100, 3});
+    b_bcast = static_cast<T>(2);
+    is_equal(b, std::vector<T>({2, 2, 2}));
+}
+
+template <typename T> void test_at() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a);
+
+    is_equal(a.at(1, 0), static_cast<T>(3));
+    a.transpose(0, 1).at(2, 1) = static_cast<T>(42);
+    is_equal(a.at(1, 2), static_cast<T>(42));
+    throws_exception(std::out_of_range, a.at(2, 0));
+}
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
     test_add_scalar<float>();
@@ -164,6 +206,9 @@ int main(int argc, char **argv) {
     test_multiply_scalar<float>();
     test_divide_scalar<float>();
     test_add_tensor<float>();
+    test_data_size<float>();
+    test_fill_view<float>();
+    test_at<float>();
 
     return report_results(argv[0]);
 }

@@ -27,6 +27,10 @@ and elementwise transformations.
 *Broadcasting*: Row and column vectors can be broadcast to match the dimensions of
 other matrices.
 
+*N-dimensional tensors*: Slice, broadcast, transpose and reshape like in NumPy,
+without copying. [NUMPY.md](NUMPY.md) lists the differences. Autograd doesn't
+use these tensors yet.
+
 *Autograd*: Backward pass differentiation is performed automatically, with the
 computational graph being traversed in a single call.
 
