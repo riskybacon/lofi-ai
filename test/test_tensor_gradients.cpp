@@ -212,12 +212,138 @@ void test_lifetime() {
     is_equal(parent.expired(), true);
 }
 
+void test_functions() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a.exp(); });
+    check_gradient({a}, [&]() { return a.log(); });
+    check_gradient({a}, [&]() { return a.tanh(); });
+    check_gradient({a}, [&]() { return a.pow(3); });
+    check_gradient({a}, [&]() { return a.pow(-1); });
+    check_gradient({a}, [&]() { return -a; });
+}
+
+void test_scalars() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a + 3; });
+    check_gradient({a}, [&]() { return a - 3; });
+    check_gradient({a}, [&]() { return a * 3; });
+    check_gradient({a}, [&]() { return a / 3; });
+    check_gradient({a}, [&]() { return 3 + a; });
+    check_gradient({a}, [&]() { return 3 - a; });
+    check_gradient({a}, [&]() { return 3 * a; });
+    check_gradient({a}, [&]() { return 3 / a; });
+}
+
+void test_binary() {
+    auto a = input({3, 4, 5});
+
+    // The same extents, and all kinds of broadcasting
+    for (const extent_type &extents :
+         std::vector<extent_type>{{3, 4, 5}, {5}, {4, 1}, {3, 1, 1}, {3, 1, 5}, {1}, {2, 1, 1, 1}, {}}) {
+        auto b = input(extents);
+        check_gradient({a, b}, [&]() { return a + b; });
+        check_gradient({a, b}, [&]() { return a - b; });
+        check_gradient({a, b}, [&]() { return a * b; });
+        check_gradient({a, b}, [&]() { return a / b; });
+        check_gradient({a, b}, [&]() { return b - a; });
+        check_gradient({a, b}, [&]() { return b / a; });
+    }
+
+    // Both sides are broadcast
+    auto row = input({1, 5});
+    auto col = input({4, 1});
+    check_gradient({row, col}, [&]() { return row * col; });
+
+    // The same tensor on both sides
+    check_gradient({a}, [&]() { return a + a; });
+    check_gradient({a}, [&]() { return a * a; });
+    check_gradient({a}, [&]() { return a / a; });
+}
+
+void test_math_with_views() {
+    auto a = input({4, 6});
+    auto b = input({3, 4});
+
+    check_gradient({a, b}, [&]() { return view_of(a.slice({{0, 4}, {1, 4}})) * view_of(b.transpose(0, 1)); });
+    check_gradient({a}, [&]() { return view_of(a.select(0, 1)) * view_of(a.select(0, 3)); });
+
+    // Overlapping views
+    check_gradient({a}, [&]() { return view_of(a.slice({{0, 3}})) * view_of(a.slice({{1, 4}})); });
+
+    // A view of a result, and a result of that view
+    check_gradient({a, b}, [&]() {
+        auto x = view_of(a.view({2, 3, 4})) * b;
+        auto y = view_of(x.transpose(0, 2)).tanh();
+        return view_of(y.select(1, 1)) + view_of(x.slice({{0, 1}, {0, 1}, {0, 2}}).view({2}));
+    });
+
+    // Views of the same tensor in two operations. The middle element is in both.
+    auto x = arange({3}) + 1;
+    auto v = x.slice({{0, 2}});
+    auto w = x.slice({{1, 3}});
+    v.retain_grad();
+    w.retain_grad();
+    (v * v + w * 5).backward(Ten::ones({2}));
+    is_equal(v.grad(), std::vector<value_type>({2, 4}));
+    is_equal(w.grad(), std::vector<value_type>({5, 5}));
+    is_equal(x.grad(), std::vector<value_type>({2, 9, 5}));
+}
+
+void test_graph() {
+    auto x = input({2, 3});
+    auto y = input({2, 3});
+
+    // Paths of different lengths, like a residual connection
+    check_gradient({x, y}, [&]() {
+        auto h = x * y;
+        return h + (h * 2).tanh() * h;
+    });
+
+    // A result that isn't used
+    check_gradient({x}, [&]() {
+        auto h = x * x;
+        auto unused = h * 5;
+        return h * 2;
+    });
+
+    // Tensors that weren't computed add up their gradients, and results start again
+    auto b = Ten::ones({1});
+    auto h = b * 3;
+    auto out = h * 2;
+    out.backward();
+    out.backward();
+    is_equal(b.grad().item(), 12.0);
+    is_equal(h.grad().item(), 2.0);
+    out.zero_grad();
+    is_equal(b.grad().item(), 0.0);
+
+    // Everything is freed with the last result
+    std::vector<std::weak_ptr<Ten::node_type>> nodes;
+    {
+        auto c = x.exp();
+        auto d = c * y + c.slice({{0, 1}});
+        auto e = d.transpose(0, 1) / 2;
+        nodes = {c.node(), d.node(), e.node()};
+        e.backward(Ten::ones({3, 2}));
+    }
+    for (const auto &node : nodes) {
+        is_equal(node.expired(), true);
+    }
+}
+
 int main(int argc, char **argv) {
     test_views();
     test_view_gradients();
     test_no_grad();
     test_backward_arguments();
     test_lifetime();
+    test_functions();
+    test_scalars();
+    test_binary();
+    test_math_with_views();
+    test_graph();
 
     return report_results(argv[0]);
 }

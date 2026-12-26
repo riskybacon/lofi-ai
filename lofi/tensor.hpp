@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -9,6 +11,76 @@
 #include <lofi/loops.hpp>
 #include <lofi/node.hpp>
 #include <lofi/util.hpp>
+
+template <typename T> class Tensor;
+
+/**
+ * @brief A new tensor with out = func(inputs...) for each element. The inputs are broadcast.
+ */
+template <typename T, typename Func, typename... Inputs>
+Tensor<T> elementwise(Func func, const Tensor<T> &first, const Inputs &...others) {
+    extent_type extents = first.extents();
+    ((extents = broadcast_extents(extents, others.extents())), ...);
+
+    Tensor<T> out(extents);
+    T *out_data = out.node()->data->values();
+    const std::array<const T *, 1 + sizeof...(others)> data = {first.node()->data->values(),
+                                                               others.node()->data->values()...};
+    const std::array<Layout, 2 + sizeof...(others)> layouts = {out.layout(), first.layout().broadcast(extents),
+                                                               others.layout().broadcast(extents)...};
+
+    [&]<size_t... I>(std::index_sequence<I...>) {
+        for_each_row(layouts, [=](const auto &offsets, const auto &strides, const size_t n) {
+            T *z = out_data + offsets[0];
+            if (strides[0] == 1 && ((strides[I + 1] == 1) && ...)) {
+                // The same loop, but the compiler can use vector instructions
+                for (size_t i = 0; i < n; ++i) {
+                    z[i] = func(data[I][offsets[I + 1] + i]...);
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    z[i * strides[0]] = func(data[I][offsets[I + 1] + i * strides[I + 1]]...);
+                }
+            }
+        });
+    }(std::make_index_sequence<1 + sizeof...(others)>{});
+
+    return out;
+}
+
+/**
+ * @brief The backward pass of elementwise() for one of its inputs
+ *
+ * Adds func(g, values...) to the gradient of x for each element of out, where g is the gradient of
+ * that element. If x was broadcast, its layout repeats elements, so this sums over their copies.
+ *
+ * @param values The operands whose values func needs, which can include out
+ */
+template <typename T, typename Func, typename... Values>
+void add_to_grad(const Operand<T> &out, const Operand<T> &x, Func func, const Values &...values) {
+    const auto &extents = out.layout().extents();
+    T *x_grad = x.grad();
+    const T *out_grad = out.grad();
+    const std::array<const T *, sizeof...(values)> data = {values.data()...};
+    const std::array<Layout, 2 + sizeof...(values)> layouts = {x.grad_layout().broadcast(extents), out.grad_layout(),
+                                                               values.layout().broadcast(extents)...};
+
+    [&]<size_t... I>(std::index_sequence<I...>) {
+        for_each_row(layouts, [=](const auto &offsets, const auto &strides, const size_t n) {
+            T *dx = x_grad + offsets[0];
+            const T *g = out_grad + offsets[1];
+            if (strides[0] == 1 && strides[1] == 1 && ((strides[I + 2] == 1) && ...)) {
+                for (size_t i = 0; i < n; ++i) {
+                    dx[i] += func(g[i], data[I][offsets[I + 2] + i]...);
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    dx[i * strides[0]] += func(g[i * strides[1]], data[I][offsets[I + 2] + i * strides[I + 2]]...);
+                }
+            }
+        });
+    }(std::make_index_sequence<sizeof...(values)>{});
+}
 
 /**
  * @brief An array with up to MAX_RANK dimensions, which can be part of a graph of operations
@@ -325,6 +397,121 @@ template <typename T> class Tensor {
     }
 
     T &item() { return const_cast<T &>(std::as_const(*this).item()); }
+
+    // Element-wise math. Operands are broadcast to the same extents.
+
+    friend Tensor operator+(const Tensor &x, const Tensor &y) {
+        auto out = elementwise([](T x, T y) { return x + y; }, x, y);
+        record(out.node_, "+", [](const auto &out, const auto &x, const auto &y) {
+            add_to_grad(out, x, [](T g) { return g; });
+            add_to_grad(out, y, [](T g) { return g; });
+        }, x.node_, y.node_);
+        return out;
+    }
+
+    friend Tensor operator-(const Tensor &x, const Tensor &y) {
+        auto out = elementwise([](T x, T y) { return x - y; }, x, y);
+        record(out.node_, "-", [](const auto &out, const auto &x, const auto &y) {
+            add_to_grad(out, x, [](T g) { return g; });
+            add_to_grad(out, y, [](T g) { return -g; });
+        }, x.node_, y.node_);
+        return out;
+    }
+
+    friend Tensor operator*(const Tensor &x, const Tensor &y) {
+        auto out = elementwise([](T x, T y) { return x * y; }, x, y);
+        record(out.node_, "*", [](const auto &out, const auto &x, const auto &y) {
+            add_to_grad(out, x, [](T g, T y) { return g * y; }, y);
+            add_to_grad(out, y, [](T g, T x) { return g * x; }, x);
+        }, x.node_, y.node_);
+        return out;
+    }
+
+    friend Tensor operator/(const Tensor &x, const Tensor &y) {
+        auto out = elementwise([](T x, T y) { return x / y; }, x, y);
+        record(out.node_, "/", [](const auto &out, const auto &x, const auto &y) {
+            add_to_grad(out, x, [](T g, T y) { return g / y; }, y);
+            add_to_grad(out, y, [](T g, T x, T y) { return -g * x / (y * y); }, x, y);
+        }, x.node_, y.node_);
+        return out;
+    }
+
+    friend Tensor operator+(const Tensor &x, const T &y) {
+        auto out = elementwise([y](T x) { return x + y; }, x);
+        record(out.node_, "+", [](const auto &out, const auto &x) {
+            add_to_grad(out, x, [](T g) { return g; });
+        }, x.node_);
+        return out;
+    }
+
+    friend Tensor operator*(const Tensor &x, const T &y) {
+        auto out = elementwise([y](T x) { return x * y; }, x);
+        record(out.node_, "*", [y](const auto &out, const auto &x) {
+            add_to_grad(out, x, [y](T g) { return g * y; });
+        }, x.node_);
+        return out;
+    }
+
+    friend Tensor operator/(const Tensor &x, const T &y) {
+        auto out = elementwise([y](T x) { return x / y; }, x);
+        record(out.node_, "/", [y](const auto &out, const auto &x) {
+            add_to_grad(out, x, [y](T g) { return g / y; });
+        }, x.node_);
+        return out;
+    }
+
+    friend Tensor operator-(const T &x, const Tensor &y) {
+        auto out = elementwise([x](T y) { return x - y; }, y);
+        record(out.node_, "-", [](const auto &out, const auto &y) {
+            add_to_grad(out, y, [](T g) { return -g; });
+        }, y.node_);
+        return out;
+    }
+
+    friend Tensor operator/(const T &x, const Tensor &y) {
+        auto out = elementwise([x](T y) { return x / y; }, y);
+        record(out.node_, "/", [x](const auto &out, const auto &y) {
+            add_to_grad(out, y, [x](T g, T y) { return -g * x / (y * y); }, y);
+        }, y.node_);
+        return out;
+    }
+
+    friend Tensor operator-(const Tensor &x, const T &y) { return x + (-y); }
+    friend Tensor operator+(const T &x, const Tensor &y) { return y + x; }
+    friend Tensor operator*(const T &x, const Tensor &y) { return y * x; }
+    friend Tensor operator-(const Tensor &x) { return x * static_cast<T>(-1); }
+
+    Tensor exp() const {
+        auto out = elementwise([](T x) { return std::exp(x); }, *this);
+        record(out.node_, "exp", [](const auto &out, const auto &x) {
+            add_to_grad(out, x, [](T g, T out) { return g * out; }, out);
+        }, node_);
+        return out;
+    }
+
+    Tensor log() const {
+        auto out = elementwise([](T x) { return std::log(x); }, *this);
+        record(out.node_, "log", [](const auto &out, const auto &x) {
+            add_to_grad(out, x, [](T g, T x) { return g / x; }, x);
+        }, node_);
+        return out;
+    }
+
+    Tensor tanh() const {
+        auto out = elementwise([](T x) { return std::tanh(x); }, *this);
+        record(out.node_, "tanh", [](const auto &out, const auto &x) {
+            add_to_grad(out, x, [](T g, T out) { return g * (1 - out * out); }, out);
+        }, node_);
+        return out;
+    }
+
+    Tensor pow(const T &p) const {
+        auto out = elementwise([p](T x) { return std::pow(x, p); }, *this);
+        record(out.node_, "pow", [p](const auto &out, const auto &x) {
+            add_to_grad(out, x, [p](T g, T x) { return g * p * std::pow(x, p - 1); }, x);
+        }, node_);
+        return out;
+    }
 };
 
 template <typename T> void print(std::ostream &os, const Tensor<T> &t, const size_t indent) {
@@ -365,133 +552,6 @@ template <typename T> std::ostream &operator<<(std::ostream &os, const Tensor<T>
     no_grad ng_; // Printing makes views, which must not become part of the graph
     print(os, t, 0);
     return os;
-}
-
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &x, Func func) {
-    const auto x_bcast = x.broadcast(z.extents());
-    for (auto [z_i, x_i] : zip(z, x_bcast)) {
-        z_i = func(x_i);
-    }
-}
-
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
-
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &&x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
-
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &&x, Func func) {
-    eltwise_unary_func(z, x, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y, Func func) {
-    auto z_expected_extents = broadcast_extents(x.extents(), y.extents());
-    assert_equal_extents(z.extents(), z_expected_extents);
-
-    const auto x_bcast = x.broadcast(z.extents());
-    const auto y_bcast = y.broadcast(z.extents());
-
-    for (auto [z_i, x_i, y_i] : zip(z, x_bcast, y_bcast)) {
-        z_i = func(x_i, y_i);
-    }
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &&y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &&y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &&y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T, typename Func>
-void eltwise_binary_func(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &&y, Func func) {
-    eltwise_binary_func(z, x, y, func);
-}
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i + y_i; });
-}
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
-}
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const T &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const T &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const T &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const T &y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const T &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const T &&y) { add(z, x, y); }
-
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const T &&y) { add(z, x, y); }
-
-template <typename T> void subtract(Tensor<T> &z, const Tensor<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
-}
-
-template <typename T> void subtract(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
-}
-
-template <typename T> void multiply(Tensor<T> &z, const Tensor<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
-}
-
-template <typename T> void multiply(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
-}
-
-template <typename T> void divide(Tensor<T> &z, const Tensor<T> &x, const T &y) {
-    eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
-}
-
-template <typename T> void divide(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
-    eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
 }
 
 template <typename T> std::tuple<bool, std::string> is_close(const Tensor<T> &a, const Tensor<T> &b) {

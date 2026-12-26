@@ -21,140 +21,71 @@ template <typename T> void test_iterator_traits() {
     static_assert(std::ranges::input_range<elements_t>);
 }
 
-template <typename T> void test_add_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{93.456};
-
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i + scalar;
+/**
+ * @brief Check each element of out against func(a, b), with a and b broadcast by hand
+ */
+template <typename T, typename Func>
+void check_binary(const Tensor<T> &out, const Tensor<T> &a, const Tensor<T> &b, Func func) {
+    Tensor<T> expected(broadcast_extents(a.extents(), b.extents()));
+    for (auto [expected_i, a_i, b_i] : zip(expected, a.broadcast(expected.extents()), b.broadcast(expected.extents()))) {
+        expected_i = func(a_i, b_i);
     }
-
-    add(c, a, scalar);
-    is_close(c, expected_c);
+    is_close(out, expected);
 }
 
-template <typename T> void test_subtract_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{7.432};
+template <typename T> void test_math() {
+    Tensor<T> a({3, 4, 5});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
+    const std::vector<extent_type> others = {{3, 4, 5}, {5}, {4, 1}, {3, 1, 1}, {1}, {1, 4, 5}, {2, 1, 1, 1}, {}};
+    for (const auto &extents : others) {
+        Tensor<T> b(extents);
+        fill_tensor(b, static_cast<T>(2));
 
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i - scalar;
+        check_binary(a + b, a, b, [](T a, T b) { return a + b; });
+        check_binary(a - b, a, b, [](T a, T b) { return a - b; });
+        check_binary(a * b, a, b, [](T a, T b) { return a * b; });
+        check_binary(a / b, a, b, [](T a, T b) { return a / b; });
+        check_binary(b - a, b, a, [](T b, T a) { return b - a; });
+        check_binary(b / a, b, a, [](T b, T a) { return b / a; });
     }
 
-    subtract(c, a, scalar);
-    is_close(c, expected_c);
+    // Views with gaps, and in another order
+    const auto part = a.slice({{0, 3}, {1, 3}, {1, 4}});
+    const auto swapped = a.view({5, 4, 3}).slice({{0, 3}, {0, 2}, {0, 3}}).transpose(1, 2).transpose(1, 2);
+    check_binary(part * swapped, part, swapped, [](T a, T b) { return a * b; });
+    check_binary(a.transpose(0, 2) + a.view({5, 4, 3}), a.transpose(0, 2), a.view({5, 4, 3}),
+                 [](T a, T b) { return a + b; });
+
+    throws_exception(std::invalid_argument, a + Tensor<T>({4}));
+    is_equal((a.slice({{1, 1}}) * a.slice({{1, 1}})).size(), 0);
 }
 
-template <typename T> void test_multiply_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{2.3};
+template <typename T> void test_scalar_math() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i * scalar;
-    }
-
-    multiply(c, a, scalar);
-    is_close(c, expected_c);
+    is_equal(a + 2, std::vector<T>({3, 4, 5, 6, 7, 8}));
+    is_equal(2 + a, std::vector<T>({3, 4, 5, 6, 7, 8}));
+    is_equal(a - 1, std::vector<T>({0, 1, 2, 3, 4, 5}));
+    is_equal(1 - a, std::vector<T>({0, -1, -2, -3, -4, -5}));
+    is_equal(a * 2, std::vector<T>({2, 4, 6, 8, 10, 12}));
+    is_equal(2 * a, std::vector<T>({2, 4, 6, 8, 10, 12}));
+    is_equal(a / 2, std::vector<T>({0.5, 1, 1.5, 2, 2.5, 3}));
+    is_equal(6 / a.slice({{0, 1}}), std::vector<T>({6, 3, 2}));
+    is_equal(-a, std::vector<T>({-1, -2, -3, -4, -5, -6}));
 }
 
-template <typename T> void test_divide_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{3.14159};
+template <typename T> void test_functions() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i / scalar;
+    for (auto [exp_i, log_i, tanh_i, pow_i, a_i] : zip(a.exp(), a.log(), a.tanh(), a.pow(-2), a)) {
+        is_close(exp_i, std::exp(a_i));
+        is_close(log_i, std::log(a_i));
+        is_close(tanh_i, std::tanh(a_i));
+        is_close(pow_i, 1 / (a_i * a_i));
     }
-
-    divide(c, a, scalar);
-    is_close(c, expected_c);
-}
-
-template <typename T> void test_add_tensor() {
-    Tensor<T> a({10, 4, 30});
-    auto b = Tensor<T>::empty_like(a);
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-
-    fill_tensor(a);
-    fill_tensor(b);
-
-    for (auto [c_i, a_i, b_i] : zip(expected_c, a, b)) {
-        c_i = a_i + b_i;
-    }
-    add(c, a, b);
-    is_close(c, expected_c);
-
-    // f = d + e
-    Tensor<T> d({3, 4, 5});
-    fill_tensor(d);
-
-    auto e = Tensor<T>::ones({d.extents(2)});
-    fill_tensor(e);
-
-    auto f_extents = broadcast_extents(d.extents(), e.extents());
-    Tensor<T> f(f_extents);
-    auto f_expected = Tensor<T>::empty_like(f);
-
-    for (auto [f_outer, d_outer] : zip(f_expected.slices(), d.slices())) {
-        for (auto [f_inner, d_inner] : zip(f_outer.slices(), d_outer.slices())) {
-            for (auto [f_i, d_i, e_i] : zip(f_inner, d_inner, e)) {
-                f_i = d_i + e_i;
-            }
-        }
-    }
-
-    add(f, d, e);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f, e, d);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f.view({12, 5}), d.view({12, 5}), e);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f.view({12, 5}), e, d.view({12, 5}));
-    is_close(f, f_expected);
-
-    f = 0.f;
-    f_expected = 0.f;
-
-    Tensor<T> g({d.extents(0), 1, 1});
-    fill_tensor(g);
-
-    for (auto [f_outer, d_outer, g_outer] : zip(f_expected.slices(), d.slices(), g.slices())) {
-        auto g_inner = g_outer.slice({{0, 1}}).squeeze({0});
-        for (auto [f_inner, d_inner] : zip(f_outer.slices(), d_outer.slices())) {
-            const T g_i = g_inner.item();
-            for (auto [f_i, d_i] : zip(f_inner, d_inner)) {
-                f_i = d_i + g_i;
-            }
-        }
-    }
-
-    add(f, d, g);
-    is_close(f, f_expected);
-
-    // TODO: does this belong here?
-    throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
 }
 
 template <typename T> void test_data_size() {
@@ -201,11 +132,9 @@ template <typename T> void test_at() {
 
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
-    test_add_scalar<float>();
-    test_subtract_scalar<float>();
-    test_multiply_scalar<float>();
-    test_divide_scalar<float>();
-    test_add_tensor<float>();
+    test_math<float>();
+    test_scalar_math<float>();
+    test_functions<float>();
     test_data_size<float>();
     test_fill_view<float>();
     test_at<float>();
