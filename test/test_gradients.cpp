@@ -155,6 +155,16 @@ void test_reduce() {
     check_gradient({a}, [&]() { return a.max(1); });
 }
 
+void test_batchnorm() {
+    // The error of using n - 1 in place of n is largest for a small batch
+    auto x = input({4, 3});
+    BatchNorm1D<value_type> bn(3);
+    bn.gamma = input({1, 3});
+    bn.beta = input({1, 3});
+
+    check_gradient({x, bn.gamma, bn.beta}, [&]() { return bn.forward(x); });
+}
+
 int main(int argc, char **argv) {
     test_unary();
     test_scalar();
@@ -162,6 +172,7 @@ int main(int argc, char **argv) {
     test_broadcast();
     test_matmul();
     test_reduce();
+    test_batchnorm();
 
     return report_results(argv[0]);
 }

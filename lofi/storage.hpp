@@ -1441,24 +1441,32 @@ void batchnorm_1d(MatrixStorage<T> &y, MatrixStorage<T> &mean_running, MatrixSto
     }
 }
 
+/**
+ * @brief Backward pass for y = gamma * (x - mean(x)) / sqrt(var(x) + eps) + beta
+ */
 template <typename T>
-void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const MatrixStorage<T> &x,
-                      const MatrixStorage<T> &gamma, const T eps) {
+void batchnorm_1d_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dgamma, MatrixStorage<T> &dbeta,
+                      const MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &gamma,
+                      const T eps) {
     // https://youtu.be/q8SA3rM6ckI?t=6463
-    const shape_type gamma_shape = {1, dx.shape[1]};
+    const shape_type gamma_beta_shape = {1, dx.shape[1]};
     assert_expected_shape(dy.shape, dx.shape);
-    assert_expected_shape(gamma.shape, gamma_shape);
+    assert_expected_shape(gamma.shape, gamma_beta_shape);
+    assert_expected_shape(dgamma.shape, gamma_beta_shape);
+    assert_expected_shape(dbeta.shape, gamma_beta_shape);
 
     auto x_slices = x.slices(1, 0);
     auto dx_slices = dx.slices(1, 0);
     auto dy_slices = dy.slices(1, 0);
     auto gamma_slice = gamma.slice(1, 0);
+    auto dgamma_slice = dgamma.slice(1, 0);
+    auto dbeta_slice = dbeta.slice(1, 0);
 
     const T n = static_cast<T>(x.shape[0]);
-    const T n1 = n / (n - 1);
 
 #pragma omp parallel for
-    for (auto [x_slice, dx_slice, dy_slice, gamma_i] : zip(x_slices, dx_slices, dy_slices, gamma_slice)) {
+    for (auto [x_slice, dx_slice, dy_slice, gamma_i, dgamma_i, dbeta_i] :
+         zip(x_slices, dx_slices, dy_slices, gamma_slice, dgamma_slice, dbeta_slice)) {
         const T sum = std::accumulate(begin(x_slice), end(x_slice), static_cast<T>(0));
         const T mean_i = sum / n;
 
@@ -1468,7 +1476,8 @@ void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const Ma
             var_i += diff_i * diff_i;
         }
 
-        var_i /= (n - 1);
+        // Must match the forward pass, which doesn't use Bessel's correction
+        var_i /= n;
 
         const T std_inv_i = 1 / std::sqrt(var_i + eps);
 
@@ -1485,10 +1494,13 @@ void batchnorm_1d_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dy, const Ma
             dy_x_hat_sum_i += dy_j * x_hat_j;
         }
 
+        dgamma_i += dy_x_hat_sum_i;
+        dbeta_i += dy_sum_i;
+
         const T scale = gamma_i * std_inv_i / n;
 
         for (auto [dx_i, dy_i, x_hat_i] : zip(dx_slice, dy_slice, x_hat)) {
-            dx_i = scale * (n * dy_i - dy_sum_i - n1 * x_hat_i * dy_x_hat_sum_i);
+            dx_i += scale * (n * dy_i - dy_sum_i - x_hat_i * dy_x_hat_sum_i);
         }
     }
 }

@@ -462,13 +462,13 @@ void batchnorm_1d(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> 
         return;
     }
 
-    out->prev = {rhs, gamma};
+    out->prev = {rhs, gamma, beta};
     out->op = "batchnorm_1d";
 
-    auto weak = make_weak(out, rhs, gamma);
+    auto weak = make_weak(out, rhs, gamma, beta);
     out->backward = [weak, eps]() {
-        auto [out, rhs, gamma] = lock_weak(weak);
-        batchnorm_1d_bwd(rhs->grad, out->grad, rhs->data, gamma->data, eps);
+        auto [out, rhs, gamma, beta] = lock_weak(weak);
+        batchnorm_1d_bwd(rhs->grad, gamma->grad, beta->grad, out->grad, rhs->data, gamma->data, eps);
     };
 }
 
