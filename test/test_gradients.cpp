@@ -1,0 +1,141 @@
+/**
+ * @brief Compares the gradient of each operation with a numerical estimate
+ *
+ * These tests need no expected values. They only need the forward pass to be right.
+ */
+#include <functional>
+#include <random>
+#include <source_location>
+#include <vector>
+
+#include <lofi/engine.hpp>
+#include <lofi/nn.hpp>
+#include <lofi/test_helper.hpp>
+
+// Central differences are too noisy in single precision
+using value_type = double;
+using Mat = Matrix<value_type>;
+
+static std::mt19937 gen(42);
+
+Mat uniform(const shape_type &shape, value_type low, value_type high) {
+    Mat out(shape);
+    std::uniform_real_distribution<value_type> dist(low, high);
+    for (auto &x : out.data().data) {
+        x = dist(gen);
+    }
+    return out;
+}
+
+// Positive and away from zero, so that the values also work for log() and as divisors
+Mat input(const shape_type &shape) { return uniform(shape, 0.5, 2.0); }
+
+/**
+ * @brief Check the gradients of loss = sum(weights * func()) with respect to params
+ *
+ * The weights are random, so that an operation which ignores the gradient of its output fails.
+ * The gradients of params don't start at zero, so that an operation which overwrites a gradient
+ * instead of adding to it also fails.
+ *
+ * @param params The matrices to check. func must use them, and must not modify them.
+ * @param func   Runs the operation to test and returns the result
+ */
+void check_gradient(std::vector<Mat> params, const std::function<Mat()> &func,
+                    const std::source_location loc = std::source_location::current()) {
+    const value_type initial_grad = 0.5;
+    const value_type step = 1e-5;
+
+    auto out = func();
+    const auto weights = uniform(out.shape(), -1.0, 1.0);
+
+    const auto loss = [&]() {
+        no_grad ng_;
+        const auto y = func();
+        value_type sum = 0;
+        for (const auto [y_i, w_i] : zip(y.data().data, weights.data().data)) {
+            sum += y_i * w_i;
+        }
+        return sum;
+    };
+
+    out.zero_grad();
+    for (auto &param : params) {
+        param.grad() = initial_grad;
+    }
+    out.grad() = weights.data().clone();
+    out.backward(false);
+
+    for (auto &param : params) {
+        MatrixStorage<value_type> expected(param.shape());
+        for (auto [x, expected_i] : zip(param.data().data, expected.data)) {
+            const value_type saved = x;
+            x = saved + step;
+            const value_type loss_hi = loss();
+            x = saved - step;
+            const value_type loss_lo = loss();
+            x = saved;
+            expected_i = initial_grad + (loss_hi - loss_lo) / (2 * step);
+        }
+        is_close_helper(param.grad(), expected, loc.file_name(), loc.line());
+    }
+}
+
+void test_unary() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a.exp(); });
+    check_gradient({a}, [&]() { return a.log(); });
+    check_gradient({a}, [&]() { return a.tanh(); });
+    check_gradient({a}, [&]() { return a.pow(3.0); });
+    check_gradient({a}, [&]() { return a.pow(-1.0); });
+}
+
+void test_scalar() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a + 3.0; });
+    check_gradient({a}, [&]() { return a * 3.0; });
+}
+
+void test_binary() {
+    auto a = input({4, 3});
+    auto b = input({4, 3});
+
+    check_gradient({a, b}, [&]() { return a + b; });
+    check_gradient({a, b}, [&]() { return a - b; });
+    check_gradient({a, b}, [&]() { return a * b; });
+    check_gradient({a, b}, [&]() { return a / b; });
+
+    // The same matrix on both sides
+    check_gradient({a}, [&]() { return a + a; });
+    check_gradient({a}, [&]() { return a * a; });
+}
+
+void test_matmul() {
+    auto a = input({4, 3});
+    auto b = input({3, 5});
+    auto c = input({3, 3});
+
+    check_gradient({a, b}, [&]() { return matmul(a, b); });
+    check_gradient({c}, [&]() { return matmul(c, c); });
+}
+
+void test_reduce() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a.sum(0); });
+    check_gradient({a}, [&]() { return a.sum(1); });
+    check_gradient({a}, [&]() { return a.mean(0); });
+    check_gradient({a}, [&]() { return a.mean(1); });
+    check_gradient({a}, [&]() { return a.max(1); });
+}
+
+int main(int argc, char **argv) {
+    test_unary();
+    test_scalar();
+    test_binary();
+    test_matmul();
+    test_reduce();
+
+    return report_results(argv[0]);
+}
