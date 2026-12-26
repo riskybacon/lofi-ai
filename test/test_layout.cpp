@@ -554,6 +554,18 @@ void test_broadcast() {
     is_equal(broadcast_extents({0, 3}, {1, 1}), std::vector<size_t>({0, 3}));
 }
 
+void test_squeeze() {
+    const Layout a({1, 4, 1, 3});
+    is_equal(a.squeeze().extents(), std::vector<size_t>({4, 3}));
+    is_equal(a.squeeze({0}).extents(), std::vector<size_t>({4, 1, 3}));
+    is_equal(a.squeeze({0, 2}), a.squeeze());
+    is_equal(a.squeeze({}), a);
+
+    throws_exception(std::invalid_argument, a.squeeze({1}));
+    throws_exception(std::invalid_argument, a.squeeze({0, 1}));
+    throws_exception(std::invalid_argument, a.squeeze({4}));
+}
+
 void test_transpose() {
     const Layout a({2, 3});
     const auto b = a.transpose(0, 1);
@@ -610,6 +622,7 @@ int main(int argc, char **argv) {
     test_lambda_slices();
     test_slices();
     test_broadcast();
+    test_squeeze();
     test_transpose();
     test_at();
     return report_results(argv[0]);

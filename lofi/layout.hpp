@@ -361,12 +361,23 @@ class Layout {
         return Layout(sq_extents, sq_strides, offset());
     }
 
+    /**
+     * @brief Remove the given dimensions, which must have size 1
+     */
     Layout squeeze(const std::unordered_set<size_t> &axes) const {
+        for (const size_t axis : axes) {
+            if (axis >= rank() || extents_[axis] != 1) {
+                std::stringstream ss;
+                ss << "cannot squeeze axis " << axis << " of extents `" << extents() << "`, its size must be 1";
+                throw std::invalid_argument(ss.str());
+            }
+        }
+
         extent_type sq_extents;
         stride_type sq_strides;
 
         for (size_t axis = 0; axis < rank(); ++axis) {
-            if (axes.contains(axis) && extents(axis) == 1) {
+            if (axes.contains(axis)) {
                 continue;
             }
 
