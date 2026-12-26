@@ -1558,25 +1558,35 @@ void cross_entropy_loss(MatrixStorage<T> &loss, const MatrixStorage<T> &logits, 
     negative_log_likelihood(loss, probs, labels);
 }
 
+/**
+ * @brief Backward pass for loss = cross_entropy_loss(logits, labels)
+ *
+ * @param dlogits The gradient of the logits
+ * @param dloss The gradient of the loss, which is 1 only if nothing else is done with the loss
+ */
 template <typename T, typename U>
-void cross_entropy_loss_bwd(MatrixStorage<T> &dlogits, const MatrixStorage<T> &logits, const MatrixStorage<U> &labels, const size_t axis) {
-    // dlogits = F.softmax(logits, 1)
-    // dlogits[range(n), y] -= 1
-    // dlogits /= n
+void cross_entropy_loss_bwd(MatrixStorage<T> &dlogits, const MatrixStorage<T> &dloss, const MatrixStorage<T> &logits,
+                            const MatrixStorage<U> &labels, const size_t axis) {
+    // probs = F.softmax(logits, 1)
+    // probs[range(n), y] -= 1
+    // dlogits += probs / n * dloss
 
     assert_expected_shape(dlogits.shape, logits.shape);
+    assert_expected_shape(dloss.shape, shape_type({1, 1}));
     const size_t outer_axis = axis == 0 ? 1 : 0;
 
-    softmax(dlogits, logits, axis);
+    MatrixStorage<T> probs(logits.shape);
+    softmax(probs, logits, axis);
 
-    const T n_inv = 1 / static_cast<T>(logits.shape[outer_axis]);
+    const T scale = dloss[{0, 0}] / static_cast<T>(logits.shape[outer_axis]);
     auto dlogits_slices = dlogits.slices(outer_axis, axis);
+    auto probs_slices = probs.slices(outer_axis, axis);
     auto labels_slice = labels.slice(0, 0);
 
-    for (auto [dlogits_slice, label] : zip(dlogits_slices, labels_slice)) {
-        for (auto [dlogit, i] : zip(dlogits_slice, iota(size_t(0), dlogits_slice.size()))) {
-            T dl = i == label ? dlogit - static_cast<T>(1) : dlogit;
-            dlogit = dl * n_inv;
+    for (auto [dlogits_slice, probs_slice, label] : zip(dlogits_slices, probs_slices, labels_slice)) {
+        for (auto [dlogit, prob, i] : zip(dlogits_slice, probs_slice, iota(size_t(0), dlogits_slice.size()))) {
+            const T dl = i == label ? prob - static_cast<T>(1) : prob;
+            dlogit += dl * scale;
         }
     }
 }

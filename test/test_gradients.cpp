@@ -165,6 +165,18 @@ void test_batchnorm() {
     check_gradient({x, bn.gamma, bn.beta}, [&]() { return bn.forward(x); });
 }
 
+void test_cross_entropy() {
+    auto logits = input({4, 3});
+    Matrix<size_t> labels({4, 1});
+    for (size_t r = 0; r < labels.shape()[0]; r++) {
+        labels.data()[{r, 0}] = r % logits.shape()[1];
+    }
+    CrossEntropyLoss<value_type> loss;
+
+    check_gradient({logits}, [&]() { return loss.forward(logits, labels); });
+    check_gradient({logits}, [&]() { return loss.forward(logits, labels) * 0.5 + logits.mean(0).mean(1); });
+}
+
 int main(int argc, char **argv) {
     test_unary();
     test_scalar();
@@ -173,6 +185,7 @@ int main(int argc, char **argv) {
     test_matmul();
     test_reduce();
     test_batchnorm();
+    test_cross_entropy();
 
     return report_results(argv[0]);
 }

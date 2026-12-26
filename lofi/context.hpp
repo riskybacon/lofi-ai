@@ -484,10 +484,10 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
     out->prev = {logits};
     out->op = "cross_entropy_loss";
 
-    auto weak = make_one_weak(logits);
+    auto weak = make_weak(out, logits);
     out->backward = [weak, labels, axis]() {
-        auto logits = lock_one_weak(weak);
-        cross_entropy_loss_bwd(logits->grad, logits->data, labels->data, axis);
+        auto [out, logits] = lock_weak(weak);
+        cross_entropy_loss_bwd(logits->grad, out->grad, logits->data, labels->data, axis);
     };
 }
 
