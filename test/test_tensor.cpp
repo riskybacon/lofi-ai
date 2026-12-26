@@ -171,6 +171,24 @@ template <typename T> void test_data_size() {
     throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 3}, {3, 1}, 1), data, 6));
 }
 
+template <typename T> void test_fill_view() {
+    auto a = Tensor<T>::zeros({4, 3});
+
+    auto row = a.slice({{2, 3}});
+    row = static_cast<T>(7);
+    is_equal(a, std::vector<T>({0, 0, 0, 0, 0, 0, 7, 7, 7, 0, 0, 0}));
+
+    auto col = a.slice({{0, 4}, {1, 2}});
+    col = static_cast<T>(5);
+    is_equal(a, std::vector<T>({0, 5, 0, 0, 5, 0, 7, 5, 7, 0, 5, 0}));
+
+    // Has more elements than the data
+    auto b = Tensor<T>::zeros({3});
+    auto b_bcast = b.broadcast({100, 3});
+    b_bcast = static_cast<T>(2);
+    is_equal(b, std::vector<T>({2, 2, 2}));
+}
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
     test_add_scalar<float>();
@@ -179,6 +197,7 @@ int main(int argc, char **argv) {
     test_divide_scalar<float>();
     test_add_tensor<float>();
     test_data_size<float>();
+    test_fill_view<float>();
 
     return report_results(argv[0]);
 }

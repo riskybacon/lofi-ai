@@ -53,7 +53,14 @@ template <typename T> class Tensor {
 
     static Tensor empty_like(const Tensor &t) { return Tensor(t.extents()); }
 
-    void fill_value(const T &value) { std::fill(data_.get(), data_.get() + size(), value); }
+    /**
+     * @brief Set every element of this view, and no other elements of the data
+     */
+    void fill_value(const T &value) {
+        for (auto &x : *this) {
+            x = value;
+        }
+    }
 
     Tensor &operator=(const T &value) {
         fill_value(value);
