@@ -56,7 +56,7 @@ def main():
 
     W1 = torch.randn((3 * 2, hidden_size), generator=g, requires_grad=True)
     W2 = torch.randn((hidden_size, 27), generator=g, requires_grad=True)
-    b2 = torch.randn((1, 27), requires_grad=True)
+    b2 = torch.randn((1, 27), generator=g, requires_grad=True)
     bn = torch.nn.BatchNorm1d(hidden_size, momentum=0.001, eps=1e-5)
     cl = torch.nn.CrossEntropyLoss()
 
