@@ -3,7 +3,8 @@
 
 // TODO: write tests, this is a placeholder
 
-template <typename T> void test1() {
+template <typename T>
+void test1() {
     using matrix_t = Matrix<T>;
 
     size_t batch_size = 2;
@@ -33,7 +34,7 @@ template <typename T> void test1() {
     std::cout << "b1=" << std::endl << b1.grad() << std::endl;
 }
 
-template<typename T>
+template <typename T>
 void test_multinomial() {
     const size_t num_cols = 10;
     const size_t num_samples = 10000;

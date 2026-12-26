@@ -10,7 +10,8 @@
 
 #include <lofi/engine.hpp>
 
-template <typename T> std::string context_to_graphviz(const std::shared_ptr<Context<T>> &ctx) {
+template <typename T>
+std::string context_to_graphviz(const std::shared_ptr<Context<T>> &ctx) {
     std::stringstream node_label;
     node_label << "{";
     if (!ctx->label.empty()) {
@@ -31,7 +32,8 @@ template <typename T> std::string context_to_graphviz(const std::shared_ptr<Cont
     return ss.str();
 }
 
-template <typename T> auto trace(Matrix<T> &root) {
+template <typename T>
+auto trace(Matrix<T> &root) {
     using ctx_ptr_t = std::shared_ptr<Context<T>>;
 
     std::unordered_set<ctx_ptr_t> nodes;
@@ -51,7 +53,8 @@ template <typename T> auto trace(Matrix<T> &root) {
     return std::make_pair(nodes, edges);
 }
 
-template <typename T> void draw_dot(Matrix<T> &root, const std::string &filename, const std::string &rankdir = "LR") {
+template <typename T>
+void draw_dot(Matrix<T> &root, const std::string &filename, const std::string &rankdir = "LR") {
     if (rankdir != "LR" && rankdir != "TB") {
         std::cerr << "Invalid rankdir. Use 'LR' or 'TB'." << std::endl;
         return;

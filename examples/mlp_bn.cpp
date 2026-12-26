@@ -98,7 +98,8 @@ auto build_dataset(std::vector<std::string>::iterator &w_begin, std::vector<std:
     return std::make_tuple(X, Y);
 }
 
-template <typename T> struct Model {
+template <typename T>
+struct Model {
     std::vector<Matrix<T>> parameters_;
     bool training_ = true;
     std::shared_ptr<Embeddings<T>> C;
@@ -207,7 +208,7 @@ void run(void) {
 
     size_t num_steps = 100000;
     size_t decay_step = 50000;
-    size_t decay_step1 = 75000;    
+    size_t decay_step1 = 75000;
     size_t eval_steps = 5000;
     float lr = 0.1;
 

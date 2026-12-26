@@ -94,7 +94,8 @@ auto build_dataset(std::vector<std::string>::iterator &w_begin, std::vector<std:
     return std::make_tuple(X, Y);
 }
 
-template <typename T> struct Model {
+template <typename T>
+struct Model {
     Matrix<T> C;
     Matrix<T> W1;
     Matrix<T> b1;
@@ -145,7 +146,8 @@ template <typename T> struct Model {
     }
 };
 
-template <typename T> struct SoftMax {
+template <typename T>
+struct SoftMax {
     auto operator()(Matrix<T> &logits) const {
         auto logit_maxes = logits.max(1);
         auto norm_logits = logits - logit_maxes;
@@ -157,7 +159,8 @@ template <typename T> struct SoftMax {
     }
 };
 
-template <typename T> struct NegativeLogLikelihood {
+template <typename T>
+struct NegativeLogLikelihood {
     auto operator()(Matrix<T> &probs, Matrix<size_t> &y) const {
         auto selector = Matrix<size_t>(range(y.shape()[0]), y);
         auto logprobs = probs.log();

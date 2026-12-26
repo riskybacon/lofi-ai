@@ -17,7 +17,8 @@ auto range(size_t num) {
     return out;
 }
 
-template <typename T> struct Matrix {
+template <typename T>
+struct Matrix {
     using value_type = T;
     using context_type = Context<value_type>;
     using context_ptr_type = std::shared_ptr<context_type>;
@@ -36,7 +37,8 @@ template <typename T> struct Matrix {
         return out;
     }
 
-    template <typename U> static Matrix zeros_like(const Matrix<U> &other) {
+    template <typename U>
+    static Matrix zeros_like(const Matrix<U> &other) {
         return Matrix<value_type>::zeros_like(other.ctx_->data.shape);
     }
 
@@ -46,7 +48,8 @@ template <typename T> struct Matrix {
         return out;
     }
 
-    template <typename U> static Matrix ones_like(const Matrix<U> &other) {
+    template <typename U>
+    static Matrix ones_like(const Matrix<U> &other) {
         return Matrix<value_type>::ones(other.ctx_->data.shape);
     }
 
@@ -322,7 +325,8 @@ template <typename T> struct Matrix {
     void backward(bool first_grad_to_one = true) { ::backward(ctx_, first_grad_to_one); }
     void zero_grad() { ::zero_grad(ctx_); }
 
-    template <typename U> Matrix operator[](Matrix<U> &idx) {
+    template <typename U>
+    Matrix operator[](Matrix<U> &idx) {
         if (idx.shape()[1] == 2) {
             Matrix out({idx.shape()[0], 1});
             ::select_rows_and_cols(out.ctx_, ctx_, idx.ctx_);
@@ -369,62 +373,72 @@ template <typename T> struct Matrix {
     const shape_type &shape() const { return ctx_->data.shape; }
 };
 
-template <typename T> std::tuple<bool, std::string> is_close(const Matrix<T> &a, const Matrix<T> &b) {
+template <typename T>
+std::tuple<bool, std::string> is_close(const Matrix<T> &a, const Matrix<T> &b) {
     return is_close(a.ctx_, b.ctx_);
 }
 
-template <typename T> Matrix<T> matmul(Matrix<T> &lhs, Matrix<T> &rhs) {
+template <typename T>
+Matrix<T> matmul(Matrix<T> &lhs, Matrix<T> &rhs) {
     Matrix<T> out({lhs.shape()[0], rhs.shape()[1]});
     matmul(out.ctx_, lhs.ctx_, rhs.ctx_);
     return out;
 }
 
-template <typename T> Matrix<T> operator+(Matrix<T> &lhs, Matrix<T> &rhs) {
+template <typename T>
+Matrix<T> operator+(Matrix<T> &lhs, Matrix<T> &rhs) {
     const auto shape = max_shape(lhs.shape(), rhs.shape());
     Matrix<T> out(shape);
     add(out.ctx_, lhs.ctx_, rhs.ctx_);
     return out;
 }
 
-template <typename T> Matrix<T> operator+(Matrix<T> &lhs, const T &rhs) {
+template <typename T>
+Matrix<T> operator+(Matrix<T> &lhs, const T &rhs) {
     Matrix<T> out(lhs.shape);
     add(out.ctx_, lhs.ctx_, rhs);
     return out;
 }
 
-template <typename T> Matrix<T> operator+(const T &lhs, Matrix<T> &rhs) {
+template <typename T>
+Matrix<T> operator+(const T &lhs, Matrix<T> &rhs) {
     Matrix<T> out(rhs.shape);
     add(out.ctx_, lhs, rhs.ctx_);
     return out;
 }
 
-template <typename T> Matrix<T> operator*(Matrix<T> &lhs, Matrix<T> &rhs) {
+template <typename T>
+Matrix<T> operator*(Matrix<T> &lhs, Matrix<T> &rhs) {
     const auto shape = max_shape(lhs.shape(), rhs.shape());
     Matrix<T> out(shape);
     multiply(out.ctx_, lhs.ctx_, rhs.ctx_);
     return out;
 }
 
-template <typename T> Matrix<T> operator*(Matrix<T> &lhs, const T &rhs) {
+template <typename T>
+Matrix<T> operator*(Matrix<T> &lhs, const T &rhs) {
     Matrix<T> out(lhs.shape());
     multiply(out.ctx_, lhs.ctx_, rhs);
     return out;
 }
 
-template <typename T> Matrix<T> operator*(const T &lhs, const Matrix<T> &rhs) {
+template <typename T>
+Matrix<T> operator*(const T &lhs, const Matrix<T> &rhs) {
     Matrix<T> out(rhs.shape());
     multiply(out.ctx_, lhs, rhs.ctx_);
     return out;
 }
 
-template <typename T, typename U> Matrix<T> select_embeddings(Matrix<T> &emb, Matrix<U> &x) {
+template <typename T, typename U>
+Matrix<T> select_embeddings(Matrix<T> &emb, Matrix<U> &x) {
     const shape_type shape = select_embeddings_shape(emb.shape(), x.shape());
     Matrix<T> selected(shape);
     ::select_embeddings(selected.ctx_, emb.ctx_, x.ctx_);
     return selected;
 }
 
-template <typename T> void normalize_probabilities(std::vector<T> &probs) {
+template <typename T>
+void normalize_probabilities(std::vector<T> &probs) {
     const T sum_probs = std::accumulate(probs.begin(), probs.end(), 0.0f);
     if (sum_probs < 0) {
         throw std::invalid_argument("Sum of probabilities must be greater than or equal to 0.");

@@ -6,8 +6,8 @@
 using std::begin;
 using std::end;
 
-
-template <typename T> struct Module {
+template <typename T>
+struct Module {
     bool training_ = true;
 
     virtual Matrix<T> forward(Matrix<T> &input) { throw std::runtime_error("Not implemented"); };
@@ -15,7 +15,8 @@ template <typename T> struct Module {
     virtual void training(bool tr) { training_ = tr; }
 };
 
-template <typename T> struct Sequential : Module<T> {
+template <typename T>
+struct Sequential : Module<T> {
     using module_ptr_t = std::shared_ptr<Module<T>>;
     std::vector<module_ptr_t> modules;
 
@@ -46,7 +47,8 @@ template <typename T> struct Sequential : Module<T> {
     }
 };
 
-template <typename T> struct Linear : Module<T> {
+template <typename T>
+struct Linear : Module<T> {
     Matrix<T> weight;
     Matrix<T> bias;
     Matrix<T> out;
@@ -74,12 +76,14 @@ template <typename T> struct Linear : Module<T> {
     }
 };
 
-template <typename T> struct Tanh : Module<T> {
+template <typename T>
+struct Tanh : Module<T> {
     Matrix<T> forward(Matrix<T> &input) { return input.tanh(); }
     std::vector<Matrix<T>> parameters() { return {}; }
 };
 
-template <typename T> struct BatchNorm1D : Module<T> {
+template <typename T>
+struct BatchNorm1D : Module<T> {
     // Batchnorm paper: https://arxiv.org/abs/1502.03167
     const T eps;
     const T momentum;
@@ -116,7 +120,8 @@ template <typename T> struct BatchNorm1D : Module<T> {
     std::vector<Matrix<T>> parameters() { return {gamma, beta}; }
 };
 
-template <typename T> struct SoftMax : Module<T> {
+template <typename T>
+struct SoftMax : Module<T> {
     auto forward(Matrix<T> &logits) const {
         auto logit_maxes = logits.max(1);
         auto norm_logits = logits - logit_maxes;
@@ -128,7 +133,8 @@ template <typename T> struct SoftMax : Module<T> {
     }
 };
 
-template <typename T> struct NegativeLogLikelihood {
+template <typename T>
+struct NegativeLogLikelihood {
     auto forward(Matrix<T> &probs, Matrix<size_t> &y) const {
         auto selector = Matrix<size_t>(range(y.shape()[0]), y);
         auto logprobs = probs.log();
@@ -137,8 +143,10 @@ template <typename T> struct NegativeLogLikelihood {
     }
 };
 
-template <typename T> struct CrossEntropyLoss {
-    template <typename U> Matrix<T> forward(Matrix<T> &logits, Matrix<U> &labels) {
+template <typename T>
+struct CrossEntropyLoss {
+    template <typename U>
+    Matrix<T> forward(Matrix<T> &logits, Matrix<U> &labels) {
         Matrix<T> out({1, 1});
         cross_entropy_loss(out.ctx_, logits.ctx_, labels.ctx_, 1);
         return out;
@@ -146,7 +154,8 @@ template <typename T> struct CrossEntropyLoss {
     std::vector<Matrix<T>> parameters() { return {}; }
 };
 
-template <typename T> struct Embeddings {
+template <typename T>
+struct Embeddings {
     Matrix<T> weight;
     bool training_ = true;
 
@@ -154,7 +163,10 @@ template <typename T> struct Embeddings {
         weight = Matrix<T>::randn({num_embeddings, embedding_dim}, g);
     }
 
-    template <typename U> Matrix<T> forward(Matrix<U> &input) { return select_embeddings(weight, input); }
+    template <typename U>
+    Matrix<T> forward(Matrix<U> &input) {
+        return select_embeddings(weight, input);
+    }
 
     std::vector<Matrix<T>> parameters() { return {weight}; }
 

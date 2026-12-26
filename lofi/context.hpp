@@ -29,7 +29,8 @@ struct no_grad {
  * Holds the "context" for a node in the graph. The context contains the output
  * from the operation and the gradient from the backward pass.
  */
-template <typename T> struct Context {
+template <typename T>
+struct Context {
     using value_type = T;
     using storage_type = MatrixStorage<T>;
     using shape_type = std::array<size_t, 2>;
@@ -59,7 +60,7 @@ template <typename T> struct Context {
  * @brief Convert a single shared pointer into a weak pointer
  */
 template <typename T>
-auto make_one_weak(const std::shared_ptr<T>& sp) {
+auto make_one_weak(const std::shared_ptr<T> &sp) {
     return std::weak_ptr<T>(sp);
 }
 
@@ -75,7 +76,7 @@ auto make_weak(Args... shared_ptrs) {
  * @brief Convert a single weak pointer into a shared pointer
  */
 template <typename T>
-auto lock_one_weak(const std::weak_ptr<T>& wp) {
+auto lock_one_weak(const std::weak_ptr<T> &wp) {
     if (auto sp = wp.lock()) {
         return sp;
     } else {
@@ -87,10 +88,9 @@ auto lock_one_weak(const std::weak_ptr<T>& wp) {
  * @brief Convert N weak pointers into N shared pointers
  */
 template <typename... Ts>
-auto lock_weak(const std::tuple<std::weak_ptr<Ts>...>& weak_tuple) {
-    return std::apply([](const auto&... weak_ptrs) {
-        return std::make_tuple(lock_one_weak(weak_ptrs)...);
-    }, weak_tuple);
+auto lock_weak(const std::tuple<std::weak_ptr<Ts>...> &weak_tuple) {
+    return std::apply([](const auto &...weak_ptrs) { return std::make_tuple(lock_one_weak(weak_ptrs)...); },
+                      weak_tuple);
 }
 
 /**
@@ -243,7 +243,8 @@ void matmul(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, 
 /**
  * @brief element-wise tanh of a matrix
  */
-template <typename T> void tanh(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
+template <typename T>
+void tanh(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
     tanh(out->data, lhs->data);
 
     if (no_grad_) {
@@ -262,7 +263,8 @@ template <typename T> void tanh(std::shared_ptr<Context<T>> &out, std::shared_pt
 /**
  * @brief element-wise exp of a matrix
  */
-template <typename T> void exp(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
+template <typename T>
+void exp(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
     exp(out->data, lhs->data);
 
     if (no_grad_) {
@@ -281,7 +283,8 @@ template <typename T> void exp(std::shared_ptr<Context<T>> &out, std::shared_ptr
 /**
  * @brief element-wise log base 2 of a matrix
  */
-template <typename T> void log(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
+template <typename T>
+void log(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs) {
     log(out->data, lhs->data);
 
     if (no_grad_) {
@@ -300,7 +303,8 @@ template <typename T> void log(std::shared_ptr<Context<T>> &out, std::shared_ptr
 /**
  * @brief element-wise pow (lhs ** rhs) of a matrix
  */
-template <typename T> void pow(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const T &rhs) {
+template <typename T>
+void pow(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const T &rhs) {
     pow(out->data, lhs->data, rhs);
 
     if (no_grad_) {
@@ -381,7 +385,8 @@ void broadcast_rows(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>
 /**
  * @brief sum a matrix along an axis
  */
-template <typename T> void sum(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const size_t axis) {
+template <typename T>
+void sum(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const size_t axis) {
     sum(out->data, lhs->data, axis);
 
     if (no_grad_) {
@@ -399,7 +404,8 @@ template <typename T> void sum(std::shared_ptr<Context<T>> &out, std::shared_ptr
     };
 }
 
-template <typename T> void mean(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const size_t axis) {
+template <typename T>
+void mean(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, const size_t axis) {
     mean(out->data, lhs->data, axis);
 
     if (no_grad_) {
@@ -436,7 +442,8 @@ void max(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     };
 }
 
-template <typename T> void stddev(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, size_t axis, const T correction) {
+template <typename T>
+void stddev(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, size_t axis, const T correction) {
     stddev(out->data, lhs->data, axis, correction);
 
     if (no_grad_) {
@@ -453,9 +460,10 @@ template <typename T> void stddev(std::shared_ptr<Context<T>> &out, std::shared_
 }
 
 template <typename T>
-void batchnorm_1d(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &mean_running, std::shared_ptr<Context<T>> &std_running,
-                  const std::shared_ptr<Context<T>> &rhs, const std::shared_ptr<Context<T>> &gamma, const std::shared_ptr<Context<T>> &beta,
-                  const T momentum, const T eps) {
+void batchnorm_1d(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &mean_running,
+                  std::shared_ptr<Context<T>> &std_running, const std::shared_ptr<Context<T>> &rhs,
+                  const std::shared_ptr<Context<T>> &gamma, const std::shared_ptr<Context<T>> &beta, const T momentum,
+                  const T eps) {
     batchnorm_1d(out->data, mean_running->data, std_running->data, rhs->data, gamma->data, beta->data, momentum, eps);
 
     if (no_grad_) {
@@ -494,7 +502,8 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
 /**
  * @brief Call func once for each node that root depends on, including root
  */
-template <typename T, typename Func> void bfs(std::shared_ptr<Context<T>> &root, Func func) {
+template <typename T, typename Func>
+void bfs(std::shared_ptr<Context<T>> &root, Func func) {
     using ptr_t = std::shared_ptr<Context<T>>;
     std::unordered_set<ptr_t> visited;
     std::queue<ptr_t> q;
@@ -524,7 +533,8 @@ template <typename T, typename Func> void bfs(std::shared_ptr<Context<T>> &root,
  * be used by operations that root doesn't depend on. Those are never visited, so waiting for them
  * would mean that the node is never visited either.
  */
-template <typename T, typename Func> void topo(std::shared_ptr<Context<T>> &root, Func func) {
+template <typename T, typename Func>
+void topo(std::shared_ptr<Context<T>> &root, Func func) {
     using ptr_t = std::shared_ptr<Context<T>>;
     std::unordered_map<ptr_t, size_t> uses;
     std::queue<ptr_t> q;
@@ -550,14 +560,16 @@ template <typename T, typename Func> void topo(std::shared_ptr<Context<T>> &root
     }
 }
 
-template <typename T> void backward(std::shared_ptr<Context<T>> &root, bool first_grad_to_one = true) {
+template <typename T>
+void backward(std::shared_ptr<Context<T>> &root, bool first_grad_to_one = true) {
     if (first_grad_to_one) {
         root->grad = static_cast<T>(1);
     }
     topo(root, [](auto &ctx) { ctx->backward(); });
 }
 
-template <typename T> void zero_grad(std::shared_ptr<Context<T>> &root) {
+template <typename T>
+void zero_grad(std::shared_ptr<Context<T>> &root) {
     bfs(root, [](auto &ctx) { ctx->grad = static_cast<T>(0); });
 }
 

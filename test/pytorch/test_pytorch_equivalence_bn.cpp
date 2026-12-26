@@ -12,7 +12,8 @@
 #include <lofi/nn.hpp>
 #include <lofi/test_helper.hpp>
 
-template <typename T> void test_mlp_bn() {
+template <typename T>
+void test_mlp_bn() {
     auto Xtr = Matrix<size_t>::from_file("data_bn/Xtr.bin", shapes["Xtr"], "Xtr");
     auto Ytr = Matrix<size_t>::from_file("data_bn/Ytr.bin", shapes["Ytr"], "Ytr");
     auto C = Matrix<T>::from_file("data_bn/C.bin", shapes["C"], "C");
@@ -85,7 +86,6 @@ template <typename T> void test_mlp_bn() {
         is_close(node.grad(), expected.data());
     }
 }
-
 
 int main() {
     test_mlp_bn<float>();

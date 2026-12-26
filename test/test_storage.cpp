@@ -4,7 +4,8 @@
 
 #include <lofi/test_helper.hpp>
 
-template <typename T> void test_constructor() {
+template <typename T>
+void test_constructor() {
     const shape_type shape0 = {0, 0};
     const shape_type shape1 = {120, 30};
 
@@ -23,7 +24,8 @@ template <typename T> void test_constructor() {
     is_equal(mat1.data.data(), static_cast<T *>(nullptr));
 }
 
-template <typename T> void test_move_assign() {
+template <typename T>
+void test_move_assign() {
     const shape_type shape0 = {0, 0};
     const shape_type shape1 = {120, 30};
 
@@ -44,7 +46,8 @@ template <typename T> void test_move_assign() {
     is_equal(mat1.data.data(), static_cast<T *>(nullptr));
 }
 
-template <typename T> void fill_value_local(MatrixStorage<T> &mat, T val) {
+template <typename T>
+void fill_value_local(MatrixStorage<T> &mat, T val) {
     for (size_t r = 0; r < mat.shape[0]; r++) {
         for (size_t c = 0; c < mat.shape[1]; c++) {
             mat[{r, c}] = val;
@@ -52,7 +55,8 @@ template <typename T> void fill_value_local(MatrixStorage<T> &mat, T val) {
     }
 }
 
-template <typename T> void test_fill_value() {
+template <typename T>
+void test_fill_value() {
     const T val0(-99);
     const T val1(101.101);
     const shape_type shape = {120, 30};
@@ -64,7 +68,8 @@ template <typename T> void test_fill_value() {
     is_close(mat0, mat1);
 }
 
-template <typename T> void test_assign_value() {
+template <typename T>
+void test_assign_value() {
     const shape_type shape = {34, 21};
     MatrixStorage<T> mat0(shape, static_cast<T>(0));
     MatrixStorage<T> mat1(shape, static_cast<T>(10));
@@ -72,7 +77,8 @@ template <typename T> void test_assign_value() {
     is_close(mat0, mat1);
 }
 
-template <typename T> void test_clone() {
+template <typename T>
+void test_clone() {
     const shape_type shape = {95, 21};
     MatrixStorage<T> mat0(shape);
     auto g = generator();
@@ -82,7 +88,8 @@ template <typename T> void test_clone() {
     is_close(mat0, mat1);
 }
 
-template <typename T> void test_add() {
+template <typename T>
+void test_add() {
     const shape_type shape = {10, 10};
     const T val0 = 10;
     const T val1 = 20;
@@ -100,7 +107,8 @@ template <typename T> void test_add() {
     is_close(mat0, mat3);
 }
 
-template <typename T> void test_subtract() {
+template <typename T>
+void test_subtract() {
     const shape_type shape = {3, 4};
     const T val0 = 70;
     const T val1 = 40;
@@ -114,7 +122,8 @@ template <typename T> void test_subtract() {
     is_close(out, expected);
 }
 
-template <typename T> void test_multiply() {
+template <typename T>
+void test_multiply() {
     const shape_type shape = {101, 99};
     const T val0 = 9.f;
     const T val1 = -2001.f;
@@ -132,7 +141,8 @@ template <typename T> void test_multiply() {
     is_close(mat0, mat3);
 }
 
-template <typename T> void test_divide() {
+template <typename T>
+void test_divide() {
     const shape_type shape = {5, 6};
     const T val0 = 5;
     const T val1 = 3;
@@ -146,7 +156,8 @@ template <typename T> void test_divide() {
     is_close(out, expected);
 }
 
-template <typename T> void test_matmul() {
+template <typename T>
+void test_matmul() {
     const shape_type shape = {19, 19};
     MatrixStorage<float> mat0(shape);
     MatrixStorage<float> mat1(shape);
@@ -167,7 +178,8 @@ template <typename T> void test_matmul() {
     throws_exception(std::invalid_argument, matmul(mat1, mat0, mat1));
 }
 
-template <typename T> void test_sum(size_t axis) {
+template <typename T>
+void test_sum(size_t axis) {
     const shape_type shape = {10, 8};
     shape_type bcast_shape = shape;
     shape_type bcast_fail_shape = shape;
@@ -195,7 +207,8 @@ template <typename T> void test_sum(size_t axis) {
     throws_exception(std::invalid_argument, sum(out_fail, mat, axis));
 }
 
-template <typename T> auto make_max_data(size_t axis) {
+template <typename T>
+auto make_max_data(size_t axis) {
     const size_t off_axis = axis == 0 ? 1 : 0;
     shape_type shape;
     size_t axis_dim = 14;
@@ -247,7 +260,8 @@ template <typename T> auto make_max_data(size_t axis) {
     return std::make_tuple(std::move(shape), std::move(src), std::move(expected_values), std::move(expected_indices));
 }
 
-template <typename T> void test_max(size_t axis) {
+template <typename T>
+void test_max(size_t axis) {
     auto [shape, src, expected_values, expected_indices] = make_max_data<T>(axis);
     shape[axis] = 1;
 
@@ -260,7 +274,8 @@ template <typename T> void test_max(size_t axis) {
     is_close(indices, expected_indices);
 }
 
-template <typename T> void test_log() {
+template <typename T>
+void test_log() {
     const shape_type shape = {11, 5};
     MatrixStorage<T> src(shape);
     MatrixStorage<T> dst(shape);
@@ -280,7 +295,8 @@ template <typename T> void test_log() {
     is_close(dst, expected);
 }
 
-template <typename T> void test_tanh() {
+template <typename T>
+void test_tanh() {
     const shape_type shape = {11, 5};
     MatrixStorage<T> src(shape);
     MatrixStorage<T> dst(shape);
@@ -300,7 +316,8 @@ template <typename T> void test_tanh() {
     is_close(dst, expected);
 }
 
-template <typename T> void test_exp() {
+template <typename T>
+void test_exp() {
     const shape_type shape = {11, 5};
     MatrixStorage<T> src(shape);
     MatrixStorage<T> dst(shape);
@@ -320,7 +337,8 @@ template <typename T> void test_exp() {
     is_close(dst, expected);
 }
 
-template <typename T> void test_pow(const T &x) {
+template <typename T>
+void test_pow(const T &x) {
     const shape_type shape = {11, 5};
     MatrixStorage<T> src(shape);
     MatrixStorage<T> dst(shape);
@@ -340,7 +358,8 @@ template <typename T> void test_pow(const T &x) {
     is_close(dst, expected);
 }
 
-template <typename T> void test_one_hot() {
+template <typename T>
+void test_one_hot() {
     std::vector<int> xs = {1, 2, 3, 4, 5};
     MatrixStorage<T> out({xs.size(), xs.size() + 1});
 
@@ -355,7 +374,8 @@ template <typename T> void test_one_hot() {
     is_close(out, expected);
 }
 
-template <typename T> void test_transpose() {
+template <typename T>
+void test_transpose() {
     shape_type shape = {4, 5};
     shape_type shape_tp = {shape[1], shape[0]};
     MatrixStorage<T> src({shape});
@@ -370,7 +390,8 @@ template <typename T> void test_transpose() {
     throws_exception(std::invalid_argument, transpose(src, src));
 }
 
-template <typename T> void test_eltwise_binary_func_bcast(size_t axis) {
+template <typename T>
+void test_eltwise_binary_func_bcast(size_t axis) {
     shape_type full_shape = {13, 19};
     shape_type bcast_shape = full_shape;
     shape_type bcast_fail_shape = full_shape;
@@ -408,7 +429,8 @@ template <typename T> void test_eltwise_binary_func_bcast(size_t axis) {
                      eltwise_binary_func(out, bcast_fail, full, [](const T &a, const T &b) { return a + b; }));
 }
 
-template <typename T> void test_broadcast(size_t axis) {
+template <typename T>
+void test_broadcast(size_t axis) {
     // shape_type shape = {17, 23};
     shape_type shape = {4, 5};
     shape_type shape_bcast = shape;
@@ -465,13 +487,14 @@ template <typename T> void test_broadcast(size_t axis) {
     // mxn op 1xn
     shape_type shape_bcast_fail = shape;
     shape_bcast_fail[axis] = 1;
-    shape_bcast_fail[off_axis] ++;
+    shape_bcast_fail[off_axis]++;
     MatrixStorage<T> lhs_fail(shape);
     MatrixStorage<T> rhs_fail(shape_bcast_fail);
     throws_exception(std::invalid_argument, broadcast(lhs_fail, rhs_fail));
 }
 
-template <typename T> void test_mean(size_t axis) {
+template <typename T>
+void test_mean(size_t axis) {
     shape_type shape = {3, 4};
     shape_type bcast_shape = shape;
     bcast_shape[axis] = 1;
@@ -490,7 +513,8 @@ template <typename T> void test_mean(size_t axis) {
     is_close(out, expected);
 }
 
-template <typename T> void test_select_rows_and_cols() {
+template <typename T>
+void test_select_rows_and_cols() {
     const shape_type shape = {5, 5};
     const shape_type idx_shape = {5, 2};
 
@@ -518,7 +542,8 @@ template <typename T> void test_select_rows_and_cols() {
     is_close(out, expected);
 }
 
-template <typename T> void test_broadcast_rows() {
+template <typename T>
+void test_broadcast_rows() {
     MatrixStorage<T> src({3, 3});
 
     src[{0, 0}] = 1;
@@ -555,7 +580,8 @@ template <typename T> void test_broadcast_rows() {
     is_close(dst, expected);
 }
 
-template <typename T> void test_bcast_all(size_t axis) {
+template <typename T>
+void test_bcast_all(size_t axis) {
     const shape_type base_shape = {5, 5};
 
     shape_type shape = base_shape;
@@ -581,7 +607,8 @@ template <typename T> void test_bcast_all(size_t axis) {
     is_close(out, expected);
 }
 
-template <typename T> void test_select_embeddings() {
+template <typename T>
+void test_select_embeddings() {
     // Create an embedding matrix, vocab size 10, embedding dim 3
     MatrixStorage<T> emb({10, 3});
 
@@ -623,8 +650,7 @@ template <typename T> void test_select_embeddings() {
     is_close(selected, expected);
 }
 
-
-template<typename T>
+template <typename T>
 void test_select_embeddings_bwd() {
     // Create an embedding matrix, vocab size 10, embedding dim 3
     MatrixStorage<T> demb({10, 3});
@@ -649,7 +675,7 @@ void test_select_embeddings_bwd() {
     MatrixStorage<T> expected({10, 3});
     for (size_t row = 0; row < expected.shape[0]; row++) {
         for (size_t col = 0; col < expected.shape[1]; col++) {
-            expected[{row,col}] = static_cast<T>(2);
+            expected[{row, col}] = static_cast<T>(2);
         }
     }
 
@@ -657,7 +683,8 @@ void test_select_embeddings_bwd() {
     is_close(demb, expected);
 }
 
-template <typename T> void test_stddev(size_t axis) {
+template <typename T>
+void test_stddev(size_t axis) {
     const shape_type in_shape = {3, 4};
     shape_type out_shape = in_shape;
     out_shape[axis] = 1;
@@ -695,7 +722,7 @@ template <typename T> void test_stddev(size_t axis) {
     is_close(out, expected);
 }
 
-template<typename T>
+template <typename T>
 void test_fma() {
     const shape_type shape = {3, 4};
     MatrixStorage<T> x(shape);

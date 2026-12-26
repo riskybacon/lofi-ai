@@ -19,11 +19,13 @@ constexpr size_t MAX_RANK = 5;
  * Works like a std::vector with a capacity of MAX_RANK, but keeps its values inside of the object.
  * Copying it never allocates memory, so layouts can be copied freely.
  */
-template <typename T> class Dims {
+template <typename T>
+class Dims {
     std::array<T, MAX_RANK> values_{};
     size_t size_ = 0;
 
-    template <typename Iter> void assign(Iter first, Iter last) {
+    template <typename Iter>
+    void assign(Iter first, Iter last) {
         for (; first != last; ++first) {
             push_back(*first);
         }
@@ -79,7 +81,8 @@ template <typename T> class Dims {
     bool operator==(const Dims &other) const { return std::equal(begin(), end(), other.begin(), other.end()); }
 };
 
-template <typename T> std::ostream &operator<<(std::ostream &out, const Dims<T> &dims) {
+template <typename T>
+std::ostream &operator<<(std::ostream &out, const Dims<T> &dims) {
     out << "[";
     for (size_t i = 0; i < dims.size(); i++) {
         out << (i > 0 ? "," : "") << dims[i];

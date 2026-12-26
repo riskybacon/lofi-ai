@@ -11,7 +11,8 @@
 #include <lofi/graphviz.hpp>
 #include <lofi/test_helper.hpp>
 
-template <typename T> void copy(MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void copy(MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     for (size_t r = 0; r < rhs.shape[0]; r++) {
         for (size_t c = 0; c < rhs.shape[1]; c++) {
             lhs[{r, c}] = rhs[{r, c}];
@@ -19,7 +20,8 @@ template <typename T> void copy(MatrixStorage<T> &lhs, const MatrixStorage<T> &r
     }
 }
 
-template <typename T> void test_mlp() {
+template <typename T>
+void test_mlp() {
     auto Xtr = Matrix<size_t>::from_file("data/Xtr.bin", shapes["Xtr"], "Xtr");
     auto Ytr = Matrix<size_t>::from_file("data/Ytr.bin", shapes["Ytr"], "Ytr");
     auto C = Matrix<float>::from_file("data/C.bin", shapes["C"], "C");
@@ -83,7 +85,7 @@ template <typename T> void test_mlp() {
         {loss, "loss"},
     };
 
-    for (auto& [node, label] : nodes) {
+    for (auto &[node, label] : nodes) {
         node.label() = label;
     }
 

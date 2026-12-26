@@ -1,8 +1,12 @@
 #include <lofi/test_helper.hpp>
 
-template <typename T> auto make_context_ptr(const shape_type &shape) { return std::make_shared<Context<T>>(shape); }
+template <typename T>
+auto make_context_ptr(const shape_type &shape) {
+    return std::make_shared<Context<T>>(shape);
+}
 
-template <typename T> void test_constructor() {
+template <typename T>
+void test_constructor() {
     const shape_type shape = {51, 17};
     Context<T> ctx0(shape);
 
@@ -16,7 +20,8 @@ template <typename T> void test_constructor() {
     is_equal(ctx1.label, std::string("label a"));
 }
 
-template <typename T> void test_assign() {
+template <typename T>
+void test_assign() {
     const shape_type shape = {24, 43};
     auto prev0 = make_context_ptr<T>(shape);
     auto prev1 = make_context_ptr<T>(shape);
@@ -32,7 +37,8 @@ template <typename T> void test_assign() {
     is_equal(out0->op, "+");
 }
 
-template <typename T> void test_add() {
+template <typename T>
+void test_add() {
     const shape_type shape = {4, 3};
     auto lhs = make_context_ptr<T>(shape);
     auto rhs = make_context_ptr<T>(shape);
@@ -61,8 +67,9 @@ template <typename T> void test_add() {
     is_close(rhs->grad, expected_grad);
 }
 
-template <typename T> void test_subtract() {
-    const shape_type shape = {3,4};
+template <typename T>
+void test_subtract() {
+    const shape_type shape = {3, 4};
     T val0 = 50;
     T val1 = -10;
 
@@ -93,7 +100,8 @@ template <typename T> void test_subtract() {
     is_close(rhs->grad, expected_grad);
 }
 
-template <typename T> void test_add_bcast_0() {
+template <typename T>
+void test_add_bcast_0() {
     const shape_type shape0 = {4, 3};
     const shape_type shape1 = {1, shape0[1]};
 
@@ -130,7 +138,8 @@ template <typename T> void test_add_bcast_0() {
     is_close(col->grad, col_grad_expected);
 }
 
-template <typename T> void test_add_bcast_1() {
+template <typename T>
+void test_add_bcast_1() {
     const shape_type shape0 = {4, 3};
     const shape_type shape1 = {shape0[0], 1};
 
@@ -168,7 +177,8 @@ template <typename T> void test_add_bcast_1() {
     is_close(col->grad, col_grad_expected);
 }
 
-template <typename T> void test_multiply() {
+template <typename T>
+void test_multiply() {
     const shape_type shape = {5, 4};
     auto lhs = make_context_ptr<float>(shape);
     auto rhs = make_context_ptr<float>(shape);
@@ -202,7 +212,8 @@ template <typename T> void test_multiply() {
     is_close(lhs->grad, rhs->data);
 }
 
-template <typename T> void test_divide() {
+template <typename T>
+void test_divide() {
     shape_type shape = {5, 4};
     auto lhs = make_context_ptr<float>(shape);
     auto rhs = make_context_ptr<float>(shape);
@@ -249,7 +260,8 @@ template <typename T> void test_divide() {
     is_close(rhs->grad, expected_rhs_grad);
 }
 
-template <typename T> void test_matmul() {
+template <typename T>
+void test_matmul() {
     const shape_type shape0 = {5, 6};
     const shape_type shape1 = {6, 5};
 
@@ -286,7 +298,8 @@ template <typename T> void test_matmul() {
     is_close(rhs->grad, rhs_expected);
 }
 
-template <typename T> void test_mean(size_t axis) {
+template <typename T>
+void test_mean(size_t axis) {
     const shape_type shape = {3, 4};
     shape_type bcast_shape = shape;
     bcast_shape[axis] = 1;
@@ -314,7 +327,8 @@ template <typename T> void test_mean(size_t axis) {
     is_close(mat->grad, expected_grad);
 }
 
-template <typename T> void test_select_rows_and_cols() {
+template <typename T>
+void test_select_rows_and_cols() {
     const shape_type shape = {5, 5};
     const shape_type idx_shape = {5, 2};
 
@@ -354,7 +368,8 @@ template <typename T> void test_select_rows_and_cols() {
 /**
  * @brief A node used by paths of different lengths must collect every gradient before it runs
  */
-template <typename T> void test_backward_unequal_paths() {
+template <typename T>
+void test_backward_unequal_paths() {
     const shape_type shape = {2, 3};
     auto x = make_context_ptr<T>(shape);
     auto h = make_context_ptr<T>(shape);
@@ -375,7 +390,8 @@ template <typename T> void test_backward_unequal_paths() {
 /**
  * @brief Using a node for something outside of the loss must not change its gradient
  */
-template <typename T> void test_backward_unused_branch() {
+template <typename T>
+void test_backward_unused_branch() {
     const shape_type shape = {2, 3};
     auto x = make_context_ptr<T>(shape);
     auto h = make_context_ptr<T>(shape);
@@ -396,7 +412,8 @@ template <typename T> void test_backward_unused_branch() {
 /**
  * @brief A graph can be traversed more than once
  */
-template <typename T> void test_backward_twice() {
+template <typename T>
+void test_backward_twice() {
     const shape_type shape = {2, 3};
     auto x = make_context_ptr<T>(shape);
     auto h = make_context_ptr<T>(shape);

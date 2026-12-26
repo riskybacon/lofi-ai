@@ -5,7 +5,8 @@
 #include <lofi/test_helper.hpp>
 
 // Fill a tensor with some values, must be deterministic between platforms
-template <typename T> void fill_tensor(Tensor<T> &tensor, const T offset = static_cast<T>(0)) {
+template <typename T>
+void fill_tensor(Tensor<T> &tensor, const T offset = static_cast<T>(0)) {
     T val(offset);
 
     for (auto &t_i : tensor) {
@@ -14,14 +15,16 @@ template <typename T> void fill_tensor(Tensor<T> &tensor, const T offset = stati
     }
 }
 
-template <typename T> void test_iterator_traits() {
+template <typename T>
+void test_iterator_traits() {
     using elements_t = Tensor<T>;
     using iterator_t = typename elements_t::Iterator;
     static_assert(std::input_or_output_iterator<iterator_t>);
     static_assert(std::ranges::input_range<elements_t>);
 }
 
-template <typename T> void test_add_scalar() {
+template <typename T>
+void test_add_scalar() {
     Tensor<T> a({2, 4, 4});
     auto c = Tensor<T>::empty_like(a);
     auto expected_c = Tensor<T>::empty_like(a);
@@ -37,7 +40,8 @@ template <typename T> void test_add_scalar() {
     is_close(c, expected_c);
 }
 
-template <typename T> void test_subtract_scalar() {
+template <typename T>
+void test_subtract_scalar() {
     Tensor<T> a({2, 4, 4});
     auto c = Tensor<T>::empty_like(a);
     auto expected_c = Tensor<T>::empty_like(a);
@@ -53,7 +57,8 @@ template <typename T> void test_subtract_scalar() {
     is_close(c, expected_c);
 }
 
-template <typename T> void test_multiply_scalar() {
+template <typename T>
+void test_multiply_scalar() {
     Tensor<T> a({2, 4, 4});
     auto c = Tensor<T>::empty_like(a);
     auto expected_c = Tensor<T>::empty_like(a);
@@ -69,7 +74,8 @@ template <typename T> void test_multiply_scalar() {
     is_close(c, expected_c);
 }
 
-template <typename T> void test_divide_scalar() {
+template <typename T>
+void test_divide_scalar() {
     Tensor<T> a({2, 4, 4});
     auto c = Tensor<T>::empty_like(a);
     auto expected_c = Tensor<T>::empty_like(a);
@@ -85,7 +91,8 @@ template <typename T> void test_divide_scalar() {
     is_close(c, expected_c);
 }
 
-template <typename T> void test_add_tensor() {
+template <typename T>
+void test_add_tensor() {
     Tensor<T> a({10, 4, 30});
     auto b = Tensor<T>::empty_like(a);
     auto c = Tensor<T>::empty_like(a);
@@ -157,7 +164,8 @@ template <typename T> void test_add_tensor() {
     throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
 }
 
-template <typename T> void test_data_size() {
+template <typename T>
+void test_data_size() {
     auto data = std::make_shared<T[]>(6);
     for (size_t i = 0; i < 6; ++i) {
         data[i] = static_cast<T>(i);
@@ -171,7 +179,8 @@ template <typename T> void test_data_size() {
     throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 3}, {3, 1}, 1), data, 6));
 }
 
-template <typename T> void test_fill_view() {
+template <typename T>
+void test_fill_view() {
     auto a = Tensor<T>::zeros({4, 3});
 
     auto row = a.slice({{2, 3}});
@@ -189,7 +198,8 @@ template <typename T> void test_fill_view() {
     is_equal(b, std::vector<T>({2, 2, 2}));
 }
 
-template <typename T> void test_at() {
+template <typename T>
+void test_at() {
     Tensor<T> a({2, 3});
     fill_tensor(a);
 

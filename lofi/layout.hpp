@@ -291,20 +291,19 @@ class Layout {
 
         Layout layout(*this);
 
-        return iota(static_cast<size_t>(0), extents(axis)) |
-            transform([axis, layout, keepdim](size_t i) {
-                Dims<std::tuple<size_t, size_t>> params;
-                for (size_t j = 0; j < axis; ++j) {
-                    params.push_back({0, layout.extents(j)});
-                }
-                params.push_back({i, i + 1});
+        return iota(static_cast<size_t>(0), extents(axis)) | transform([axis, layout, keepdim](size_t i) {
+                   Dims<std::tuple<size_t, size_t>> params;
+                   for (size_t j = 0; j < axis; ++j) {
+                       params.push_back({0, layout.extents(j)});
+                   }
+                   params.push_back({i, i + 1});
 
-                auto new_layout = layout.slice(params);
-                if (keepdim == KeepDim::False) {
-                    return new_layout.squeeze({axis});
-                }
-                return new_layout;
-            });
+                   auto new_layout = layout.slice(params);
+                   if (keepdim == KeepDim::False) {
+                       return new_layout.squeeze({axis});
+                   }
+                   return new_layout;
+               });
     }
 
     /**
@@ -396,7 +395,8 @@ class Layout {
      * Always checked, so it is safe to use with positions from outside of the program. To visit all
      * elements, iterate over the layout, which needs no checks.
      */
-    template <std::integral... Idx> size_t at(const Idx... idx) const {
+    template <std::integral... Idx>
+    size_t at(const Idx... idx) const {
         if (sizeof...(idx) != rank()) {
             std::stringstream ss;
             ss << "at: got " << sizeof...(idx) << " indexes for extents `" << extents() << "`";

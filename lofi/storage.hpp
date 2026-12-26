@@ -26,16 +26,22 @@ constexpr bool _BOUNDS_CHECK = false;
 
 using shape_type = std::array<size_t, 2>;
 using std::begin;
-using std::end;
 using std::cbegin;
 using std::cend;
+using std::end;
 using std::ranges::views::zip;
 using std::views::iota;
 using std::views::transform;
 
-template <typename T> void assign_op(T &lhs, const T &rhs) { lhs = rhs; }
+template <typename T>
+void assign_op(T &lhs, const T &rhs) {
+    lhs = rhs;
+}
 
-template <typename T> void accumulate_op(T &lhs, const T &rhs) { lhs += rhs; }
+template <typename T>
+void accumulate_op(T &lhs, const T &rhs) {
+    lhs += rhs;
+}
 
 shape_type identity(shape_type &&idx) { return idx; }
 
@@ -66,7 +72,8 @@ shape_type max_shape(const shape_type &a, const shape_type &b) {
     return out;
 }
 
-template <size_t DIM> std::ostream &operator<<(std::ostream &out, const std::array<size_t, DIM> &shape) {
+template <size_t DIM>
+std::ostream &operator<<(std::ostream &out, const std::array<size_t, DIM> &shape) {
     out << "(";
     for (size_t i = 0; i < DIM; i++) {
         out << shape[i];
@@ -116,7 +123,8 @@ void _assert_shape_not_zero(const shape_type &shape, const char *file, const int
 #define assert_axis_lte(a, b) _assert_axis_lte(a, b, __FILE__, __LINE__)
 #define assert_shape_not_zero(a) _assert_shape_not_zero(a, __FILE__, __LINE__)
 
-template <typename T> struct MatrixStorage {
+template <typename T>
+struct MatrixStorage {
     using value_type = T;
     using shape_type = std::array<size_t, 2>;
 
@@ -163,18 +171,22 @@ template <typename T> struct MatrixStorage {
 
     auto slice(size_t axis, size_t index) {
         if (axis == 0) {
-            return data | std::views::drop(index * strides[1]) | std::views::stride(strides[0]) | std::views::take(shape[0]);
+            return data | std::views::drop(index * strides[1]) | std::views::stride(strides[0]) |
+                   std::views::take(shape[0]);
         }
-        return data | std::views::drop(index * strides[0]) | std::views::stride(strides[1]) | std::views::take(shape[1]);
+        return data | std::views::drop(index * strides[0]) | std::views::stride(strides[1]) |
+               std::views::take(shape[1]);
     }
 
     auto slice(size_t axis, size_t index) const {
         if (axis == 0) {
             // column slice
-            return data | std::views::drop(index * strides[1]) | std::views::stride(strides[0]) | std::views::take(shape[0]);
+            return data | std::views::drop(index * strides[1]) | std::views::stride(strides[0]) |
+                   std::views::take(shape[0]);
         }
         // row slice
-        return data | std::views::drop(index * strides[0]) | std::views::stride(strides[1]) | std::views::take(shape[1]);
+        return data | std::views::drop(index * strides[0]) | std::views::stride(strides[1]) |
+               std::views::take(shape[1]);
     }
 
     auto slices(size_t outer_axis, size_t inner_axis) {
@@ -190,9 +202,7 @@ template <typename T> struct MatrixStorage {
     /**
      * @brief returns an iterator that ranges from 0 to shape[axis], increasing by 1
      */
-    auto axis_iota(size_t axis) const {
-        return std::views::iota(static_cast<size_t>(0), shape[axis]);
-    }
+    auto axis_iota(size_t axis) const { return std::views::iota(static_cast<size_t>(0), shape[axis]); }
 
     MatrixStorage &operator=(const value_type val) {
         fill_value(*this, val);
@@ -370,7 +380,8 @@ template <typename T> struct MatrixStorage {
 
     const value_type &operator[](const shape_type &idx) const { return operator[](offset(idx)); }
 
-    template <typename U> MatrixStorage operator[](MatrixStorage<U> &idx) {
+    template <typename U>
+    MatrixStorage operator[](MatrixStorage<U> &idx) {
         MatrixStorage out({idx.shape[0], 1});
         select_rows_and_cols(out, *this, idx);
         return out;
@@ -395,7 +406,8 @@ template <typename T> struct MatrixStorage {
  * @param variance The variance of the normal distribution. Default value is
  *                 1.0.
  */
-template <typename T> void fill_randn(MatrixStorage<T> &mat, std::mt19937 &gen, T mean = 0.0, T variance = 1.0) {
+template <typename T>
+void fill_randn(MatrixStorage<T> &mat, std::mt19937 &gen, T mean = 0.0, T variance = 1.0) {
     std::normal_distribution<T> dist(mean, std::sqrt(variance));
     for (auto row_slice : mat.slices(0, 0)) {
         for (auto &elem : row_slice) {
@@ -404,7 +416,8 @@ template <typename T> void fill_randn(MatrixStorage<T> &mat, std::mt19937 &gen, 
     }
 }
 
-template <typename T> void fill_randn(MatrixStorage<T> &mat, T mean = 0.0, T variance = 1.0) {
+template <typename T>
+void fill_randn(MatrixStorage<T> &mat, T mean = 0.0, T variance = 1.0) {
     auto gen = generator();
     return fill_randn(mat, gen, mean, variance);
 }
@@ -420,11 +433,13 @@ void fill_randint(MatrixStorage<T> &mat, T low, T high, std::mt19937 &gen) {
     }
 }
 
-template <typename T> void fill_value(MatrixStorage<T> &mat, const T &v) {
+template <typename T>
+void fill_value(MatrixStorage<T> &mat, const T &v) {
     std::fill(std::begin(mat.data), std::end(mat.data), v);
 }
 
-template <typename T> void broadcast(MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void broadcast(MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     auto throw_incompatible_lhs_rhs = [&]() {
         std::stringstream ss;
         ss << "Cannot broadcast rhs.shape=" << rhs.shape << " into lhs.shape=" << lhs.shape;
@@ -474,7 +489,8 @@ template <typename T> void broadcast(MatrixStorage<T> &lhs, const MatrixStorage<
  * @return A matrix (vector of vectors of floats) with dimensions (`xs.size()` x `num_classes`),
  *         where each row contains a one-hot encoding of the corresponding element in `xs`.
  */
-template <typename T, typename U> void one_hot(MatrixStorage<T> &out, const std::vector<U> &xs) {
+template <typename T, typename U>
+void one_hot(MatrixStorage<T> &out, const std::vector<U> &xs) {
     fill_value(out, static_cast<T>(0));
     for (size_t r = 0; r < xs.size(); r++) {
         const size_t c = static_cast<size_t>(xs[r]);
@@ -495,7 +511,8 @@ template <typename T, typename U> void one_hot(MatrixStorage<T> &out, const std:
  *         matrix will have dimensions (n x m), where `m` and `n` are the
  *         number of rows and columns of this matrix, respectively.
  */
-template <typename T> void transpose(MatrixStorage<T> &out, const MatrixStorage<T> &in) {
+template <typename T>
+void transpose(MatrixStorage<T> &out, const MatrixStorage<T> &in) {
     const shape_type expected_shape = {in.shape[1], in.shape[0]};
     if (out.shape != expected_shape) {
         std::stringstream ss;
@@ -646,37 +663,45 @@ void eltwise_binary_func(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, con
  *         `rhs`. The result will have shape (m x n) where `m` is the number
  *         of rows and `n` is the number of columns
  */
-template <typename T> void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     eltwise_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a + b; });
 }
 
-template <typename T> void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
+template <typename T>
+void add(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
     eltwise_unary_func(out, lhs, [&rhs](const T &a) { return a + rhs; });
 }
 
-template <typename T> void add(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void add(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
     eltwise_unary_func(out, rhs, [&lhs](const T &a) { return lhs + a; });
 }
 
-template <typename T> MatrixStorage<T> operator+(const T &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+MatrixStorage<T> operator+(const T &rhs, const MatrixStorage<T> &lhs) {
     MatrixStorage<T> out(lhs.shape);
     add(out, rhs, lhs);
     return out;
 }
 
-template <typename T> void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     eltwise_binary_func(out, lhs, rhs, [](const T &a, const T &b) { return a - b; });
 }
 
-template <typename T> void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
+template <typename T>
+void subtract(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
     eltwise_unary_func(out, lhs, [&rhs](const T &a) { return a - rhs; });
 }
 
-template <typename T> void subtract(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void subtract(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
     eltwise_unary_func(out, rhs, [&lhs](const T &a) { return lhs - a; });
 }
 
-template <typename T> MatrixStorage<T> operator-(const T &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+MatrixStorage<T> operator-(const T &rhs, const MatrixStorage<T> &lhs) {
     MatrixStorage<T> out(lhs.shape);
     subtract(out, rhs, lhs);
     return out;
@@ -706,19 +731,23 @@ template <typename T> MatrixStorage<T> operator-(const T &rhs, const MatrixStora
  *         and `rhs`. The result will have shape (m x n) where `m` is the
  *         number of rows and `n` is the number of columns.
  */
-template <typename T> void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
     eltwise_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a * b; });
 }
 
-template <typename T> void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
+template <typename T>
+void multiply(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
     eltwise_unary_func(out, lhs, [&rhs](const T &a) { return a * rhs; });
 }
 
-template <typename T> void multiply(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void multiply(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
     eltwise_unary_func(out, rhs, [&lhs](const T &a) { return lhs * a; });
 }
 
-template <typename T> MatrixStorage<T> operator*(const T &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+MatrixStorage<T> operator*(const T &rhs, const MatrixStorage<T> &lhs) {
     MatrixStorage<T> out(lhs.shape);
     multiply(out, rhs, lhs);
     return out;
@@ -803,7 +832,8 @@ struct BroadcastOffset {
  * @param dz The gradient of the output
  * @param sign 1 if the operand is added, -1 if it is subtracted
  */
-template <typename T> void add_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dz, const T sign = 1) {
+template <typename T>
+void add_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> &dz, const T sign = 1) {
     const BroadcastOffset x_offset(dx.shape, dz.shape);
 
     for (size_t r = 0; r < dz.shape[0]; r++) {
@@ -817,7 +847,8 @@ template <typename T> void add_bwd(MatrixStorage<T> &dx, const MatrixStorage<T> 
  * @brief Backward pass for z = x * y. Either operand may be broadcast.
  */
 template <typename T>
-void multiply_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y, const MatrixStorage<T> &dz) {
+void multiply_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y,
+                  const MatrixStorage<T> &dz) {
     const BroadcastOffset x_offset(x.shape, dz.shape);
     const BroadcastOffset y_offset(y.shape, dz.shape);
 
@@ -832,19 +863,23 @@ void multiply_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorag
     }
 }
 
-template <typename T> void divide(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+void divide(MatrixStorage<T> &out, const MatrixStorage<T> &rhs, const MatrixStorage<T> &lhs) {
     eltwise_binary_func(out, rhs, lhs, [](const T &a, const T &b) { return a / b; });
 }
 
-template <typename T> void divide(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
+template <typename T>
+void divide(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const T &rhs) {
     eltwise_unary_func(out, lhs, [&rhs](const T &a) { return a / rhs; });
 }
 
-template <typename T> void divide(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void divide(MatrixStorage<T> &out, const T &lhs, const MatrixStorage<T> &rhs) {
     eltwise_unary_func(out, rhs, [&lhs](const T &a) { return lhs / a; });
 }
 
-template <typename T> MatrixStorage<T> operator/(const T &rhs, const MatrixStorage<T> &lhs) {
+template <typename T>
+MatrixStorage<T> operator/(const T &rhs, const MatrixStorage<T> &lhs) {
     MatrixStorage<T> out(lhs.shape);
     divide(out, rhs, lhs);
     return out;
@@ -854,7 +889,8 @@ template <typename T> MatrixStorage<T> operator/(const T &rhs, const MatrixStora
  * @brief Backward pass for z = x / y. Either operand may be broadcast.
  */
 template <typename T>
-void divide_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y, const MatrixStorage<T> &dz) {
+void divide_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<T> &x, const MatrixStorage<T> &y,
+                const MatrixStorage<T> &dz) {
     const BroadcastOffset x_offset(x.shape, dz.shape);
     const BroadcastOffset y_offset(y.shape, dz.shape);
 
@@ -894,7 +930,8 @@ void divide_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dy, const MatrixStorage<
  *
  * @throws std::invalid_argument if the number of columns in `lhs` does not match the number of rows in `rhs`.
  */
-template <typename T> void matmul_ref(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void matmul_ref(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     const size_t lhs_rows = lhs.shape[0];
     const size_t lhs_cols = lhs.shape[1];
     const size_t rhs_rows = rhs.shape[0];
@@ -953,7 +990,8 @@ void gemm(const enum CBLAS_TRANSPOSE trans_a, const enum CBLAS_TRANSPOSE trans_b
     }
 }
 
-template <typename T> void matmul(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
+template <typename T>
+void matmul(MatrixStorage<T> &out, const MatrixStorage<T> &lhs, const MatrixStorage<T> &rhs) {
     const size_t lhs_rows = lhs.shape[0];
     const size_t lhs_cols = lhs.shape[1];
     const size_t rhs_rows = rhs.shape[0];
@@ -982,7 +1020,8 @@ template <typename T> void matmul(MatrixStorage<T> &out, const MatrixStorage<T> 
     gemm(CblasNoTrans, CblasNoTrans, out, lhs, rhs, static_cast<T>(1), static_cast<T>(0));
 }
 
-template <typename T> void log(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
+template <typename T>
+void log(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
     eltwise_unary_func(y, x, [](const T &x_i) { return std::log(x_i); });
 }
 
@@ -994,7 +1033,8 @@ void log_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &x, const MatrixStorag
     }
 }
 
-template <typename T> void tanh(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
+template <typename T>
+void tanh(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
     return eltwise_unary_func(y, x, [](const T &x_i) { return std::tanh(x_i); });
 }
 
@@ -1005,7 +1045,8 @@ void tanh_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &y, const MatrixStora
     }
 }
 
-template <typename T> void exp(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
+template <typename T>
+void exp(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
     return eltwise_unary_func(y, x, [](const T &x_i) { return std::exp(x_i); });
 }
 
@@ -1023,7 +1064,8 @@ void exp_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &y, const MatrixStorag
  * @param x The input matrix
  * @param p The exponent
  */
-template <typename T> void pow(MatrixStorage<T> &y, const MatrixStorage<T> &x, const T &p) {
+template <typename T>
+void pow(MatrixStorage<T> &y, const MatrixStorage<T> &x, const T &p) {
     eltwise_unary_func(y, x, [&p](const T &x_i) { return std::pow(x_i, p); });
 }
 
@@ -1045,7 +1087,8 @@ void pow_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &x, const T &p, const 
     }
 }
 
-template <typename T> void sum(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
+template <typename T>
+void sum(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
     if (axis > 1) {
         std::stringstream ss;
         ss << "Unknown axis=" << axis;
@@ -1071,7 +1114,8 @@ template <typename T> void sum(MatrixStorage<T> &out, const MatrixStorage<T> &in
     }
 }
 
-template <typename T> void sum_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy) {
+template <typename T>
+void sum_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy) {
     // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=1746
     // lhs->grad += ones_like(lhs->data) * out->grad
     MatrixStorage<T> tmp(dw.shape, 1);
@@ -1079,13 +1123,15 @@ template <typename T> void sum_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> 
     add(dw, dw, tmp);
 }
 
-template <typename T> void mean(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
+template <typename T>
+void mean(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
     const T divisor = static_cast<T>(1) / static_cast<T>(in.shape[axis]);
     sum(out, in, axis);
     multiply(out, out, divisor);
 }
 
-template <typename T> void mean_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const size_t axis) {
+template <typename T>
+void mean_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const size_t axis) {
     // https://youtu.be/q8SA3rM6ckI?list=PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ&t=884
     const T divisor = static_cast<T>(1) / static_cast<T>(dw.shape[axis]);
     MatrixStorage<T> tmp(dy.shape);
@@ -1093,7 +1139,8 @@ template <typename T> void mean_bwd(MatrixStorage<T> &dw, const MatrixStorage<T>
     add(dw, dw, tmp);
 }
 
-template <typename T> void stddev(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
+template <typename T>
+void stddev(MatrixStorage<T> &out, const MatrixStorage<T> &in, const size_t axis) {
     const size_t off_axis = axis == 0 ? 1 : 0;
     shape_type expected_shape = in.shape;
     expected_shape[axis] = 1;
@@ -1174,7 +1221,8 @@ void stddev_bwd(MatrixStorage<T> &lhs_grad, const MatrixStorage<T> &lhs_data, co
     }
 }
 
-template <typename T> void max(MatrixStorage<T> &out, std::vector<size_t> &indices, const MatrixStorage<T> &in, const size_t axis) {
+template <typename T>
+void max(MatrixStorage<T> &out, std::vector<size_t> &indices, const MatrixStorage<T> &in, const size_t axis) {
     if (axis > 1) {
         std::stringstream ss;
         ss << "Unknown axis=" << axis;
@@ -1216,7 +1264,8 @@ void max_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const std::vector
     }
 }
 
-template <typename T> void sqrt(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
+template <typename T>
+void sqrt(MatrixStorage<T> &y, const MatrixStorage<T> &x) {
     eltwise_unary_func(y, x, [](const T &x_i) { return std::sqrt(x_i); });
 }
 
@@ -1247,8 +1296,7 @@ void select_rows_and_cols(MatrixStorage<T> &lhs, MatrixStorage<T> &rhs, const Ma
 }
 
 template <typename T, typename U>
-void select_rows_and_cols_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy,
-                              const MatrixStorage<U> &idx) {
+void select_rows_and_cols_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const MatrixStorage<U> &idx) {
     const size_t rows = idx.shape[0];
     for (size_t i = 0; i < rows; i++) {
         const size_t r = idx[{i, 0}];
@@ -1526,7 +1574,7 @@ void batchnorm_1d_bwd(MatrixStorage<T> &dx, MatrixStorage<T> &dgamma, MatrixStor
 }
 
 template <typename T>
-void softmax(MatrixStorage<T>& probs, const MatrixStorage<T>& logits, const size_t axis) {
+void softmax(MatrixStorage<T> &probs, const MatrixStorage<T> &logits, const size_t axis) {
     // counts = (logits - logits.max(axis)).exp()
     // counts_sum = counts.sum(axis)
     // probs = counts / counts_sum
@@ -1572,7 +1620,8 @@ void negative_log_likelihood(MatrixStorage<T> &loss, const MatrixStorage<T> &pro
 }
 
 template <typename T, typename U>
-void cross_entropy_loss(MatrixStorage<T> &loss, const MatrixStorage<T> &logits, const MatrixStorage<U> &labels, const size_t axis) {
+void cross_entropy_loss(MatrixStorage<T> &loss, const MatrixStorage<T> &logits, const MatrixStorage<U> &labels,
+                        const size_t axis) {
     MatrixStorage<T> probs(logits.shape);
     softmax(probs, logits, axis);
     negative_log_likelihood(loss, probs, labels);
@@ -1611,7 +1660,8 @@ void cross_entropy_loss_bwd(MatrixStorage<T> &dlogits, const MatrixStorage<T> &d
     }
 }
 
-template <typename T> std::ostream &operator<<(std::ostream &out, const MatrixStorage<T> &mat) {
+template <typename T>
+std::ostream &operator<<(std::ostream &out, const MatrixStorage<T> &mat) {
     for (size_t r = 0; r < mat.shape[0]; r++) {
         for (size_t c = 0; c < mat.shape[1]; c++) {
             out << mat[{r, c}] << " ";
@@ -1623,7 +1673,8 @@ template <typename T> std::ostream &operator<<(std::ostream &out, const MatrixSt
     return out;
 }
 
-template <typename T> std::tuple<bool, std::string> is_close(const MatrixStorage<T> &a, const MatrixStorage<T> &b) {
+template <typename T>
+std::tuple<bool, std::string> is_close(const MatrixStorage<T> &a, const MatrixStorage<T> &b) {
     if (a.shape != b.shape) {
         std::stringstream ss;
         ss << "a.shape (" << a.shape << ") != b.shape (" << b.shape << ")";

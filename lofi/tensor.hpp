@@ -5,7 +5,8 @@
 #include <lofi/layout.hpp>
 #include <lofi/util.hpp>
 
-template <typename T> class Tensor {
+template <typename T>
+class Tensor {
     Layout layout_;
     std::shared_ptr<T[]> data_;
     size_t data_size_ = 0;
@@ -78,9 +79,7 @@ template <typename T> class Tensor {
 
     auto broadcast(const extent_type &extents) const { return with_layout(layout_.broadcast(extents)); }
 
-    auto slice(const Dims<std::tuple<size_t, size_t>> &params) const {
-        return with_layout(layout_.slice(params));
-    }
+    auto slice(const Dims<std::tuple<size_t, size_t>> &params) const { return with_layout(layout_.slice(params)); }
 
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
         if (axis >= rank()) {
@@ -91,12 +90,10 @@ template <typename T> class Tensor {
 
         // Capture a copy, because this tensor may be gone when the slices are used
         return layout_.slices(axis, keepdim) |
-            transform([tensor = *this](const Layout &layout) { return tensor.with_layout(layout); });
+               transform([tensor = *this](const Layout &layout) { return tensor.with_layout(layout); });
     }
 
-    auto slices(KeepDim keepdim = KeepDim::False) const {
-        return slices(0u, keepdim);
-    }
+    auto slices(KeepDim keepdim = KeepDim::False) const { return slices(0u, keepdim); }
 
     auto view(const extent_type &extents) const { return with_layout(layout_.view(extents)); }
 
@@ -149,10 +146,16 @@ template <typename T> class Tensor {
     /**
      * @brief One element, for example at(row, col). Always checked.
      */
-    template <std::integral... Idx> const T &at(const Idx... idx) const { return data_[layout_.at(idx...)]; }
-    template <std::integral... Idx> T &at(const Idx... idx) { return data_[layout_.at(idx...)]; }
+    template <std::integral... Idx>
+    const T &at(const Idx... idx) const {
+        return data_[layout_.at(idx...)];
+    }
+    template <std::integral... Idx>
+    T &at(const Idx... idx) {
+        return data_[layout_.at(idx...)];
+    }
 
-    const T& item() const {
+    const T &item() const {
         if (size() != 1) {
             throw std::runtime_error("item() requires a single element tensor");
         }
@@ -160,17 +163,17 @@ template <typename T> class Tensor {
         return data_[layout().item()];
     }
 
-    T& item() {
+    T &item() {
         if (size() != 1) {
             throw std::runtime_error("item() requires a single element tensor");
         }
 
         return data_[layout().item()];
     }
-
 };
 
-template <typename T> void print(std::ostream &os, const Tensor<T> &t, const size_t indent) {
+template <typename T>
+void print(std::ostream &os, const Tensor<T> &t, const size_t indent) {
     const size_t n = t.extents(0);
 
     os << "[";
@@ -200,27 +203,32 @@ template <typename T> void print(std::ostream &os, const Tensor<T> &t, const siz
     }
 }
 
-template <typename T> std::ostream &operator<<(std::ostream &os, Tensor<T> &t) {
+template <typename T>
+std::ostream &operator<<(std::ostream &os, Tensor<T> &t) {
     print(os, t, 0);
     return os;
 }
 
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &x, Func func) {
+template <typename T, typename Func>
+void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &x, Func func) {
     const auto x_bcast = x.broadcast(z.extents());
     for (auto [z_i, x_i] : zip(z, x_bcast)) {
         z_i = func(x_i);
     }
 }
 
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &x, Func func) {
+template <typename T, typename Func>
+void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &x, Func func) {
     eltwise_unary_func(z, x, func);
 }
 
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &&x, Func func) {
+template <typename T, typename Func>
+void eltwise_unary_func(Tensor<T> &z, const Tensor<T> &&x, Func func) {
     eltwise_unary_func(z, x, func);
 }
 
-template <typename T, typename Func> void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &&x, Func func) {
+template <typename T, typename Func>
+void eltwise_unary_func(Tensor<T> &&z, const Tensor<T> &&x, Func func) {
     eltwise_unary_func(z, x, func);
 }
 
@@ -272,67 +280,118 @@ void eltwise_binary_func(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &&y
     eltwise_binary_func(z, x, y, func);
 }
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i + y_i; });
 }
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &&x, const Tensor<T> &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &x, const Tensor<T> &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &&x, const Tensor<T> &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const T &y) {
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &x, const T &y) {
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i + y; });
 }
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const T &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &x, const T &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const T &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &&x, const T &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &x, const T &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &x, const T &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const T &y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &&x, const T &y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &z, const Tensor<T> &&x, const T &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &z, const Tensor<T> &&x, const T &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &x, const T &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &x, const T &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void add(Tensor<T> &&z, const Tensor<T> &&x, const T &&y) { add(z, x, y); }
+template <typename T>
+void add(Tensor<T> &&z, const Tensor<T> &&x, const T &&y) {
+    add(z, x, y);
+}
 
-template <typename T> void subtract(Tensor<T> &z, const Tensor<T> &x, const T &y) {
+template <typename T>
+void subtract(Tensor<T> &z, const Tensor<T> &x, const T &y) {
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i - y; });
 }
 
-template <typename T> void subtract(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
+template <typename T>
+void subtract(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i - y_i; });
 }
 
-template <typename T> void multiply(Tensor<T> &z, const Tensor<T> &x, const T &y) {
+template <typename T>
+void multiply(Tensor<T> &z, const Tensor<T> &x, const T &y) {
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i * y; });
 }
 
-template <typename T> void multiply(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
+template <typename T>
+void multiply(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i * y_i; });
 }
 
-template <typename T> void divide(Tensor<T> &z, const Tensor<T> &x, const T &y) {
+template <typename T>
+void divide(Tensor<T> &z, const Tensor<T> &x, const T &y) {
     eltwise_unary_func(z, x, [&y](const T &x_i) { return x_i / y; });
 }
 
-template <typename T> void divide(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
+template <typename T>
+void divide(Tensor<T> &z, const Tensor<T> &x, const Tensor<T> &y) {
     eltwise_binary_func(z, x, y, [](const T &x_i, const T &y_i) { return x_i / y_i; });
 }
 
-template <typename T> std::tuple<bool, std::string> is_close(const Tensor<T> &a, const Tensor<T> &b) {
+template <typename T>
+std::tuple<bool, std::string> is_close(const Tensor<T> &a, const Tensor<T> &b) {
     if (a.extents() != b.extents()) {
         std::stringstream ss;
         ss << "a.extents (" << a.extents() << ") != b.extents (" << b.extents() << ")";

@@ -21,7 +21,8 @@ int report_results(const std::string &name) {
     return num_failed == 0 ? 0 : 1;
 }
 
-template <typename T> void is_equal_helper(const T &a, const T &b, const char *file, const int line) {
+template <typename T>
+void is_equal_helper(const T &a, const T &b, const char *file, const int line) {
     if (a != b) {
         std::cerr << "[FAIL] (" << file << ":" << line << "): " << a << " != " << b << std::endl;
         num_failed++;
@@ -61,8 +62,8 @@ void is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *f
     num_tests++;
 
     if (std::ranges::size(iterable0) != std::ranges::size(iterable1)) {
-        std::cerr << "[FAIL] (" << file << ":" << line << "): size mismatch: " << std::ranges::size(iterable0) << " != "
-                  << std::ranges::size(iterable1) << std::endl;
+        std::cerr << "[FAIL] (" << file << ":" << line << "): size mismatch: " << std::ranges::size(iterable0)
+                  << " != " << std::ranges::size(iterable1) << std::endl;
         num_failed++;
         return;
     }
@@ -77,7 +78,8 @@ void is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *f
     num_passed++;
 }
 
-template <typename T> void not_equal_helper(const T &a, const T &b, const char *file, const int line) {
+template <typename T>
+void not_equal_helper(const T &a, const T &b, const char *file, const int line) {
     if (a == b) {
         std::cerr << "[FAIL] (" << file << ":" << line << "): " << a << " == " << b << std::endl;
         num_failed++;
@@ -173,8 +175,8 @@ void is_close_helper(const Tensor<T> &a, const Tensor<T> &b, const char *file, c
 template <typename T>
 void in_range_helper(T k, const T &v, const T &min_val, const T &max_val, const char *file, const int line) {
     if (v < min_val || v > max_val) {
-        std::cerr << "[FAIL] (" << file << ":" << line << "): value " << k << ", " << v << " not in range [" << min_val << "," << max_val
-                  << "]" << std::endl;
+        std::cerr << "[FAIL] (" << file << ":" << line << "): value " << k << ", " << v << " not in range [" << min_val
+                  << "," << max_val << "]" << std::endl;
         num_failed++;
     } else {
         num_passed++;
@@ -198,7 +200,8 @@ void in_range_helper(T k, const T &v, const T &min_val, const T &max_val, const 
     num_tests++;
 
 // Fill a matrix with some values, must be deterministic between platforms
-template <typename T> void fill_mat(MatrixStorage<T> &mat, const T offset = static_cast<T>(0)) {
+template <typename T>
+void fill_mat(MatrixStorage<T> &mat, const T offset = static_cast<T>(0)) {
     T val(offset);
     for (size_t r = 0; r < mat.shape[0]; r++) {
         for (size_t c = 0; c < mat.shape[1]; c++) {
