@@ -347,6 +347,24 @@ void test_slices() {
         is_equal(a_outer.extents(), std::vector<size_t>({1, 1, 1}));
         is_equal(a_outer.strides(), std::vector<ssize_t>({1, 0, 0}));
     }
+
+    // The columns of a 2 x 3 layout
+    const Layout b({2, 3});
+    size_t num_cols = 0;
+    for (const auto col : b.slices(1)) {
+        is_equal(col, std::vector<size_t>({num_cols, num_cols + 3}));
+        ++num_cols;
+    }
+    is_equal(num_cols, 3);
+
+    // The last axis of a 2 x 3 x 4 layout
+    const Layout c({2, 3, 4});
+    for (auto [i, c_i] : zip(iota(0u, c.extents(2)), c.slices(2, KeepDim::True))) {
+        is_equal(c_i.extents(), std::vector<size_t>({2, 3, 1}));
+        is_equal(c_i, std::vector<size_t>({i, i + 4, i + 8, i + 12, i + 16, i + 20}));
+    }
+
+    throws_exception(std::invalid_argument, c.slices(3));
 }
 
 void test_broadcast() {

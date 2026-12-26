@@ -203,6 +203,9 @@ class Layout {
         return Layout(new_extents, new_strides, new_offset, new_size, mod());
     }
 
+    /**
+     * @brief A layout for each index of an axis, for example each row (axis 0) or column (axis 1)
+     */
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
         if (axis >= rank()) {
             std::stringstream ss;
@@ -214,9 +217,15 @@ class Layout {
 
         return iota(static_cast<size_t>(0), extents(axis)) |
             transform([axis, layout, keepdim](size_t i) {
-                auto new_layout = layout.slice({{i, i + 1}});
+                Dims<std::tuple<size_t, size_t>> params;
+                for (size_t j = 0; j < axis; ++j) {
+                    params.push_back({0, layout.extents(j)});
+                }
+                params.push_back({i, i + 1});
+
+                auto new_layout = layout.slice(params);
                 if (keepdim == KeepDim::False) {
-                    return new_layout.squeeze({0});
+                    return new_layout.squeeze({axis});
                 }
                 return new_layout;
             });
