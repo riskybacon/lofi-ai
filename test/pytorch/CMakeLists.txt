@@ -41,3 +41,14 @@ add_test(NAME test_pytorch_equivalence_bn
     COMMAND test_pytorch_equivalence_bn ${CMAKE_BINARY_DIR}/test/pytorch/data
 )
 set_tests_properties(test_pytorch_equivalence_bn PROPERTIES FIXTURES_REQUIRED test_pytorch_equivalence_bn_executable)
+
+# These need PyTorch. Skip them with `ctest -LE pytorch`.
+set_tests_properties(
+    make_pytorch_fixtures
+    build_test_pytorch_equivalence
+    test_pytorch_equivalence
+    make_pytorch_fixtures_bn
+    build_test_pytorch_equivalence_bn
+    test_pytorch_equivalence_bn
+    PROPERTIES LABELS pytorch
+)

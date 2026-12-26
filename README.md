@@ -60,18 +60,15 @@ cd examples
 ./mlp
 ```
 
-4. Test
+4. Test, from the `build` directory
 ```bash
-cd test
-./test_storage
-./test_context
-./test_engine
+ctest -LE pytorch --output-on-failure
 ```
 
-If you have PyTorch installed, check for exact equivalence with
+If you have PyTorch installed, also check for exact equivalence with
 
-``bash
-ctest
+```bash
+ctest -L pytorch --output-on-failure
 ```
 
 See MACOS.md for MacOS specific instructions.

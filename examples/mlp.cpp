@@ -110,6 +110,9 @@ template <typename T> struct Model {
         T tanh_gain = static_cast<T>(5) / static_cast<T>(3);
         T W1_scale = tanh_gain / static_cast<T>(sqrt(context_size * embedding_dim));
         T W2_scale = tanh_gain / static_cast<T>(sqrt(hidden));
+
+        // Scaling the initial values is not part of the model, so keep it out of the graph
+        no_grad ng_;
         C = Matrix<T>::randn({num_tokens, embedding_dim}, g);
         W1 = Matrix<T>::randn({context_size * C.shape()[1], hidden}, g) * W1_scale;
         b1 = Matrix<T>::randn({1, hidden}, g) * 0.01;

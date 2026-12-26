@@ -66,6 +66,5 @@ void test_multinomial() {
 int main(int argc, char **argv) {
     test1<float>();
     test_multinomial<float>();
-    std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
-    return 0;
+    return report_results(argv[0]);
 }

@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <ranges>
+#include <string_view>
 
 #include <lofi/engine.hpp>
 #include <lofi/storage.hpp>
@@ -11,6 +12,14 @@
 size_t num_tests = 0;
 size_t num_passed = 0;
 size_t num_failed = 0;
+
+/**
+ * @brief Print the totals and return the exit code for main(): 0 if every test passed, otherwise 1
+ */
+int report_results(const std::string &name) {
+    std::cout << name << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
+    return num_failed == 0 ? 0 : 1;
+}
 
 template <typename T> void is_equal_helper(const T &a, const T &b, const char *file, const int line) {
     if (a != b) {
@@ -42,9 +51,12 @@ void is_equal_helper(const size_t &a, const size_t &b, const char *file, const i
     num_tests++;
 }
 
+// Strings are also ranges of arithmetic values, but must not be compared here: a string literal
+// includes its null terminator, so std::string("+") and "+" would have different sizes.
 template <typename Iterable0, typename Iterable1>
     requires std::ranges::range<Iterable0> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable0>> &&
-             std::ranges::range<Iterable1> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable1>>
+             std::ranges::range<Iterable1> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable1>> &&
+             (!std::convertible_to<Iterable0, std::string_view>) && (!std::convertible_to<Iterable1, std::string_view>)
 void is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *file, const int line) {
     num_tests++;
 

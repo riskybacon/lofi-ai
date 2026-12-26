@@ -82,24 +82,15 @@ template <typename T> void test_subtract() {
     subtract(out, lhs, rhs);
     backward(out);
 
-    // Use existing add functionality to valid forward and backward for subtraction
-    auto lhs_add = make_context_ptr<T>(shape);
-    auto rhs_add = make_context_ptr<T>(shape);
-    auto out_add = make_context_ptr<T>(shape);
-
-    lhs_add->data = val0;
-    rhs_add->data = -val1;
-
-    out_add->grad = 1;
-    lhs_add->grad = 1;
-    rhs_add->grad = 1;
-
-    add(out_add, lhs_add, rhs_add);
-    backward(out_add);
-
     is_close(out->data, expected->data);
-    is_close(lhs->grad, lhs_add->grad);
-    is_close(rhs->grad, rhs_add->grad);
+
+    // out = lhs - rhs, so d(out)/d(lhs) = 1 and d(out)/d(rhs) = -1. Both
+    // accumulate into gradients that started at 1.
+    MatrixStorage<T> expected_grad(shape);
+    expected_grad = 2;
+    is_close(lhs->grad, expected_grad);
+    expected_grad = 0;
+    is_close(rhs->grad, expected_grad);
 }
 
 template <typename T> void test_add_bcast_0() {
@@ -239,9 +230,21 @@ template <typename T> void test_divide() {
     multiply(out_mul, lhs_mul, rhs_mul);
     backward(out_mul, false);
 
-    is_close(lhs->grad, lhs_mul->grad);
-    is_close(rhs->grad, rhs_mul->grad);
     is_close(out->data, out_mul->data);
+    is_close(lhs->grad, lhs_mul->grad);
+
+    // rhs_mul holds 1 / rhs, so its gradient is not the gradient of rhs. For
+    // out = lhs / rhs, d(out)/d(rhs) = -lhs / rhs^2, accumulated into a
+    // gradient that started at 1.
+    MatrixStorage<float> expected_rhs_grad(shape);
+    for (size_t r = 0; r < shape[0]; r++) {
+        for (size_t c = 0; c < shape[1]; c++) {
+            const float l = lhs->data[{r, c}];
+            const float d = rhs->data[{r, c}];
+            expected_rhs_grad[{r, c}] = 1 - l / (d * d);
+        }
+    }
+    is_close(rhs->grad, expected_rhs_grad);
 }
 
 template <typename T> void test_matmul() {
@@ -346,6 +349,69 @@ template <typename T> void test_select_rows_and_cols() {
     is_close(rhs->grad, expected_grad);
 }
 
+/**
+ * @brief A node used by paths of different lengths must collect every gradient before it runs
+ */
+template <typename T> void test_backward_unequal_paths() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto h2 = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    // out = h + 2h, h = x * x, so d(out)/d(x) = 6x
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(h2, h, static_cast<T>(2));
+    add(out, h, h2);
+    backward(out);
+
+    MatrixStorage<T> expected_grad(shape, 18);
+    is_close(x->grad, expected_grad);
+}
+
+/**
+ * @brief Using a node for something outside of the loss must not change its gradient
+ */
+template <typename T> void test_backward_unused_branch() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto metric = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    // out = 2h, h = x * x, so d(out)/d(x) = 4x
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(metric, h, static_cast<T>(5));
+    multiply(out, h, static_cast<T>(2));
+    backward(out);
+
+    MatrixStorage<T> expected_grad(shape, 12);
+    is_close(x->grad, expected_grad);
+}
+
+/**
+ * @brief A graph can be traversed more than once
+ */
+template <typename T> void test_backward_twice() {
+    const shape_type shape = {2, 3};
+    auto x = make_context_ptr<T>(shape);
+    auto h = make_context_ptr<T>(shape);
+    auto out = make_context_ptr<T>(shape);
+
+    x->data = 3;
+    multiply(h, x, x);
+    multiply(out, h, static_cast<T>(2));
+
+    MatrixStorage<T> expected_grad(shape, 12);
+    for (size_t i = 0; i < 2; i++) {
+        zero_grad(out);
+        backward(out);
+        is_close(x->grad, expected_grad);
+    }
+}
+
 int main(int argc, char **argv) {
     test_constructor<float>();
     test_assign<float>();
@@ -354,12 +420,14 @@ int main(int argc, char **argv) {
     test_add_bcast_0<float>();
     test_add_bcast_1<float>();
     test_multiply<float>();
-    test_divide<float>();  // failing, need to revisit
+    test_divide<float>();
     test_matmul<float>();
     test_mean<float>(0);
     test_mean<float>(1);
     test_select_rows_and_cols<float>();
+    test_backward_unequal_paths<float>();
+    test_backward_unused_branch<float>();
+    test_backward_twice<float>();
 
-    std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
-    return 0;
+    return report_results(argv[0]);
 }
