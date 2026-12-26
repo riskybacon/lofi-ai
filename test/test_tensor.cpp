@@ -165,6 +165,5 @@ int main(int argc, char **argv) {
     test_divide_scalar<float>();
     test_add_tensor<float>();
 
-    std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
-    return 0;
+    return report_results(argv[0]);
 }

@@ -422,6 +422,5 @@ int main(int argc, char **argv) {
     test_lambda_slices();
     test_slices();
     test_broadcast();
-    std::cout << argv[0] << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
-    return 0;
+    return report_results(argv[0]);
 }

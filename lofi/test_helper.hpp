@@ -13,6 +13,14 @@ size_t num_tests = 0;
 size_t num_passed = 0;
 size_t num_failed = 0;
 
+/**
+ * @brief Print the totals and return the exit code for main(): 0 if every test passed, otherwise 1
+ */
+int report_results(const std::string &name) {
+    std::cout << name << ": " << num_passed << " passed / " << num_tests << " total" << std::endl;
+    return num_failed == 0 ? 0 : 1;
+}
+
 template <typename T> void is_equal_helper(const T &a, const T &b, const char *file, const int line) {
     if (a != b) {
         std::cerr << "[FAIL] (" << file << ":" << line << "): " << a << " != " << b << std::endl;
