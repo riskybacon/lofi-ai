@@ -561,8 +561,10 @@ void test_squeeze() {
     is_equal(a.squeeze({0, 2}), a.squeeze());
     is_equal(a.squeeze({}), a);
 
-    throws_exception(std::invalid_argument, a.squeeze({1}));
-    throws_exception(std::invalid_argument, a.squeeze({0, 1}));
+    // Dimensions of another size are kept
+    is_equal(a.squeeze({1}), a);
+    is_equal(a.squeeze({0, 1}).extents(), std::vector<size_t>({4, 1, 3}));
+
     throws_exception(std::invalid_argument, a.squeeze({4}));
 }
 

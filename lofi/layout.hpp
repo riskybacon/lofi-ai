@@ -240,7 +240,7 @@ class Layout {
     /**
      * @brief Select a range of each dimension
      *
-     * Unlike in NumPy, a range that ends outside of the layout is an error. It is not shortened.
+     * Unlike in PyTorch, a range that ends outside of the layout is an error. It is not shortened.
      *
      * @param params (start, stop) for each dimension, where stop is not included. Dimensions that
      *               are left out at the end are kept whole.
@@ -362,13 +362,15 @@ class Layout {
     }
 
     /**
-     * @brief Remove the given dimensions, which must have size 1
+     * @brief Remove the given dimensions if they have size 1
+     *
+     * Like in PyTorch, a dimension of another size is kept.
      */
     Layout squeeze(const std::unordered_set<size_t> &axes) const {
         for (const size_t axis : axes) {
-            if (axis >= rank() || extents_[axis] != 1) {
+            if (axis >= rank()) {
                 std::stringstream ss;
-                ss << "cannot squeeze axis " << axis << " of extents `" << extents() << "`, its size must be 1";
+                ss << "cannot squeeze axis " << axis << " of extents `" << extents() << "`";
                 throw std::invalid_argument(ss.str());
             }
         }
@@ -377,7 +379,7 @@ class Layout {
         stride_type sq_strides;
 
         for (size_t axis = 0; axis < rank(); ++axis) {
-            if (axes.contains(axis)) {
+            if (axes.contains(axis) && extents_[axis] == 1) {
                 continue;
             }
 
