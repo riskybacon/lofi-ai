@@ -28,8 +28,8 @@ and elementwise transformations.
 other matrices.
 
 *N-dimensional tensors*: Slice, broadcast, transpose and reshape like in PyTorch,
-without copying. [PYTORCH.md](PYTORCH.md) lists the differences. Autograd doesn't
-use these tensors yet.
+without copying. [PYTORCH.md](PYTORCH.md) lists the differences. These
+tensors have gradients for element-wise math. The layers still use matrices.
 
 *Autograd*: Backward pass differentiation is performed automatically, with the
 computational graph being traversed in a single call.
