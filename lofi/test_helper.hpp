@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <ranges>
+#include <string_view>
 
 #include <lofi/engine.hpp>
 #include <lofi/storage.hpp>
@@ -42,9 +43,12 @@ void is_equal_helper(const size_t &a, const size_t &b, const char *file, const i
     num_tests++;
 }
 
+// Strings are also ranges of arithmetic values, but must not be compared here: a string literal
+// includes its null terminator, so std::string("+") and "+" would have different sizes.
 template <typename Iterable0, typename Iterable1>
     requires std::ranges::range<Iterable0> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable0>> &&
-             std::ranges::range<Iterable1> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable1>>
+             std::ranges::range<Iterable1> && std::is_arithmetic_v<std::ranges::range_value_t<Iterable1>> &&
+             (!std::convertible_to<Iterable0, std::string_view>) && (!std::convertible_to<Iterable1, std::string_view>)
 void is_equal_helper(Iterable0 &&iterable0, Iterable1 &&iterable1, const char *file, const int line) {
     num_tests++;
 

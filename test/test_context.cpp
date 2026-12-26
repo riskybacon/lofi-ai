@@ -82,24 +82,15 @@ template <typename T> void test_subtract() {
     subtract(out, lhs, rhs);
     backward(out);
 
-    // Use existing add functionality to valid forward and backward for subtraction
-    auto lhs_add = make_context_ptr<T>(shape);
-    auto rhs_add = make_context_ptr<T>(shape);
-    auto out_add = make_context_ptr<T>(shape);
-
-    lhs_add->data = val0;
-    rhs_add->data = -val1;
-
-    out_add->grad = 1;
-    lhs_add->grad = 1;
-    rhs_add->grad = 1;
-
-    add(out_add, lhs_add, rhs_add);
-    backward(out_add);
-
     is_close(out->data, expected->data);
-    is_close(lhs->grad, lhs_add->grad);
-    is_close(rhs->grad, rhs_add->grad);
+
+    // out = lhs - rhs, so d(out)/d(lhs) = 1 and d(out)/d(rhs) = -1. Both
+    // accumulate into gradients that started at 1.
+    MatrixStorage<T> expected_grad(shape);
+    expected_grad = 2;
+    is_close(lhs->grad, expected_grad);
+    expected_grad = 0;
+    is_close(rhs->grad, expected_grad);
 }
 
 template <typename T> void test_add_bcast_0() {
@@ -239,9 +230,21 @@ template <typename T> void test_divide() {
     multiply(out_mul, lhs_mul, rhs_mul);
     backward(out_mul, false);
 
-    is_close(lhs->grad, lhs_mul->grad);
-    is_close(rhs->grad, rhs_mul->grad);
     is_close(out->data, out_mul->data);
+    is_close(lhs->grad, lhs_mul->grad);
+
+    // rhs_mul holds 1 / rhs, so its gradient is not the gradient of rhs. For
+    // out = lhs / rhs, d(out)/d(rhs) = -lhs / rhs^2, accumulated into a
+    // gradient that started at 1.
+    MatrixStorage<float> expected_rhs_grad(shape);
+    for (size_t r = 0; r < shape[0]; r++) {
+        for (size_t c = 0; c < shape[1]; c++) {
+            const float l = lhs->data[{r, c}];
+            const float d = rhs->data[{r, c}];
+            expected_rhs_grad[{r, c}] = 1 - l / (d * d);
+        }
+    }
+    is_close(rhs->grad, expected_rhs_grad);
 }
 
 template <typename T> void test_matmul() {
@@ -354,7 +357,7 @@ int main(int argc, char **argv) {
     test_add_bcast_0<float>();
     test_add_bcast_1<float>();
     test_multiply<float>();
-    test_divide<float>();  // failing, need to revisit
+    test_divide<float>();
     test_matmul<float>();
     test_mean<float>(0);
     test_mean<float>(1);

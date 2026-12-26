@@ -153,8 +153,10 @@ template <typename T> void test_matmul() {
     MatrixStorage<float> mat2(shape);
     MatrixStorage<float> expected(shape);
 
+    // Whole numbers, with every sum below 2^24, are exact in a float. The result
+    // then doesn't depend on the order in which BLAS adds the products.
     fill_mat(mat0);
-    fill_mat(mat1, static_cast<T>(3.13159));
+    fill_mat(mat1, static_cast<T>(3));
 
     matmul_ref(expected, mat0, mat1);
     matmul(mat2, mat0, mat1);
