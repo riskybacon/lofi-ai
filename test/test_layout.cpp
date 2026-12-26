@@ -421,6 +421,13 @@ void test_slices() {
     }
 
     throws_exception(std::invalid_argument, c.slices(3));
+
+    // One of the slices
+    is_equal(b.select(1, 2), std::vector<size_t>({2, 5}));
+    is_equal(b.select(0, 1).extents(), std::vector<size_t>({3}));
+    is_equal(b.select(0, 1, KeepDim::True).extents(), std::vector<size_t>({1, 3}));
+    throws_exception(std::invalid_argument, b.select(0, 2));
+    throws_exception(std::invalid_argument, b.select(2, 0));
 }
 
 void test_broadcast() {

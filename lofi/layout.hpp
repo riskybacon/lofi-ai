@@ -197,6 +197,18 @@ class Layout {
         return static_cast<size_t>(last) + 1;
     }
 
+    /**
+     * @brief Whether an element is repeated, because of a broadcast
+     */
+    bool has_repeats() const {
+        for (size_t i = 0; i < rank(); ++i) {
+            if (strides_[i] == 0 && extents_[i] > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const extent_type &extents() const { return extents_; }
     const stride_type &strides() const { return strides_; }
 
@@ -280,6 +292,26 @@ class Layout {
     }
 
     /**
+     * @brief One index of an axis, for example one row (axis 0) or column (axis 1)
+     */
+    Layout select(const size_t axis, const size_t index, KeepDim keepdim = KeepDim::False) const {
+        if (axis >= rank()) {
+            std::stringstream ss;
+            ss << "axis `" << axis << "` out of bounds, rank=" << rank();
+            throw std::invalid_argument(ss.str());
+        }
+
+        Dims<std::tuple<size_t, size_t>> params;
+        for (size_t i = 0; i < axis; ++i) {
+            params.push_back({0, extents(i)});
+        }
+        params.push_back({index, index + 1});
+
+        const Layout out = slice(params);
+        return keepdim == KeepDim::True ? out : out.squeeze({axis});
+    }
+
+    /**
      * @brief A layout for each index of an axis, for example each row (axis 0) or column (axis 1)
      */
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
@@ -292,19 +324,7 @@ class Layout {
         Layout layout(*this);
 
         return iota(static_cast<size_t>(0), extents(axis)) |
-            transform([axis, layout, keepdim](size_t i) {
-                Dims<std::tuple<size_t, size_t>> params;
-                for (size_t j = 0; j < axis; ++j) {
-                    params.push_back({0, layout.extents(j)});
-                }
-                params.push_back({i, i + 1});
-
-                auto new_layout = layout.slice(params);
-                if (keepdim == KeepDim::False) {
-                    return new_layout.squeeze({axis});
-                }
-                return new_layout;
-            });
+            transform([axis, layout, keepdim](size_t i) { return layout.select(axis, i, keepdim); });
     }
 
     /**
