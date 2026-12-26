@@ -12,6 +12,38 @@
 
 using std::views::iota;
 
+void test_dims() {
+    Dims<size_t> a{2, 3, 4};
+    is_equal(a.size(), 3);
+    is_equal(a, std::vector<size_t>({2, 3, 4}));
+    is_equal(a, Dims<size_t>(std::vector<size_t>({2, 3, 4})));
+
+    auto b = a;
+    b[1] = 7;
+    is_equal(a[1], 3);
+    not_equal(a, b);
+
+    // Values that were cut off don't come back
+    b.resize(1);
+    b.resize(3);
+    is_equal(b, std::vector<size_t>({2, 0, 0}));
+
+    throws_exception(std::out_of_range, a.at(3));
+    throws_exception(std::invalid_argument, Dims<size_t>({1, 2, 3, 4, 5, 6}));
+    throws_exception(std::invalid_argument, Layout({1, 2, 3, 4, 5, 6}));
+}
+
+void test_copy() {
+    // A copy must not depend on the original
+    Layout a({2, 3});
+    {
+        const Layout b({4, 5, 6});
+        a = b;
+    }
+    is_equal(a, Layout({4, 5, 6}));
+    is_equal(a, iota(0u, 4u * 5u * 6u));
+}
+
 void test_iterator_traits() {
     // Layout::Iterator:
     // * needs to be default constructible.
@@ -413,6 +445,8 @@ void test_broadcast() {
 }
 
 int main(int argc, char **argv) {
+    test_dims();
+    test_copy();
     test_iterator_traits();
     test_make_strides_row_major();
     test_eq();

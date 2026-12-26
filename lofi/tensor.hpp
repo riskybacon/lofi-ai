@@ -11,11 +11,11 @@ template <typename T> class Tensor {
 
   public:
     Tensor() {}
-    Tensor(const std::vector<size_t> &extents) : layout_(extents), data_(std::make_shared<T[]>(layout_.size())) {}
+    Tensor(const extent_type &extents) : layout_(extents), data_(std::make_shared<T[]>(layout_.size())) {}
 
     Tensor(const Layout &layout, std::shared_ptr<T[]> data) : layout_(layout), data_(data) {}
 
-    static Tensor zeros(const std::vector<size_t> &extents) {
+    static Tensor zeros(const extent_type &extents) {
         Tensor t(extents);
         t.fill_value(static_cast<T>(0));
         return t;
@@ -23,7 +23,7 @@ template <typename T> class Tensor {
 
     static Tensor zeros_like(const Tensor &other) { return zeros(other.extents()); }
 
-    static Tensor ones(const std::vector<size_t> &extents) {
+    static Tensor ones(const extent_type &extents) {
         Tensor t(extents);
         t.fill_value(static_cast<T>(1));
         return t;
@@ -43,15 +43,15 @@ template <typename T> class Tensor {
     size_t rank() const { return layout_.rank(); }
     size_t size() const { return layout_.size(); }
 
-    const std::vector<size_t> &extents() const { return layout_.extents(); }
-    const std::vector<ssize_t> &strides() const { return layout_.strides(); }
+    const extent_type &extents() const { return layout_.extents(); }
+    const stride_type &strides() const { return layout_.strides(); }
     const Layout &layout() const { return layout_; }
 
     size_t extents(size_t axis) const { return layout_.extents(axis); }
 
-    auto broadcast(const std::vector<size_t> &extents) const { return Tensor(layout_.broadcast(extents), data_); }
+    auto broadcast(const extent_type &extents) const { return Tensor(layout_.broadcast(extents), data_); }
 
-    auto slice(const std::vector<std::tuple<size_t, size_t>> &params) const {
+    auto slice(const Dims<std::tuple<size_t, size_t>> &params) const {
         return Tensor(layout_.slice(params), data_);
     }
 
@@ -73,7 +73,7 @@ template <typename T> class Tensor {
         return slices(0u, keepdim);
     }
 
-    auto view(const std::vector<size_t> &extents) const { return Tensor(layout_.view(extents), data_); }
+    auto view(const extent_type &extents) const { return Tensor(layout_.view(extents), data_); }
 
     auto squeeze() const { return Tensor(layout_.squeeze(), data_); }
 
@@ -327,7 +327,7 @@ template <typename T> std::tuple<bool, std::string> is_close(const Tensor<T> &a,
     std::stringstream ss;
 
     if (!close) {
-        std::vector<size_t> coord = unravel_index(max_i, a.extents());
+        extent_type coord = unravel_index(max_i, a.extents());
         ss << std::fixed << std::setprecision(16);
         ss << "a" << coord << "(" << max_a_i << ") != b" << coord << "(" << max_b_i << ")";
     }
