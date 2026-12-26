@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <lofi/layout.hpp>
+#include <lofi/loops.hpp>
 #include <lofi/test_helper.hpp>
 
 using std::views::iota;
@@ -610,6 +611,51 @@ void test_at() {
     throws_exception(std::invalid_argument, a.at(1, 1, 1));
 }
 
+void test_for_each_row() {
+    const Layout a({3, 4, 5});
+
+    // Must visit the same indexes as the iterators, in the same order
+    const std::vector<Layout> views = {
+        a,
+        a.transpose(0, 2),
+        a.transpose(0, 1),
+        a.slice({{1, 3}, {0, 4}, {1, 4}}),
+        a.slice({{0, 3}, {2, 3}}),
+        a.slice({{2, 3}, {3, 4}, {4, 5}}),
+        a.slice({{1, 1}}),
+        a.view({60}),
+        a.view({12, 5, 1}),
+        a.slice({{1, 2}}).broadcast({6, 4, 5}),
+        Layout({3, 1}).broadcast({2, 3, 4}),
+        Layout(extent_type()),
+    };
+    for (const auto &view : views) {
+        std::vector<size_t> view_idxs;
+        std::vector<size_t> row_major_idxs;
+        for_each_row<2>({view, Layout(view.extents())}, [&](const auto &offsets, const auto &strides, const size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                view_idxs.push_back(offsets[0] + i * strides[0]);
+                row_major_idxs.push_back(offsets[1] + i * strides[1]);
+            }
+        });
+        is_equal(view_idxs, view);
+        is_equal(row_major_idxs, iota(size_t(0), view.size()));
+    }
+
+    // Everything without gaps is one row, and so are repeated dimensions next to each other
+    const auto count_rows = [](const Layout &layout) {
+        size_t rows = 0;
+        for_each_row<1>({layout}, [&rows](const auto &, const auto &, size_t) { ++rows; });
+        return rows;
+    };
+    is_equal(count_rows(a), 1);
+    is_equal(count_rows(Layout({64, 1})), 1);
+    is_equal(count_rows(Layout({1}).broadcast({4, 5})), 1);
+    is_equal(count_rows(a.slice({{0, 3}, {0, 4}, {0, 4}})), 12);
+
+    throws_exception(std::invalid_argument, for_each_row<2>({a, Layout({60})}, [](auto &, auto &, size_t) {}));
+}
+
 int main(int argc, char **argv) {
     test_dims();
     test_copy();
@@ -627,5 +673,6 @@ int main(int argc, char **argv) {
     test_squeeze();
     test_transpose();
     test_at();
+    test_for_each_row();
     return report_results(argv[0]);
 }
