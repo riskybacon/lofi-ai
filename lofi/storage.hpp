@@ -1301,6 +1301,24 @@ void broadcast_rows(MatrixStorage<T> &dst, MatrixStorage<T> &src, const MatrixSt
     }
 }
 
+/**
+ * @brief Backward pass for copying the rows idx of a matrix to the rows of dy
+ *
+ * A row can be selected more than once. Its gradient is then the sum over all of its copies, so the
+ * rows must not be processed in parallel.
+ */
+template <typename T, typename U>
+void broadcast_rows_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const MatrixStorage<U> &idx) {
+    assert_expected_shape(dy.shape, shape_type({idx.shape[0], dw.shape[1]}));
+
+    for (size_t r = 0; r < dy.shape[0]; r++) {
+        const size_t src_row = idx[{r, 0}];
+        for (size_t c = 0; c < dy.shape[1]; c++) {
+            dw[{src_row, c}] += dy[{r, c}];
+        }
+    }
+}
+
 shape_type select_embeddings_shape(const shape_type &a, const shape_type &b) { return shape_type({b[0], b[1] * a[1]}); }
 
 /**
@@ -1375,7 +1393,6 @@ template <typename T>
 void select_embeddings_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const MatrixStorage<size_t> &x) {
     // Dimensionality / number of values in a single embedding
     size_t dims = dw.shape[1];
-    fill_value(dw, static_cast<T>(0));
 
     // Route the gradient from dy into dw
     for (size_t r = 0; r < x.shape[0]; r++) {

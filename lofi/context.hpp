@@ -374,7 +374,7 @@ void broadcast_rows(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>
     auto weak = make_weak(out, src);
     out->backward = [weak, idx]() {
         auto [out, src] = lock_weak(weak);
-        broadcast_rows(src->grad, out->grad, idx->data, accumulate_op<T>);
+        broadcast_rows_bwd(src->grad, out->grad, idx->data);
     };
 }
 

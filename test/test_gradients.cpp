@@ -155,6 +155,27 @@ void test_reduce() {
     check_gradient({a}, [&]() { return a.max(1); });
 }
 
+void test_select() {
+    auto a = input({4, 3});
+
+    // Rows out of order, one of them twice, and one not at all
+    Matrix<size_t> rows({3, 1});
+    rows.data()[{0, 0}] = 3;
+    rows.data()[{1, 0}] = 1;
+    rows.data()[{2, 0}] = 3;
+    check_gradient({a}, [&]() { return a[rows]; });
+
+    // One value from each row
+    auto selector = Matrix<size_t>(range(4), std::vector<size_t>({2, 0, 1, 2}));
+    check_gradient({a}, [&]() { return a[selector]; });
+
+    // Contexts of two tokens
+    Matrix<size_t> tokens({3, 2});
+    const std::vector<size_t> token_ids = {3, 1, 0, 3, 2, 3};
+    std::copy(begin(token_ids), end(token_ids), begin(tokens.data().data));
+    check_gradient({a}, [&]() { return select_embeddings(a, tokens); });
+}
+
 void test_batchnorm() {
     // The error of using n - 1 in place of n is largest for a small batch
     auto x = input({4, 3});
@@ -184,6 +205,7 @@ int main(int argc, char **argv) {
     test_broadcast();
     test_matmul();
     test_reduce();
+    test_select();
     test_batchnorm();
     test_cross_entropy();
 
