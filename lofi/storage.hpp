@@ -1205,12 +1205,15 @@ template <typename T> void max(MatrixStorage<T> &out, std::vector<size_t> &indic
 }
 
 template <typename T>
-void max_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const std::vector<size_t> &indices) {
-    // route the gradient from out to the correct column in lhs
-    MatrixStorage<T> one_h(dw.shape);
-    one_hot(one_h, indices);
-    multiply(one_h, one_h, dy);
-    add(dw, dw, one_h);
+void max_bwd(MatrixStorage<T> &dw, const MatrixStorage<T> &dy, const std::vector<size_t> &indices, const size_t axis) {
+    // Route the gradient to the element that was the maximum of each column (axis 0) or row (axis 1)
+    for (size_t i = 0; i < indices.size(); i++) {
+        if (axis == 0) {
+            dw[{indices[i], i}] += dy[{0, i}];
+        } else {
+            dw[{i, indices[i]}] += dy[{i, 0}];
+        }
+    }
 }
 
 template <typename T> void sqrt(MatrixStorage<T> &y, const MatrixStorage<T> &x) {

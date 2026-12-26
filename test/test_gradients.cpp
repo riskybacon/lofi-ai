@@ -152,6 +152,7 @@ void test_reduce() {
     check_gradient({a}, [&]() { return a.sum(1); });
     check_gradient({a}, [&]() { return a.mean(0); });
     check_gradient({a}, [&]() { return a.mean(1); });
+    check_gradient({a}, [&]() { return a.max(0); });
     check_gradient({a}, [&]() { return a.max(1); });
 }
 

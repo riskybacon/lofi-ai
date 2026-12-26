@@ -430,9 +430,9 @@ void max(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     ss << "max(axis=" << axis << ")";
     out->op = ss.str();
     auto weak = make_weak(out, lhs);
-    out->backward = [weak]() {
+    out->backward = [weak, axis]() {
         auto [out, lhs] = lock_weak(weak);
-        max_bwd(lhs->grad, out->grad, out->indices);
+        max_bwd(lhs->grad, out->grad, out->indices, axis);
     };
 }
 
