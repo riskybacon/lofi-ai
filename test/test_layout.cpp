@@ -94,8 +94,32 @@ void test_construct() {
     is_equal(a.rank(), 4);
     is_equal(a.size(), 3 * 4 * 5 * 6);
     is_equal(a.offset(), 0);
-    is_equal(a.mod(), a.size());
+    is_equal(a.required_size(), a.size());
     is_equal(a, iota(0u, a.size()));
+}
+
+void test_required_size() {
+    const Layout a({4, 3});
+    is_equal(a.required_size(), 12);
+
+    // Up to the last element of the slice, including the ones before it
+    is_equal(a.slice({{1, 3}, {0, 2}}).required_size(), 8);
+    is_equal(a.slice({{3, 4}, {2, 3}}).required_size(), 12);
+    is_equal(a.slice({{4, 4}}).required_size(), 0);
+
+    // Repeated elements are only needed once
+    is_equal(Layout({3}).broadcast({1000, 3}).required_size(), 3);
+
+    // Backwards, starting from the last element
+    const Layout reversed({4}, {-1}, 3);
+    is_equal(reversed, std::vector<size_t>({3, 2, 1, 0}));
+    is_equal(reversed.required_size(), 4);
+    throws_exception(std::invalid_argument, Layout({4}, {-1}, 2));
+    throws_exception(std::invalid_argument, Layout({4}, {1}, -1));
+    throws_exception(std::invalid_argument, Layout({4, 3}, {1}, 0));
+
+    // More elements than fit in an int
+    is_equal(Layout({1}).broadcast({70000, 70000}).size(), 4900000000u);
 }
 
 void test_view() {
@@ -408,7 +432,7 @@ void test_broadcast() {
     is_equal(ab.size(), 10);
     is_equal(ab.extents(), std::vector<size_t>({10}));
     is_equal(ab.strides(), std::vector<ssize_t>({0}));
-    is_equal(ab.mod(), 1);
+    is_equal(ab.required_size(), 1);
     is_equal(ab, expected);
 
     auto ac = a.broadcast({10, 1});
@@ -416,7 +440,7 @@ void test_broadcast() {
     is_equal(ac.size(), 10);
     is_equal(ac.extents(), std::vector<size_t>({10, 1}));
     is_equal(ac.strides(), std::vector<ssize_t>({0, 0}));
-    is_equal(ac.mod(), 1);
+    is_equal(ac.required_size(), 1);
     is_equal(ac, expected);
 
     Layout b({3});
@@ -425,7 +449,7 @@ void test_broadcast() {
     is_equal(bb.size(), 12);
     is_equal(bb.extents(), std::vector<size_t>({4, 3}));
     is_equal(bb.strides(), std::vector<ssize_t>({0, 1}));
-    is_equal(bb.mod(), 3);
+    is_equal(bb.required_size(), 3);
 
     expected.clear();
     for (size_t i = 0; i < bb.extents(0); ++i) {
@@ -442,7 +466,7 @@ void test_broadcast() {
     is_equal(cb.size(), 3 * 4 * 5);
     is_equal(cb.extents(), std::vector<size_t>({3, 4, 5}));
     is_equal(cb.strides(), std::vector<ssize_t>({1, 0, 0}));
-    is_equal(cb.mod(), 3);
+    is_equal(cb.required_size(), 3);
 
     expected.clear();
     for (size_t i = 0; i < cb.extents(0); ++i) {
@@ -466,7 +490,7 @@ void test_broadcast() {
     is_equal(db.size(), 3 * 4 * 5);
     is_equal(db.extents(), std::vector<size_t>({1, 3, 4, 5}));
     is_equal(db.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-    is_equal(db.mod(), 3 * 4 * 5);
+    is_equal(db.required_size(), 3 * 4 * 5);
 
     expected.clear();
     for (size_t i = 0; i < db.extents(0); ++i) {
@@ -488,7 +512,7 @@ void test_broadcast() {
     is_equal(dc.size(), 2 * 3 * 4 * 5);
     is_equal(dc.extents(), std::vector<size_t>({2, 3, 4, 5}));
     is_equal(dc.strides(), std::vector<ssize_t>({0, 20, 5, 1}));
-    is_equal(dc.mod(), 3 * 4 * 5);
+    is_equal(dc.required_size(), 3 * 4 * 5);
 
     expected.clear();
     for (size_t i = 0; i < dc.extents(0); ++i) {
@@ -510,7 +534,7 @@ void test_broadcast() {
     is_equal(dd.size(), d.size());
     is_equal(dd.extents(), d.extents());
     is_equal(dd.strides(), d.strides());
-    is_equal(dd.mod(), d.mod());
+    is_equal(dd.required_size(), d.required_size());
     is_equal(dd, d);
 
     // A slice of size 1 still has the stride of the original layout, but must be repeated
@@ -537,6 +561,7 @@ int main(int argc, char **argv) {
     test_make_strides_row_major();
     test_eq();
     test_construct();
+    test_required_size();
     test_view();
     test_slice();
     test_slice_bounds();

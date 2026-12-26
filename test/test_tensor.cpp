@@ -157,6 +157,20 @@ template <typename T> void test_add_tensor() {
     throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
 }
 
+template <typename T> void test_data_size() {
+    auto data = std::make_shared<T[]>(6);
+    for (size_t i = 0; i < 6; ++i) {
+        data[i] = static_cast<T>(i);
+    }
+
+    const Tensor<T> a(Layout({2, 3}), data, 6);
+    is_equal(a.slice({{1, 2}}), std::vector<T>({3, 4, 5}));
+
+    // Would read past the end of data
+    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 4}), data, 6));
+    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 3}, {3, 1}, 1), data, 6));
+}
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
     test_add_scalar<float>();
@@ -164,6 +178,7 @@ int main(int argc, char **argv) {
     test_multiply_scalar<float>();
     test_divide_scalar<float>();
     test_add_tensor<float>();
+    test_data_size<float>();
 
     return report_results(argv[0]);
 }

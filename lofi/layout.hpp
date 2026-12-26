@@ -88,15 +88,22 @@ stride_type make_strides_row_major(const extent_type &extents) {
 }
 
 size_t num_elements(const extent_type &extents) {
-    return std::accumulate(std::cbegin(extents), std::cend(extents), 1, std::multiplies<>());
+    return std::accumulate(std::cbegin(extents), std::cend(extents), size_t{1}, std::multiplies<>());
 }
 
+/**
+ * @brief Describes which elements of a buffer a view contains, and in which order
+ *
+ * Every layout is checked when it is created, and a view of a layout can only contain elements that
+ * the layout also contains. It is therefore enough to check once that a buffer has at least
+ * required_size() elements. After that, no index from the layout or from any view of it is outside
+ * of the buffer.
+ */
 class Layout {
     extent_type extents_;
     stride_type strides_;
     ssize_t offset_ = 0;
     size_t size_ = 0;
-    size_t mod_ = 0;
 
     /**
      * @brief The strides that visit the elements in the same order with other extents, if there are any
@@ -145,23 +152,48 @@ class Layout {
   public:
     Layout() = default;
 
+    Layout(const extent_type &extents) : Layout(extents, make_strides_row_major(extents), 0) {}
+
     Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset)
-        : extents_(extents), strides_(strides), offset_(offset), size_(num_elements(extents)), mod_(size_) {}
+        : extents_(extents), strides_(strides), offset_(offset), size_(num_elements(extents)) {
+        if (extents.size() != strides.size()) {
+            std::stringstream ss;
+            ss << "extents `" << extents << "` and strides `" << strides << "` have different sizes";
+            throw std::invalid_argument(ss.str());
+        }
 
-    Layout(const extent_type &extents, const stride_type &strides, const ssize_t offset,
-           const size_t size, const size_t mod)
-        : extents_(extents), strides_(strides), offset_(offset), size_(size), mod_(mod) {}
-
-    Layout(const extent_type &extents)
-        : extents_(extents), strides_(make_strides_row_major(extents)), offset_(0), size_(num_elements(extents)),
-          mod_(size_) {}
+        ssize_t first = offset_;
+        for (size_t i = 0; i < rank(); ++i) {
+            first += std::min<ssize_t>(0, strides_[i] * (static_cast<ssize_t>(extents_[i]) - 1));
+        }
+        if (size_ > 0 && first < 0) {
+            std::stringstream ss;
+            ss << "strides `" << strides << "` with offset " << offset << " go below index 0";
+            throw std::invalid_argument(ss.str());
+        }
+    }
 
     size_t rank() const { return extents_.size(); }
     size_t size() const { return size_; }
     size_t extents(const size_t axis) const { return extents_.at(axis); }
     ssize_t strides(const size_t axis) const { return strides_.at(axis); }
     ssize_t offset() const { return offset_; }
-    size_t mod() const { return mod_; }
+
+    /**
+     * @brief The number of elements that a buffer needs, so that every index of this layout is inside of it
+     *
+     * Broadcast elements are shared, and a slice can skip elements, so this isn't the same as size().
+     */
+    size_t required_size() const {
+        if (size_ == 0) {
+            return 0;
+        }
+        ssize_t last = offset_;
+        for (size_t i = 0; i < rank(); ++i) {
+            last += std::max<ssize_t>(0, strides_[i] * (static_cast<ssize_t>(extents_[i]) - 1));
+        }
+        return static_cast<size_t>(last) + 1;
+    }
 
     const extent_type &extents() const { return extents_; }
     const stride_type &strides() const { return strides_; }
@@ -200,9 +232,7 @@ class Layout {
             bcast_strides[j] = extents_[i] == bcast_extents[j] ? strides_[i] : 0;
         }
 
-        const size_t new_size = num_elements(bcast_extents);
-
-        return Layout(bcast_extents, bcast_strides, offset(), new_size, mod());
+        return Layout(bcast_extents, bcast_strides, offset());
     }
 
     /**
@@ -244,8 +274,7 @@ class Layout {
             new_offset += start * stride;
         }
 
-        const size_t new_size = num_elements(new_extents);
-        return Layout(new_extents, new_strides, new_offset, new_size, mod());
+        return Layout(new_extents, new_strides, new_offset);
     }
 
     /**
@@ -298,22 +327,20 @@ class Layout {
             throw std::invalid_argument(ss.str());
         }
 
-        return Layout{new_extents, *new_strides, offset(), size(), mod()};
+        return Layout{new_extents, *new_strides, offset()};
     }
 
     Layout squeeze() const {
         extent_type sq_extents;
         stride_type sq_strides;
-        size_t size = 1;
         for (auto [extent, stride] : zip(extents(), strides())) {
             if (extent != 1) {
                 sq_extents.push_back(extent);
                 sq_strides.push_back(stride);
-                size *= extent;
             }
         }
 
-        return Layout(sq_extents, sq_strides, offset(), size, mod());
+        return Layout(sq_extents, sq_strides, offset());
     }
 
     Layout squeeze(const std::unordered_set<size_t> &axes) const {
@@ -329,7 +356,7 @@ class Layout {
             sq_strides.push_back(strides_[axis]);
         }
 
-        return Layout(sq_extents, sq_strides, offset(), size(), mod());
+        return Layout(sq_extents, sq_strides, offset());
     }
 
     size_t item() const {
@@ -347,7 +374,6 @@ class Layout {
         const stride_type *strides = nullptr;
         ssize_t offset = 0;
         extent_type idxs;
-        size_t mod = 0;
 
       public:
         using difference_type = int;
@@ -356,9 +382,8 @@ class Layout {
         Iterator() = default;
 
         // pos must be 0 or the size of the layout
-        Iterator(size_t pos, const extent_type *extents, const stride_type *strides, ssize_t offset,
-                 size_t mod)
-            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, idxs(extents->size()), mod{mod} {}
+        Iterator(size_t pos, const extent_type *extents, const stride_type *strides, ssize_t offset)
+            : pos{pos}, extents{extents}, strides{strides}, offset{offset}, idxs(extents->size()) {}
 
         bool operator==(Iterator const &other) const { return pos == other.pos; }
 
@@ -403,14 +428,14 @@ class Layout {
             }
         }
 
-        value_type operator*() const { return offset % mod; }
+        value_type operator*() const { return offset; }
     };
 
-    auto begin() const { return Iterator{0, &extents_, &strides_, offset_, mod_}; }
-    auto end() const { return Iterator{size(), &extents_, &strides_, offset_, mod_}; }
+    auto begin() const { return Iterator{0, &extents_, &strides_, offset_}; }
+    auto end() const { return Iterator{size(), &extents_, &strides_, offset_}; }
 
-    auto cbegin() const { return Iterator{0, &extents_, &strides_, offset_, mod_}; }
-    auto cend() const { return Iterator{size(), &extents_, &strides_, offset_, mod_}; }
+    auto cbegin() const { return Iterator{0, &extents_, &strides_, offset_}; }
+    auto cend() const { return Iterator{size(), &extents_, &strides_, offset_}; }
 };
 
 // Layouts are passed around by value, also to threads and later to CUDA kernels
@@ -453,7 +478,6 @@ void print_indexes(std::ostream &os, const Layout &t) {
 }
 
 std::ostream &operator<<(std::ostream &os, const Layout &t) {
-    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ", mod=" << t.mod()
-       << ")";
+    os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ")";
     return os;
 }
