@@ -113,7 +113,8 @@ template <typename T> void test_add_bcast_0() {
     backward(out0);
 
     MatrixStorage<float> mat_grad_expected(shape0, 11);
-    MatrixStorage<float> col_grad_expected(shape1, 48);
+    // col starts at 11, and is used once in each of the 4 rows
+    MatrixStorage<float> col_grad_expected(shape1, 15);
 
     is_close(mat->grad, mat_grad_expected);
     is_close(col->grad, col_grad_expected);
@@ -150,7 +151,8 @@ template <typename T> void test_add_bcast_1() {
     backward(out0);
 
     MatrixStorage<float> mat_grad_expected(shape0, 11);
-    MatrixStorage<float> col_grad_expected(shape1, 36);
+    // col starts at 11, and is used once in each of the 3 columns
+    MatrixStorage<float> col_grad_expected(shape1, 14);
 
     is_close(mat->grad, mat_grad_expected);
     is_close(col->grad, col_grad_expected);

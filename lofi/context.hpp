@@ -109,8 +109,8 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, std
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
         auto [out, lhs, rhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
-        add(rhs->grad, rhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
+        add_bwd(rhs->grad, out->grad);
     };
 }
 
@@ -130,7 +130,7 @@ void add(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs, con
     auto weak = make_weak(out, lhs);
     out->backward = [weak]() {
         auto [out, lhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
     };
 }
 
@@ -151,8 +151,8 @@ void subtract(std::shared_ptr<Context<T>> &out, std::shared_ptr<Context<T>> &lhs
     auto weak = make_weak(out, lhs, rhs);
     out->backward = [weak]() {
         auto [out, lhs, rhs] = lock_weak(weak);
-        add(lhs->grad, lhs->grad, out->grad);
-        subtract(rhs->grad, rhs->grad, out->grad);
+        add_bwd(lhs->grad, out->grad);
+        add_bwd(rhs->grad, out->grad, static_cast<T>(-1));
     };
 }
 

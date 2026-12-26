@@ -111,6 +111,31 @@ void test_binary() {
     check_gradient({a}, [&]() { return a * a; });
 }
 
+void test_broadcast() {
+    auto a = input({4, 3});
+    auto row = input({1, 3});
+    auto col = input({4, 1});
+    auto one = input({1, 1});
+
+    for (auto b : {row, col, one}) {
+        check_gradient({a, b}, [&]() { return a + b; });
+        check_gradient({a, b}, [&]() { return a - b; });
+        check_gradient({a, b}, [&]() { return a * b; });
+        check_gradient({a, b}, [&]() { return a / b; });
+
+        check_gradient({a, b}, [&]() { return b + a; });
+        check_gradient({a, b}, [&]() { return b - a; });
+        check_gradient({a, b}, [&]() { return b * a; });
+        check_gradient({a, b}, [&]() { return b / a; });
+    }
+
+    // Broadcast more than once
+    check_gradient({a, row}, [&]() { return (a + row) * row; });
+
+    // Multiplies by a 1x1 matrix
+    check_gradient({a}, [&]() { return -a; });
+}
+
 void test_matmul() {
     auto a = input({4, 3});
     auto b = input({3, 5});
@@ -134,6 +159,7 @@ int main(int argc, char **argv) {
     test_unary();
     test_scalar();
     test_binary();
+    test_broadcast();
     test_matmul();
     test_reduce();
 

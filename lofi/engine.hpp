@@ -150,7 +150,7 @@ template <typename T> struct Matrix {
     }
 
     Matrix operator+(Matrix &rhs) {
-        Matrix out(shape());
+        Matrix out(max_shape(shape(), rhs.shape()));
         add(out.ctx_, ctx_, rhs.ctx_);
         return out;
     }
