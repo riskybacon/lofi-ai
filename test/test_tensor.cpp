@@ -189,6 +189,16 @@ template <typename T> void test_fill_view() {
     is_equal(b, std::vector<T>({2, 2, 2}));
 }
 
+template <typename T> void test_at() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a);
+
+    is_equal(a.at(1, 0), static_cast<T>(3));
+    a.transpose(0, 1).at(2, 1) = static_cast<T>(42);
+    is_equal(a.at(1, 2), static_cast<T>(42));
+    throws_exception(std::out_of_range, a.at(2, 0));
+}
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
     test_add_scalar<float>();
@@ -198,6 +208,7 @@ int main(int argc, char **argv) {
     test_add_tensor<float>();
     test_data_size<float>();
     test_fill_view<float>();
+    test_at<float>();
 
     return report_results(argv[0]);
 }

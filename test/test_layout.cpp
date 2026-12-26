@@ -554,6 +554,48 @@ void test_broadcast() {
     is_equal(broadcast_extents({0, 3}, {1, 1}), std::vector<size_t>({0, 3}));
 }
 
+void test_transpose() {
+    const Layout a({2, 3});
+    const auto b = a.transpose(0, 1);
+    is_equal(b.extents(), std::vector<size_t>({3, 2}));
+    is_equal(b, std::vector<size_t>({0, 3, 1, 4, 2, 5}));
+    is_equal(b.transpose(1, 0), a);
+
+    // Split the last dimension of (tokens, channels) into heads, and put the heads first
+    const auto heads = Layout({3, 4}).view({3, 2, 2}).transpose(0, 1);
+    is_equal(heads.extents(), std::vector<size_t>({2, 3, 2}));
+    is_equal(heads, std::vector<size_t>({0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11}));
+
+    // Joining the heads again needs the original order, or a copy
+    is_equal(heads.transpose(0, 1).view({3, 4}), Layout({3, 4}));
+    throws_exception(std::invalid_argument, heads.view({3, 4}));
+
+    throws_exception(std::invalid_argument, a.transpose(0, 2));
+}
+
+void test_at() {
+    const Layout a({4, 3});
+    is_equal(a.at(0, 0), 0);
+    is_equal(a.at(3, 2), 11);
+
+    // Agrees with iterating, also for a view of a view
+    const auto b = a.slice({{1, 4}, {0, 2}}).transpose(0, 1);
+    auto itr = b.begin();
+    for (size_t i = 0; i < b.extents(0); ++i) {
+        for (size_t j = 0; j < b.extents(1); ++j) {
+            is_equal(b.at(i, j), *itr++);
+        }
+    }
+
+    throws_exception(std::out_of_range, a.at(4, 0));
+    throws_exception(std::out_of_range, a.at(0, 3));
+    throws_exception(std::out_of_range, a.at(-1, 0));
+    throws_exception(std::out_of_range, b.at(2, 0));
+    throws_exception(std::out_of_range, a.slice({{2, 2}}).at(0, 0));
+    throws_exception(std::invalid_argument, a.at(1));
+    throws_exception(std::invalid_argument, a.at(1, 1, 1));
+}
+
 int main(int argc, char **argv) {
     test_dims();
     test_copy();
@@ -568,5 +610,7 @@ int main(int argc, char **argv) {
     test_lambda_slices();
     test_slices();
     test_broadcast();
+    test_transpose();
+    test_at();
     return report_results(argv[0]);
 }

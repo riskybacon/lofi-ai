@@ -100,6 +100,10 @@ template <typename T> class Tensor {
 
     auto view(const extent_type &extents) const { return with_layout(layout_.view(extents)); }
 
+    auto transpose(const size_t axis0, const size_t axis1) const {
+        return with_layout(layout_.transpose(axis0, axis1));
+    }
+
     auto squeeze() const { return with_layout(layout_.squeeze()); }
 
     auto squeeze(const std::unordered_set<size_t> &axes) const { return with_layout(layout_.squeeze(axes)); }
@@ -141,6 +145,12 @@ template <typename T> class Tensor {
     auto cbegin() const { return Iterator{data_, layout_.begin()}; }
 
     auto cend() const { return Iterator{data_, layout_.end()}; }
+
+    /**
+     * @brief One element, for example at(row, col). Always checked.
+     */
+    template <std::integral... Idx> const T &at(const Idx... idx) const { return data_[layout_.at(idx...)]; }
+    template <std::integral... Idx> T &at(const Idx... idx) { return data_[layout_.at(idx...)]; }
 
     const T& item() const {
         if (size() != 1) {

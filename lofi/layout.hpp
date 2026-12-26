@@ -1,4 +1,5 @@
 #pragma once
+#include <concepts>
 #include <iomanip>
 #include <memory>
 #include <numeric>
@@ -10,6 +11,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 
 #include <lofi/dims.hpp>
 #include <lofi/util.hpp>
@@ -330,6 +332,22 @@ class Layout {
         return Layout{new_extents, *new_strides, offset()};
     }
 
+    /**
+     * @brief Swap two dimensions
+     */
+    Layout transpose(const size_t axis0, const size_t axis1) const {
+        if (axis0 >= rank() || axis1 >= rank()) {
+            std::stringstream ss;
+            ss << "cannot transpose axes " << axis0 << " and " << axis1 << " of extents `" << extents() << "`";
+            throw std::invalid_argument(ss.str());
+        }
+
+        Layout out(*this);
+        std::swap(out.extents_[axis0], out.extents_[axis1]);
+        std::swap(out.strides_[axis0], out.strides_[axis1]);
+        return out;
+    }
+
     Layout squeeze() const {
         extent_type sq_extents;
         stride_type sq_strides;
@@ -357,6 +375,34 @@ class Layout {
         }
 
         return Layout(sq_extents, sq_strides, offset());
+    }
+
+    /**
+     * @brief The index of one element, for example at(row, col)
+     *
+     * Always checked, so it is safe to use with positions from outside of the program. To visit all
+     * elements, iterate over the layout, which needs no checks.
+     */
+    template <std::integral... Idx> size_t at(const Idx... idx) const {
+        if (sizeof...(idx) != rank()) {
+            std::stringstream ss;
+            ss << "at: got " << sizeof...(idx) << " indexes for extents `" << extents() << "`";
+            throw std::invalid_argument(ss.str());
+        }
+
+        ssize_t index = offset();
+        size_t axis = 0;
+        const auto add = [&](const auto i) {
+            if (std::cmp_less(i, 0) || std::cmp_greater_equal(i, extents_[axis])) {
+                std::stringstream ss;
+                ss << "at: index " << i << " is out of range for axis " << axis << " of extents `" << extents() << "`";
+                throw std::out_of_range(ss.str());
+            }
+            index += static_cast<ssize_t>(i) * strides_[axis];
+            ++axis;
+        };
+        (add(idx), ...);
+        return index;
     }
 
     size_t item() const {
