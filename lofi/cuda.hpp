@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -16,13 +17,15 @@
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
-#include <vector>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include <cuda_runtime_api.h>
 
 #include <lofi/device.hpp>
 #include <lofi/loops.hpp>
-#include <lofi/shared/tiles/tiles.hpp>
+#include <lofi/shared/tensor_view.hpp>
 #include <lofi/tensor.hpp>
 
 /**
@@ -73,43 +76,66 @@ struct Memory<Device::CUDA> {
 };
 
 /**
- * @brief Every kernel in lofi/cuda/kernels.cu, as an operation and an element type
+ * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<const char *, 4> kernel_names = {"add_float", "add_double", "fill_float", "fill_double"};
+inline constexpr std::array<std::string_view, 19> kernel_operations = {"accumulate",
+                                                                       "fill",
+                                                                       "copy",
+                                                                       "add",
+                                                                       "subtract",
+                                                                       "multiply",
+                                                                       "divide",
+                                                                       "add_number",
+                                                                       "multiply_number",
+                                                                       "divide_number",
+                                                                       "number_subtract",
+                                                                       "number_divide",
+                                                                       "pow",
+                                                                       "exp",
+                                                                       "log",
+                                                                       "tanh",
+                                                                       "erf",
+                                                                       "gelu",
+                                                                       "gelu_gradient"};
 
-template <typename T>
-inline constexpr std::string_view type_name = "unknown";
-template <>
-inline constexpr std::string_view type_name<float> = "float";
-template <>
-inline constexpr std::string_view type_name<double> = "double";
+using kernel_types = std::tuple<float, double>;
+inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
+
+inline constexpr size_t num_kernels = kernel_operations.size() * kernel_type_names.size();
 
 /**
- * @brief The position of a kernel in kernel_names. Doesn't compile if it isn't there.
+ * @brief The number of a kernel. Doesn't compile if there is none for this operation and element type.
  */
 template <typename T>
 consteval size_t find_kernel(const std::string_view operation) {
-    for (size_t i = 0; i < kernel_names.size(); ++i) {
-        const std::string_view name = kernel_names[i];
-        if (name.size() == operation.size() + 1 + type_name<T>.size() && name.starts_with(operation) &&
-            name.ends_with(type_name<T>)) {
-            return i;
-        }
+    const auto found = std::ranges::find(kernel_operations, operation);
+    if (found == kernel_operations.end()) {
+        throw "this operation is not in kernel_operations";
     }
-    throw "there is no kernel for this operation and element type";
+    const std::array is_type = []<typename... Types>(std::type_identity<std::tuple<Types...>>) {
+        return std::array{std::same_as<T, Types>...};
+    }(std::type_identity<kernel_types>{});
+    const auto type = std::ranges::find(is_type, true);
+    if (type == is_type.end()) {
+        throw "there are no kernels for this element type";
+    }
+    return static_cast<size_t>(found - kernel_operations.begin()) * is_type.size() +
+           static_cast<size_t>(type - is_type.begin());
 }
 
 /**
- * @brief The kernel with this position in kernel_names. The first call loads all of them, and throws if one is missing.
+ * @brief The kernel with this number. The first call loads all of them, and throws if one is missing.
  */
 inline cudaKernel_t get_kernel(const size_t i) {
     static const auto kernels = [] {
         cudaLibrary_t library = nullptr;
         check_cuda(cudaLibraryLoadFromFile(&library, LOFI_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
-        std::array<cudaKernel_t, kernel_names.size()> kernels{};
+        std::array<cudaKernel_t, num_kernels> kernels{};
         for (size_t i = 0; i < kernels.size(); ++i) {
-            if (cudaLibraryGetKernel(&kernels[i], library, kernel_names[i]) != cudaSuccess) {
-                throw std::runtime_error(std::format("there is no kernel {} in {}", kernel_names[i], LOFI_KERNELS));
+            const auto name = std::format("{}_{}", kernel_operations[i / kernel_type_names.size()],
+                                          kernel_type_names[i % kernel_type_names.size()]);
+            if (cudaLibraryGetKernel(&kernels[i], library, name.c_str()) != cudaSuccess) {
+                throw std::runtime_error(std::format("there is no kernel {} in {}", name, LOFI_KERNELS));
             }
         }
         return kernels;
@@ -124,9 +150,6 @@ inline cudaKernel_t get_kernel(const size_t i) {
  */
 template <typename... Args>
 void launch(const size_t kernel, const size_t num_elements, Args... args) {
-    if (num_elements == 0) {
-        return;
-    }
     constexpr size_t threads = 256;
     const size_t blocks = (num_elements + threads - 1) / threads;
     if (blocks > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -138,18 +161,57 @@ void launch(const size_t kernel, const size_t num_elements, Args... args) {
 }
 
 /**
- * @brief The layout with as many dimensions as all kernels use
+ * @brief Arrays with the same extents, as arguments of a kernel
+ *
+ * Dimensions that are next to each other in all arrays are joined. Most arrays then have only one, and
+ * kernels are faster with fewer dimensions.
  */
-inline lofi::View<MAX_RANK> kernel_view(const Layout &layout) {
-    extent_type extents = layout.extents();
-    Dims<size_t> all;
-    for (size_t i = extents.size(); i < MAX_RANK; ++i) {
-        all.push_back(1);
+template <typename... T>
+std::tuple<lofi::TensorView<T>...> kernel_views(const Elements<T, Device::CUDA> &...arrays) {
+    const Layout layouts[] = {arrays.layout...};
+    for (const Layout &layout : layouts) {
+        assert_equal_extents(layout.extents(), layouts[0].extents());
     }
-    for (const size_t extent : extents) {
-        all.push_back(extent);
+    const auto dims = loop_dims(layouts); // Starts with the last dimension
+
+    const auto make_view = [&](const size_t k) {
+        extent_type extents;
+        stride_type strides;
+        for (size_t axis = MAX_RANK; axis-- > 0;) {
+            extents.push_back(axis < dims.size() ? dims[axis].size : 1);
+            strides.push_back(axis < dims.size() ? dims[axis].strides[k] : 0);
+        }
+        const auto joined = or_throw(Layout::create(extents, strides, layouts[k].offset()));
+        return or_throw(lofi::View<MAX_RANK>::create(joined));
+    };
+    return [&]<size_t... K>(std::index_sequence<K...>) {
+        return std::tuple{lofi::TensorView<T>{arrays.data, make_view(K)}...};
+    }(std::index_sequence_for<T...>{});
+}
+
+/**
+ * @brief out = func(x...) for each element. func has to be one of the formulas in lofi/shared/functions.hpp.
+ */
+template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
+void compute_elements(const Func func, const Elements<T, Device::CUDA> &out, const In &...x) {
+    if (out.layout.size() == 0) {
+        return;
     }
-    return or_throw(lofi::View<MAX_RANK>::create(or_throw(layout.broadcast(all))));
+    std::apply([&](const auto &...views) { launch(find_kernel<T>(Func::name), out.layout.size(), views..., func); },
+               kernel_views(out, Elements<const T, Device::CUDA>{x.data, x.layout}...));
+}
+
+template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
+void compute_elements_parallel(const Func func, const Elements<T, Device::CUDA> &out, const In &...x) {
+    compute_elements(func, out, x...);
+}
+
+/**
+ * @brief x = func(x, y...) for each element
+ */
+template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
+void update_elements(const Func func, const Elements<T, Device::CUDA> &x, const In &...y) {
+    compute_elements(func, x, x, y...);
 }
 
 /**
@@ -157,14 +219,18 @@ inline lofi::View<MAX_RANK> kernel_view(const Layout &layout) {
  */
 template <typename T>
 void add_elements(const Elements<T, Device::CUDA> &y, const Elements<T, Device::CUDA> &x) {
-    assert_equal_extents(y.layout.extents(), x.layout.extents());
-    launch(find_kernel<T>("add"), y.layout.size(), y.data, static_cast<const T *>(x.data), kernel_view(y.layout),
-           kernel_view(x.layout), y.layout.has_repeats());
+    if (y.layout.size() == 0) {
+        return;
+    }
+    const auto [y_view, x_view] = kernel_views(y, Elements<const T, Device::CUDA>{x.data, x.layout});
+    launch(find_kernel<T>("accumulate"), y.layout.size(), y_view, x_view, y.layout.has_repeats());
 }
 
 template <typename T>
 void fill_elements(const Elements<T, Device::CUDA> &y, const T &value) {
-    launch(find_kernel<T>("fill"), y.layout.size(), y.data, kernel_view(y.layout), value);
+    if (y.layout.size() > 0) {
+        launch(find_kernel<T>("fill"), y.layout.size(), std::get<0>(kernel_views(y)), value);
+    }
 }
 
 /**

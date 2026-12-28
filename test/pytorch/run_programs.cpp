@@ -3,6 +3,8 @@
  *
  * Reads one instruction per line from stdin, such as `matmul 0 2`. Tensors are numbered in the order
  * in which they are created. An instruction that throws ends its program.
+ *
+ * With RUN_ON_GPU, all tensors are on the GPU, and only the operations that have kernels exist.
  */
 #include <cstdlib>
 #include <functional>
@@ -17,7 +19,14 @@
 
 #include <lofi/tensor.hpp>
 
-using Floats = Tensor<double>;
+#ifdef RUN_ON_GPU
+#include <lofi/cuda.hpp>
+constexpr Device device = Device::CUDA;
+#else
+constexpr Device device = Device::CPU;
+#endif
+
+using Floats = Tensor<double, device>;
 using Indexes = Tensor<size_t>;
 
 /**
@@ -59,11 +68,12 @@ class Arguments {
     }
 
     Floats new_tensor(const extent_type &extents) {
-        Floats out(extents);
+        Tensor<double> out(extents);
         for (auto &x : out) {
             x = number();
         }
-        return out;
+        no_grad ng_;
+        return out.to<device>();
     }
 
     Indexes indexes() {
@@ -132,13 +142,6 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"subtract", with_two_tensors([](const auto &x, const auto &y) { return x - y; })},
     {"multiply", with_two_tensors([](const auto &x, const auto &y) { return x * y; })},
     {"divide", with_two_tensors([](const auto &x, const auto &y) { return x / y; })},
-    {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
-    {"matmul_add",
-     [](Arguments &args) {
-         const Floats x = args.tensor();
-         const Floats y = args.tensor();
-         return matmul_add(x, y, args.tensor());
-     }},
 
     {"add_number", with_number([](const auto &x, double y) { return x + y; })},
     {"multiply_number", with_number([](const auto &x, double y) { return x * y; })},
@@ -152,6 +155,23 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"tanh", with_tensor([](const auto &x, auto &) { return x.tanh(); })},
     {"erf", with_tensor([](const auto &x, auto &) { return x.erf(); })},
     {"gelu", with_tensor([](const auto &x, auto &) { return gelu(x); })},
+    {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
+    {"sum_all", with_tensor([](const auto &x, auto &) { return x.sum(); })},
+    {"mean_all", with_tensor([](const auto &x, auto &) { return x.mean(); })},
+
+    {"standardize", with_axis([](const auto &x, auto axis) { return x.standardize(axis, 0.01).values; })},
+    {"sum", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.sum(axis, keep); })},
+    {"mean", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.mean(axis, keep); })},
+
+#ifndef RUN_ON_GPU
+    // These have no kernels yet
+    {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
+    {"matmul_add",
+     [](Arguments &args) {
+         const Floats x = args.tensor();
+         const Floats y = args.tensor();
+         return matmul_add(x, y, args.tensor());
+     }},
     {"through_float", with_tensor([](const auto &x, auto &) { return x.template to<float>().template to<double>(); })},
     {"through_float16",
      with_tensor([](const auto &x, auto &) { return x.template to<std::float16_t>().template to<double>(); })},
@@ -159,23 +179,16 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"through_bfloat16", with_tensor([](const auto &x, auto &) {
          return x.template to<float>().template to<std::bfloat16_t>().template to<float>().template to<double>();
      })},
-    {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
-    {"sum_all", with_tensor([](const auto &x, auto &) { return x.sum(); })},
-    {"mean_all", with_tensor([](const auto &x, auto &) { return x.mean(); })},
-
     {"softmax", with_axis([](const auto &x, auto axis) { return x.softmax(axis); })},
     {"log_softmax", with_axis([](const auto &x, auto axis) { return x.log_softmax(axis); })},
-    {"standardize", with_axis([](const auto &x, auto axis) { return x.standardize(axis, 0.01).values; })},
-    {"sum", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.sum(axis, keep); })},
-    {"mean", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.mean(axis, keep); })},
     {"max", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.max(axis, keep).values; })},
-
     {"index", with_tensor([](const auto &x, auto &args) { return x[args.indexes()]; })},
     {"cross_entropy", with_tensor([](const auto &x, auto &args) { return cross_entropy(x, args.indexes()); })},
     {"gather", with_tensor([](const auto &x, auto &args) {
          const size_t axis = args.integer();
          return x.gather(axis, args.indexes());
      })},
+#endif
 };
 
 void print(const std::string &name, const Floats &x) {
@@ -183,7 +196,7 @@ void print(const std::string &name, const Floats &x) {
     for (const size_t extent : x.extents()) {
         std::cout << " " << extent;
     }
-    for (const double value : x) {
+    for (const double value : x.to<Device::CPU>()) {
         std::cout << " " << value;
     }
     std::cout << "\n";
@@ -221,6 +234,12 @@ const std::map<std::string, std::function<void(Arguments &)>> commands = {
 };
 
 int main() {
+#ifdef RUN_ON_GPU
+    int num_gpus = 0;
+    if (cudaGetDeviceCount(&num_gpus) != cudaSuccess || num_gpus == 0) {
+        return 77; // Skips the test
+    }
+#endif
     std::vector<Floats> tensors;
     bool failed = false;
     std::cout << std::setprecision(17);

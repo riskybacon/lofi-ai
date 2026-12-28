@@ -50,6 +50,18 @@ add_test(NAME compare_random_programs
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs>
 )
 
+# The same on the GPU, with the operations that have kernels
+if(TARGET lofi_cuda)
+    add_executable(run_programs_on_gpu run_programs.cpp)
+    target_include_directories(run_programs_on_gpu PRIVATE ${INCLUDE_DIRS})
+    target_link_libraries(run_programs_on_gpu PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+    target_compile_definitions(run_programs_on_gpu PRIVATE RUN_ON_GPU)
+    add_test(NAME compare_random_programs_on_gpu
+        COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs_on_gpu> --gpu
+    )
+    set_tests_properties(compare_random_programs_on_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS pytorch)
+endif()
+
 # Compares the training of a GPT with PyTorch
 add_executable(train_gpt train_gpt.cpp)
 target_include_directories(train_gpt PRIVATE ${INCLUDE_DIRS})

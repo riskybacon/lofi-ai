@@ -223,7 +223,7 @@ class Tensor {
         }
 
         // If y is another view of the same elements, some of them could change before they are used
-        const auto unchanged = [&](const Tensor &y) {
+        [[maybe_unused]] const auto unchanged = [&](const Tensor &y) {
             const bool same_data = values() == y.values() && layout() != y.layout();
             return same_data ? elementwise(lofi::Copy{}, y) : y;
         };

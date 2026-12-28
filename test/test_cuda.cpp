@@ -104,6 +104,64 @@ void test_gradients() {
     is_equal(numbers.grad(), Tensor<T>::ones({7, 300}));
 }
 
+/**
+ * @brief Every formula, with the same result and the same gradients as on the CPU
+ *
+ * compare_random_programs.py also compares small tensors with PyTorch. These are larger than one block of threads.
+ */
+template <typename T>
+void test_elementwise() {
+    const auto check = [](const auto &func) {
+        // Between 0.5 and 2, so that log() and divisions work
+        auto x = Tensor<T>::randn({7, 6, 50}, gen).tanh() * T(0.75) + T(1.25);
+        auto y = Tensor<T>::randn({6, 1}, gen).tanh() * T(0.75) + T(1.25);
+        const auto weights = Tensor<T>::randn({50, 7, 6}, gen);
+
+        const auto on_cpu = func(x, y).transpose(1, 2).transpose(0, 1);
+        on_cpu.backward(weights);
+        const auto x_grad = x.grad().copy();
+        const auto y_grad = y.grad().copy();
+        x.zero_grad();
+        y.zero_grad();
+
+        const auto on_gpu = func(x.template to<CUDA>(), y.template to<CUDA>()).transpose(1, 2).transpose(0, 1);
+        on_gpu.backward(weights.template to<CUDA>());
+        is_close(on_gpu.template to<CPU>(), on_cpu);
+        is_close(x.grad(), x_grad);
+        is_close(y.grad(), y_grad);
+    };
+    check([](const auto &x, const auto &y) { return x + y; });
+    check([](const auto &x, const auto &y) { return y - x; });
+    check([](const auto &x, const auto &y) { return x * y; });
+    check([](const auto &x, const auto &y) { return y / x; });
+    check([](const auto &x, const auto &y) { return (x + 2) * (3 - y) / 4 - 1 / x; });
+    check([](const auto &x, const auto &y) { return x.pow(T(1.5)) * y.pow(0); });
+    check([](const auto &x, const auto &y) { return x.exp() + y.log(); });
+    check([](const auto &x, const auto &y) { return x.tanh() - y.erf(); });
+    check([](const auto &x, const auto &y) { return gelu(x - y); });
+    check([](const auto &x, const auto &y) { return x.transpose(0, 2).copy().transpose(0, 2) * y; });
+    check([](const auto &x, const auto &y) { return x.standardize(2, T(0.01)).values * y.mean(); });
+}
+
+void test_in_place() {
+    no_grad ng_;
+    auto x = Tensor<float>({2, 3}, {1, 2, 3, 4, 5, 6}).to<CUDA>();
+    x += 1;
+    x -= x.select(0, 0, KeepDim::True).copy();
+    is_equal(x.to<CPU>(), Tensor<float>({2, 3}, {0, 0, 0, 3, 3, 3}));
+    x.select(1, 2) *= 4;
+    x /= 2;
+    is_equal(x.to<CPU>(), Tensor<float>({2, 3}, {0, 0, 0, 1.5, 1.5, 6}));
+
+    // Uses the elements of the other view from before the change
+    auto y = Tensor<float>({4}, {1, 2, 3, 4}).to<CUDA>();
+    y.slice({{1, 4}}) += y.slice({{0, 3}});
+    is_equal(y.to<CPU>(), Tensor<float>({4}, {1, 3, 5, 7}));
+    auto square = Tensor<float>({2, 2}, {1, 2, 3, 4}).to<CUDA>();
+    square += square.transpose(0, 1);
+    is_equal(square.to<CPU>(), Tensor<float>({2, 2}, {2, 5, 5, 8}));
+}
+
 void test_changed_values() {
     // The copy back doesn't need the values, so changing them is allowed, like for copy()
     auto x = Tensor<float>::ones({3});
@@ -163,6 +221,9 @@ int main(int, char **argv) {
     test_fill<double>();
     test_gradients<float>();
     test_gradients<double>();
+    test_elementwise<float>();
+    test_elementwise<double>();
+    test_in_place();
     test_changed_values();
     test_memory();
     test_errors();

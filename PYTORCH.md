@@ -133,6 +133,7 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
 * Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `gelu` and `pow` with a number
 * `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation. Convert one of them with `to()`.
-* On the GPU: everything except copies to and from the CPU, views, filling, `sum` and `backward`
+* On the GPU: `matmul`, `max`, `softmax`, `cross_entropy`, indexing, converting the element type, and math with
+  other types than `float` and `double`
 * Gradients of gradients, like with `create_graph=True`
 * Optimizers other than `Adam`, and its options other than `betas` and `eps`

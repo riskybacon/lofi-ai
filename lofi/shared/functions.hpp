@@ -2,7 +2,8 @@
  * @brief Formulas for one element
  *
  * Each of these is one loop on the CPU, and one kernel on the GPU. nvcc compiles the kernels separately
- * from the rest of the program, so they can only use formulas that have a name here.
+ * from the rest of the program, so they can only use formulas that have a name here. A new formula also needs
+ * a line in lofi/cuda/kernels.cu, and in kernel_operations in lofi/cuda.hpp.
  *
  * A formula with tensors, like `out.grad() * (cdf + x * pdf)`, is easier to write, but computes one tensor
  * for each operation in it. A name for the whole formula, like GeluGradient, avoids that. It is only worth
@@ -17,6 +18,8 @@
 namespace lofi {
 
 struct Copy {
+    static constexpr const char *name = "copy";
+
     template <typename T>
     constexpr T operator()(const T x) const {
         return x;
@@ -24,6 +27,8 @@ struct Copy {
 };
 
 struct Add {
+    static constexpr const char *name = "add";
+
     template <typename T>
     constexpr T operator()(const T x, const T y) const {
         return x + y;
@@ -31,6 +36,8 @@ struct Add {
 };
 
 struct Subtract {
+    static constexpr const char *name = "subtract";
+
     template <typename T>
     constexpr T operator()(const T x, const T y) const {
         return x - y;
@@ -38,6 +45,8 @@ struct Subtract {
 };
 
 struct Multiply {
+    static constexpr const char *name = "multiply";
+
     template <typename T>
     constexpr T operator()(const T x, const T y) const {
         return x * y;
@@ -45,6 +54,8 @@ struct Multiply {
 };
 
 struct Divide {
+    static constexpr const char *name = "divide";
+
     template <typename T>
     constexpr T operator()(const T x, const T y) const {
         return x / y;
@@ -55,41 +66,55 @@ struct Divide {
 
 template <typename T>
 struct AddNumber {
+    static constexpr const char *name = "add_number";
+
     T number;
     constexpr T operator()(const T x) const { return x + number; }
 };
 
 template <typename T>
 struct MultiplyNumber {
+    static constexpr const char *name = "multiply_number";
+
     T number;
     constexpr T operator()(const T x) const { return x * number; }
 };
 
 template <typename T>
 struct DivideNumber {
+    static constexpr const char *name = "divide_number";
+
     T number;
     constexpr T operator()(const T x) const { return x / number; }
 };
 
 template <typename T>
 struct NumberSubtract {
+    static constexpr const char *name = "number_subtract";
+
     T number;
     constexpr T operator()(const T x) const { return number - x; }
 };
 
 template <typename T>
 struct NumberDivide {
+    static constexpr const char *name = "number_divide";
+
     T number;
     constexpr T operator()(const T x) const { return number / x; }
 };
 
 template <std::floating_point T>
 struct Pow {
+    static constexpr const char *name = "pow";
+
     T exponent;
     constexpr T operator()(const T x) const { return std::pow(x, exponent); }
 };
 
 struct Exp {
+    static constexpr const char *name = "exp";
+
     template <std::floating_point T>
     constexpr T operator()(const T x) const {
         return std::exp(x);
@@ -97,6 +122,8 @@ struct Exp {
 };
 
 struct Log {
+    static constexpr const char *name = "log";
+
     template <std::floating_point T>
     constexpr T operator()(const T x) const {
         return std::log(x);
@@ -104,6 +131,8 @@ struct Log {
 };
 
 struct Tanh {
+    static constexpr const char *name = "tanh";
+
     template <std::floating_point T>
     constexpr T operator()(const T x) const {
         return std::tanh(x);
@@ -111,6 +140,8 @@ struct Tanh {
 };
 
 struct Erf {
+    static constexpr const char *name = "erf";
+
     template <std::floating_point T>
     constexpr T operator()(const T x) const {
         return std::erf(x);
@@ -134,6 +165,8 @@ constexpr T normal_pdf(const T x) {
 }
 
 struct Gelu {
+    static constexpr const char *name = "gelu";
+
     template <std::floating_point T>
     constexpr T operator()(const T x) const {
         return x * normal_cdf(x);
@@ -144,6 +177,8 @@ struct Gelu {
  * @brief The gradient of x, from the gradient of y = Gelu(x)
  */
 struct GeluGradient {
+    static constexpr const char *name = "gelu_gradient";
+
     template <std::floating_point T>
     constexpr T operator()(const T y_grad, const T x) const {
         return y_grad * (normal_cdf(x) + x * normal_pdf(x));

@@ -72,6 +72,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | --- | --- |
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
+| `lofi/shared/tensor_view.hpp` | `TensorView`: what a kernel gets instead of a `Tensor` |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
 | `lofi/device.hpp` | `Device`, and how to get memory on it |
@@ -164,6 +165,10 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - `add_grad()` also handles inputs that were broadcast.
 - Combine existing operations if that is fast enough. They already have gradients. If it isn't, see
   `gelu()` for an operation with named formulas.
+- An element-wise formula needs a name in `lofi/shared/functions.hpp`. For the GPU, add it to `KERNELS` in
+  `lofi/cuda/kernels.cu`, to `kernel_operations` in `lofi/cuda.hpp` and to `test/test_cuda.cpp`.
+- In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
+  memory. This made the first version of these kernels 3 times slower.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
   `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
   separate gradients.
@@ -189,9 +194,10 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
       `Elements` gets the device in its type, like `Vector` in the `gpu` branch, so that a loop on the CPU
       can't use GPU memory. CUDA errors become exceptions with the file and the line.
-- [ ] Kernels for element-wise operations, sums and indexing. `matmul` with cuBLAS, and then with
-      tiles, to compare the two. One kernel template for all element-wise formulas. Tests of tiles count
-      how often each element is visited, like `touch_elements_once` in the `gpu` branch.
+- [x] Kernels for element-wise operations: one template for all formulas
+- [ ] Kernels for indexing and `max`, and for `sum`, which works but uses atomic additions
+- [ ] `matmul` on the GPU with cuBLAS, and then with tiles, to compare the two. Tests of tiles count how
+      often each element is visited, like `touch_elements_once` in the `gpu` branch.
 - [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit
       floats. The weights stay `float` in training. `matmul` doesn't support 16-bit floats yet, and
       the `eps` of `Adam` is 0 in FP16.

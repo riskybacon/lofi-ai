@@ -5,7 +5,9 @@ A program creates a few tensors, applies random operations to them, and calls ba
 PyTorch while it is created. run_programs.cpp then runs the same instructions with Tensor. The
 extents, values, gradients and errors must be the same.
 
-Usage: python3 compare_random_programs.py PATH_TO_RUN_PROGRAMS [SEED] [NUMBER_OF_PROGRAMS]
+Usage: python3 compare_random_programs.py PATH_TO_RUN_PROGRAMS [SEED] [NUMBER_OF_PROGRAMS] [--gpu]
+
+With --gpu, only operations that have kernels are used.
 """
 import random
 import subprocess
@@ -328,7 +330,7 @@ class Program:
         """The extents don't fit, so both must refuse this"""
         i = self.create([2, 3])
         j = self.create([2, 4])
-        self.instructions.append(f"{random.choice(['add', 'multiply', 'matmul'])} {i} {j}")
+        self.instructions.append(f"{random.choice([name for name in ['add', 'multiply', 'matmul'] if name in OPERATIONS])} {i} {j}")
         self.expected.append(None)
 
     def compare_gradients(self):
@@ -362,6 +364,10 @@ OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtrac
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]
 OPERATIONS += ["through_float", "through_float16", "through_bfloat16"]
+
+
+NOT_ON_GPU = ["matmul", "matmul_add", "max", "softmax", "log_softmax", "index", "gather", "cross_entropy"]
+NOT_ON_GPU += ["through_float", "through_float16", "through_bfloat16"]
 
 
 def with_number(x, func):
@@ -418,9 +424,12 @@ def check(program, lines):
 
 
 def main():
-    executable = sys.argv[1]
-    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    num_programs = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
+    arguments = [argument for argument in sys.argv[1:] if argument != "--gpu"]
+    if "--gpu" in sys.argv:
+        OPERATIONS[:] = [name for name in OPERATIONS if name not in NOT_ON_GPU]
+    executable = arguments[0]
+    seed = int(arguments[1]) if len(arguments) > 1 else 1
+    num_programs = int(arguments[2]) if len(arguments) > 2 else 2000
 
     torch.set_default_dtype(torch.float64)
     torch.set_num_threads(1)
@@ -429,8 +438,12 @@ def main():
 
     programs = [Program() for _ in range(num_programs)]
     text = "".join("program\n" + "\n".join(program.instructions) + "\n" for program in programs)
-    output = subprocess.run([executable], input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
-    outputs = output.split("program\n")[1:]
+    result = subprocess.run([executable], input=text, stdout=subprocess.PIPE, text=True)
+    if result.returncode == 77:
+        print("There is no GPU")
+        return 77
+    result.check_returncode()
+    outputs = result.stdout.split("program\n")[1:]
     assert len(outputs) == num_programs
 
     num_different = 0
