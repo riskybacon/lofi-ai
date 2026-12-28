@@ -201,6 +201,11 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   multiplications, and the iterator only adds.
 - Don't take loaded numbers apart before they are needed, because that also waits for them. Count the instructions of
   the main loop: calculating addresses and masks took longer than the tensor cores.
+- Blocks that run at the same time should read the same tiles, see `matmul()` in `lofi/cuda/kernels.cu`. Going through the
+  results in squares and not in rows made large matmuls up to 1.1 times faster.
+- Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
+- Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
+  prepared the next input.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
   tiles have to be known when the kernels are compiled, so compile several and choose one when the program runs.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
@@ -232,8 +237,8 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Kernels for indexing, `max` and `sum`
 - [x] `matmul` on the GPU with cuBLAS
 - [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` reads BF16, or rounds `float` to it while it copies
-      tiles to shared memory. For the sizes of the GPT, it takes 0.7 to 1.2 of the time of cuBLAS with BF16. For large
-      matrices, cuBLAS is 1.5 times faster. No operation of `Tensor` uses it yet.
+      tiles to shared memory. For the sizes of the GPT, it takes 0.7 to 1.1 of the time of cuBLAS with BF16. For large
+      matrices, cuBLAS is 1.2 times faster. No operation of `Tensor` uses it yet.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

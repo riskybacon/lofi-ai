@@ -340,7 +340,7 @@ void test_tensor_cores() {
         }
     }
     check(integers({40, 70}), integers({90, 40}), transposed, transposed);
-    check(integers({1000, 104}), integers({104, 1016}), same, same); // With large tiles
+    check(integers({1000, 136}), integers({136, 1016}), same, same); // With large tiles
 
     // Whole rows have addresses that are multiples of 16 bytes, but the matrices end earlier. The kernels also read
     // what comes after the end, which must not change the result.
@@ -354,9 +354,9 @@ void test_tensor_cores() {
         return x;
     };
     for (const size_t m : {60, 1000}) { // With small and large tiles
-        for (const size_t k : {33, 98, 99, 101}) {
+        for (const size_t k : {33, 162, 163, 165}) {
             check(
-                infinite_after({m, 104}, k), infinite_after({k, 1016}, 1011),
+                infinite_after({m, 168}, k), infinite_after({k, 1016}, 1011),
                 [&](const auto &x) { return x.slice({{0, m}, {0, k}}); },
                 [&](const auto &x) { return x.slice({{0, k}, {0, 1011}}); });
         }

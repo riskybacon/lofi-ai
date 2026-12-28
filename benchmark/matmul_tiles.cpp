@@ -28,6 +28,7 @@ struct Shape {
     lofi::MatmulTiles tiles;
     std::string kernel_name;
     cudaKernel_t kernel = nullptr;
+    unsigned group_rows = 1;
 
     size_t num_blocks(const size_t rows, const size_t columns) const {
         return ((rows + tiles.block - 1) / tiles.block) * ((columns + tiles.block - 1) / tiles.block);
@@ -42,7 +43,8 @@ struct Shape {
         auto out_view = matrix_view(out.elements(), batch);
         auto a_view = view(a);
         auto b_view = view(b);
-        std::array<void *, 3> args = {&out_view, &a_view, &b_view};
+        unsigned rows = group_rows;
+        std::array<void *, 4> args = {&out_view, &a_view, &b_view, &rows};
         const auto blocks = static_cast<unsigned>(num_blocks(out.extents(0), out.extents(1)));
         check_cuda(cudaLaunchKernel(static_cast<const void *>(kernel), dim3(blocks), dim3(tiles.threads), args.data(),
                                     0, cuda_stream()));
@@ -62,6 +64,7 @@ std::vector<Shape> load_shapes(const std::string &type) {
     check_cuda(cudaLibraryLoadFromFile(&library, TILE_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
     for (Shape &shape : shapes) {
         check_cuda(cudaLibraryGetKernel(&shape.kernel, library, (shape.kernel_name + "_" + type).c_str()));
+        shape.group_rows = matmul_group_rows(max_active_blocks(shape.kernel, shape.tiles.threads));
     }
     return shapes;
 }

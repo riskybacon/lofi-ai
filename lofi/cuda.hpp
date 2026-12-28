@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <format>
@@ -234,12 +235,12 @@ void launch_blocks(const size_t kernel, const size_t blocks, const unsigned thre
  *
  * This depends on the number of cores, and on the registers and the shared memory that the kernel needs.
  */
-inline size_t max_active_blocks(const size_t kernel, const unsigned threads) {
+inline size_t max_active_blocks(const cudaKernel_t kernel, const unsigned threads) {
     int cores = 0;
     check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
     int blocks_per_core = 0;
-    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_core, static_cast<const void *>(get_kernel(kernel)), static_cast<int>(threads), 0));
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_core, static_cast<const void *>(kernel),
+                                                             static_cast<int>(threads), 0));
     return static_cast<size_t>(cores) * static_cast<size_t>(blocks_per_core);
 }
 
@@ -493,6 +494,15 @@ lofi::MatrixView<T> matrix_view(const Elements<T, Device::CUDA> &x, const extent
 }
 
 /**
+ * @brief How many rows of tiles the blocks of a matmul with tensor cores compute at once, see matmul() in kernels.cu
+ *
+ * @param active_blocks How many of them run at the same time
+ */
+inline unsigned matmul_group_rows(const size_t active_blocks) {
+    return std::max(1u, static_cast<unsigned>(std::sqrt(static_cast<double>(active_blocks))));
+}
+
+/**
  * @brief out = a @ b with tensor cores, which multiply 16-bit floats (BF16)
  *
  * a and b are rounded to BF16 if they aren't in it yet. If they are, this is faster, because it reads less memory.
@@ -520,25 +530,32 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<In, Device
     const auto a_view = as_input(a);
     const auto b_view = as_input(b);
     const bool aligned = a_view.has_aligned_rows() && b_view.has_aligned_rows();
-    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles) {
-        launch_blocks(kernel, num_blocks(tiles), tiles.threads, matrix_view(out, batch), a_view, b_view);
+    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles, const size_t active_blocks) {
+        launch_blocks(kernel, num_blocks(tiles), tiles.threads, matrix_view(out, batch), a_view, b_view,
+                      matmul_group_rows(active_blocks));
     };
     constexpr bool converts = std::same_as<In, T>;
     if (!aligned) {
-        start(find_kernel<T>(converts ? "matmul_bf16" : "matmul_of_bf16"), lofi::SMALL_MATMUL_TILES);
+        constexpr size_t kernel = find_kernel<T>(converts ? "matmul_bf16" : "matmul_of_bf16");
+        static const size_t active_blocks = max_active_blocks(get_kernel(kernel), lofi::SMALL_MATMUL_TILES.threads);
+        start(kernel, lofi::SMALL_MATMUL_TILES, active_blocks);
         return;
     }
     constexpr size_t small = find_kernel<T>(converts ? "aligned_matmul_bf16" : "aligned_matmul_of_bf16");
     constexpr size_t large = find_kernel<T>(converts ? "large_matmul_bf16" : "large_matmul_of_bf16");
-    // A large block has up to 4 times as many results as a small one, in about 3 times the time. The GPU computes
-    // blocks in rounds, and a round that isn't full takes about as long. For 260 random sizes on an Orin that weren't
-    // used to find this rule, it was 1% slower than the best choice on average.
-    static const size_t round = max_active_blocks(large, lofi::LARGE_MATMUL_TILES.threads);
-    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + round - 1) / round;
-    if (num_blocks(lofi::SMALL_MATMUL_TILES) <= 3 * large_rounds * round) {
-        start(small, lofi::SMALL_MATMUL_TILES);
+    // Large blocks read each element less often, which doesn't help if the sums are short. Otherwise, the number of
+    // rounds decides, because a round that isn't full takes about as long. A round of large blocks takes a bit longer
+    // than one of small blocks. For 1,000 random sizes on an Orin, this was about 1% slower than the best choice on
+    // average.
+    static const size_t active_small = max_active_blocks(get_kernel(small), lofi::SMALL_MATMUL_TILES.threads);
+    static const size_t active_large = max_active_blocks(get_kernel(large), lofi::LARGE_MATMUL_TILES.threads);
+    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
+    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
+    const bool short_sums = a.layout.extents(a.layout.rank() - 1) <= lofi::LARGE_MATMUL_TILES.block;
+    if (short_sums || 4 * small_rounds < 5 * large_rounds) {
+        start(small, lofi::SMALL_MATMUL_TILES, active_small);
     } else {
-        start(large, lofi::LARGE_MATMUL_TILES);
+        start(large, lofi::LARGE_MATMUL_TILES, active_large);
     }
 }
 

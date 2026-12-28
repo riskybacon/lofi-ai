@@ -391,15 +391,27 @@ class TileCopy {
      */
     template <typename Out, size_t Padding>
     __device__ void write(TileBuffer<Out, Rows, Columns, Padding> &out) const {
+        // Two versions of the same loop, because removing elements takes many instructions
+        if (Aligned && num_columns_ < Columns) {
+            write<true>(out);
+        } else {
+            write<false>(out);
+        }
+    }
+
+  private:
+    /**
+     * @tparam AtEnd Whether the tile is at the end of the array, so that some of the loaded elements aren't in it
+     */
+    template <bool AtEnd, typename Out, size_t Padding>
+    __device__ void write(TileBuffer<Out, Rows, Columns, Padding> &out) const {
 #pragma unroll
         for (unsigned i = 0; i < rows_per_thread; ++i) {
             auto loaded = loaded_[i];
-            if constexpr (Aligned) {
-                if (num_columns_ < Columns) { // Only at the end of the array, because this takes many instructions
+            if constexpr (Aligned && AtEnd) {
 #pragma unroll
-                    for (unsigned word = 0; word < sizeof(Words) / 4; ++word) {
-                        loaded.x[word] &= mask(word);
-                    }
+                for (unsigned word = 0; word < sizeof(Words) / 4; ++word) {
+                    loaded.x[word] &= mask(word);
                 }
             }
             Out *const to = &out[row(i), column()];
@@ -497,11 +509,15 @@ struct TensorCore {
 
 /**
  * @brief The shared memory of a block, see matmul()
+ *
+ * @tparam In The element type of the inputs in GPU memory
  */
-template <MatmulTiles Sizes>
+template <MatmulTiles Sizes, typename In>
 struct MatmulBuffers {
-    static constexpr size_t shared_size = 32; // How many columns of a and rows of b it contains
-    static constexpr size_t padding = 8;      // See TileBuffer
+    // How many columns of a and rows of b it contains. More are faster, because the threads wait for each other less
+    // often, but each thread needs registers for the bytes that it reads ahead.
+    static constexpr size_t shared_size = 128 / sizeof(In);
+    static constexpr size_t padding = 8; // See TileBuffer
 
     TileBuffer<__nv_bfloat16, Sizes.block, shared_size, padding> a;
     TileBuffer<__nv_bfloat16, shared_size, Sizes.block, padding> b;
@@ -509,15 +525,59 @@ struct MatmulBuffers {
 };
 
 /**
+ * @brief Write the results of a warp to GPU memory
+ *
+ * They go through shared memory, so that the warp writes whole rows. That is faster.
+ *
+ * @tparam Whole Whether all of them belong to the array, and one instruction can write 16 bytes of a row
+ * @param tile Where they belong
+ */
+template <bool Whole, typename T, size_t PartRows, size_t PartColumns, typename Tile>
+__device__ void write_products(T *out, const Tile &tile, const TensorCore (&products)[PartRows][PartColumns],
+                               TileBuffer<float, TensorCore::size, TensorCore::size> &buffer) {
+    constexpr size_t size = TensorCore::size;
+    constexpr unsigned neighbors = Whole ? 16 / sizeof(T) : 1;
+    const auto parts = tile.template divide<size, size>();
+#pragma unroll
+    for (unsigned i = 0; i < PartRows; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < PartColumns; ++j) {
+            const auto part = parts[i, j];
+            products[i][j].store(buffer);
+            __syncwarp();
+#pragma unroll
+            for (unsigned element = threadIdx.x % 32 * neighbors; element < size * size; element += 32 * neighbors) {
+                const unsigned row = element / size;
+                const unsigned column = element % size;
+                if constexpr (Whole && std::is_same_v<T, float>) {
+                    // As one value. The compiler split the write again if this read four numbers.
+                    *reinterpret_cast<uint4 *>(&out[part[row, column]]) =
+                        *reinterpret_cast<const uint4 *>(&buffer[row, column]);
+                } else if constexpr (Whole) {
+#pragma unroll
+                    for (unsigned k = 0; k < neighbors; ++k) {
+                        out[part[row, column + k]] = buffer[row, column + k];
+                    }
+                } else if (part.contains(row, column)) {
+                    out[part[row, column]] = buffer[row, column];
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
+
+/**
  * @brief The tile of one block, see matmul()
  */
 template <MatmulTiles Sizes, bool Aligned, typename T, typename In>
-__device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const In *a, const In *b,
-                            const typename Tiles<Sizes.block, Sizes.block>::Tile &out_tile,
-                            typename Tiles<Sizes.block, 32>::template Iterator<1> a_tile,
-                            typename Tiles<32, Sizes.block>::template Iterator<0> b_tile) {
+__device__ void
+matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
+            const typename Tiles<Sizes.block, Sizes.block>::Tile &out_tile,
+            typename Tiles<Sizes.block, MatmulBuffers<Sizes, In>::shared_size>::template Iterator<1> a_tile,
+            typename Tiles<MatmulBuffers<Sizes, In>::shared_size, Sizes.block>::template Iterator<0> b_tile) {
     constexpr size_t size = TensorCore::size;
-    constexpr size_t shared_size = MatmulBuffers<Sizes>::shared_size;
+    constexpr size_t shared_size = MatmulBuffers<Sizes, In>::shared_size;
     constexpr unsigned num_warps = Sizes.threads / 32;
     constexpr unsigned warps_per_row = Sizes.block / Sizes.warp_columns;
     constexpr unsigned part_rows = Sizes.warp_rows / size;
@@ -575,27 +635,13 @@ __device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const In *a, 
         __syncthreads(); // Before the next step changes the buffers
     }
 
-    // Through shared memory, so that a warp writes whole rows to GPU memory. That is faster.
-    const auto parts = out_tile.template divide<Sizes.warp_rows, Sizes.warp_columns>()[warp_row, warp_column]
-                           .template divide<size, size>();
-    auto &buffer = buffers.out[warp];
-#pragma unroll
-    for (unsigned i = 0; i < part_rows; ++i) {
-#pragma unroll
-        for (unsigned j = 0; j < part_columns; ++j) {
-            const auto part = parts[i, j];
-            products[i][j].store(buffer);
-            __syncwarp();
-#pragma unroll
-            for (unsigned element = threadIdx.x % 32; element < size * size; element += 32) {
-                const unsigned part_row = element / size;
-                const unsigned part_column = element % size;
-                if (part.contains(part_row, part_column)) {
-                    out[part[part_row, part_column]] = buffer[part_row, part_column];
-                }
-            }
-            __syncwarp();
-        }
+    const auto tile = out_tile.template divide<Sizes.warp_rows, Sizes.warp_columns>()[warp_row, warp_column];
+    const auto address = reinterpret_cast<uintptr_t>(out + static_cast<ssize_t>(tile[0u, 0u]));
+    const bool aligned = tile.strides(1) == 1 && tile.strides(0) * sizeof(T) % 16 == 0 && address % 16 == 0;
+    if (aligned && tile.extents(0) == Sizes.warp_rows && tile.extents(1) == Sizes.warp_columns) {
+        write_products<true>(out, tile, products, buffers.out[warp]);
+    } else {
+        write_products<false>(out, tile, products, buffers.out[warp]);
     }
 }
 
@@ -605,16 +651,24 @@ __device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const In *a, 
  * Tensor cores multiply matrices with 16 x 16 elements. The threads of a warp do this together. The work is divided
  * into tiles, and each smaller tile is in faster memory. With SMALL_MATMUL_TILES:
  *
- * - The tile of a block has 64 x 64 results. Its inputs are copied to shared memory, 32 columns of a and 32 rows of b
- *   at once.
+ * - The tile of a block has 64 x 64 results. Its inputs are copied to shared memory, some columns of a and rows of b
+ *   at once, see MatmulBuffers.
  * - The tile of a warp has 32 x 32 results, which it adds up in registers.
  * - The tensor cores compute 16 x 16 results at once.
+ *
+ * Blocks with neighboring numbers run at about the same time. They read the same tiles of a if they are in the same
+ * row, and the same tiles of b if they are in the same column. If they form a square, they read the fewest different
+ * tiles, and find most of them in the cache.
+ *
+ * @param group_rows The number of rows of such a square
  */
 template <MatmulTiles Sizes, bool Aligned, typename T, typename In>
-__device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, const MatrixView<const In> &b) {
+__device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, const MatrixView<const In> &b,
+                       const unsigned group_rows) {
+    constexpr size_t shared_size = MatmulBuffers<Sizes, In>::shared_size;
     const Tiles<Sizes.block, Sizes.block> out_tiles(out.matrix);
-    const Tiles<Sizes.block, 32> a_tiles(a.matrix);
-    const Tiles<32, Sizes.block> b_tiles(b.matrix);
+    const Tiles<Sizes.block, shared_size> a_tiles(a.matrix);
+    const Tiles<shared_size, Sizes.block> b_tiles(b.matrix);
 
     // Which tile of which matrix this block computes
     unsigned block = blockIdx.x;
@@ -623,13 +677,18 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
         block /= static_cast<unsigned>(extent);
         return position;
     };
-    const unsigned column = next(out_tiles.count(1));
-    const unsigned row = next(out_tiles.count(0));
+    const unsigned rows = out_tiles.count(0);
+    const unsigned columns = out_tiles.count(1);
+    const unsigned position = next(size_t{rows} * columns);
+    const unsigned first_row = position / (group_rows * columns) * group_rows;
+    const unsigned rows_here = min(group_rows, rows - first_row); // The last group can have fewer
+    const unsigned row = first_row + position % (group_rows * columns) % rows_here;
+    const unsigned column = position % (group_rows * columns) / rows_here;
     const unsigned k = next(out.batch.extents(2));
     const unsigned j = next(out.batch.extents(1));
     const unsigned i = block;
 
-    __shared__ MatmulBuffers<Sizes> buffers;
+    __shared__ MatmulBuffers<Sizes, In> buffers;
     matmul_tile<Sizes, Aligned>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
                                 a_tiles.template along<1>(row).begin(), b_tiles.template along<0>(column).begin());
 }
@@ -660,6 +719,13 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
         compute_rows(func, n, team_size, a, b, c, d);                                                                  \
     }
 
+// Products with tensor cores, for inputs with the element type IN
+#define MATMUL_KERNEL(NAME, T, IN, TILES, ALIGNED)                                                                     \
+    __global__ void NAME##_##T(MatrixView<T> out, MatrixView<const IN> a, MatrixView<const IN> b,                      \
+                               unsigned group_rows) {                                                                  \
+        matmul<TILES, ALIGNED>(out, a, b, group_rows);                                                                 \
+    }
+
 #define KERNELS(T)                                                                                                     \
     __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x) { accumulate(y, x); }                       \
     __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t part_size,  \
@@ -682,27 +748,12 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                                   TensorView<T> grad, lofi::AdamStep<T> func) {                                        \
         update(func, parameter, mean, square, grad);                                                                   \
     }                                                                                                                  \
-    __global__ void matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {                 \
-        matmul<lofi::SMALL_MATMUL_TILES, false>(out, a, b);                                                            \
-    }                                                                                                                  \
-    __global__ void aligned_matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {         \
-        matmul<lofi::SMALL_MATMUL_TILES, true>(out, a, b);                                                             \
-    }                                                                                                                  \
-    __global__ void large_matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {           \
-        matmul<lofi::LARGE_MATMUL_TILES, true>(out, a, b);                                                             \
-    }                                                                                                                  \
-    __global__ void matmul_of_bf16_##T(MatrixView<T> out, MatrixView<const __nv_bfloat16> a,                           \
-                                       MatrixView<const __nv_bfloat16> b) {                                            \
-        matmul<lofi::SMALL_MATMUL_TILES, false>(out, a, b);                                                            \
-    }                                                                                                                  \
-    __global__ void aligned_matmul_of_bf16_##T(MatrixView<T> out, MatrixView<const __nv_bfloat16> a,                   \
-                                               MatrixView<const __nv_bfloat16> b) {                                    \
-        matmul<lofi::SMALL_MATMUL_TILES, true>(out, a, b);                                                             \
-    }                                                                                                                  \
-    __global__ void large_matmul_of_bf16_##T(MatrixView<T> out, MatrixView<const __nv_bfloat16> a,                     \
-                                             MatrixView<const __nv_bfloat16> b) {                                      \
-        matmul<lofi::LARGE_MATMUL_TILES, true>(out, a, b);                                                             \
-    }                                                                                                                  \
+    MATMUL_KERNEL(matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, false)                                                  \
+    MATMUL_KERNEL(aligned_matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, true)                                           \
+    MATMUL_KERNEL(large_matmul_bf16, T, T, lofi::LARGE_MATMUL_TILES, true)                                             \
+    MATMUL_KERNEL(matmul_of_bf16, T, __nv_bfloat16, lofi::SMALL_MATMUL_TILES, false)                                   \
+    MATMUL_KERNEL(aligned_matmul_of_bf16, T, __nv_bfloat16, lofi::SMALL_MATMUL_TILES, true)                            \
+    MATMUL_KERNEL(large_matmul_of_bf16, T, __nv_bfloat16, lofi::LARGE_MATMUL_TILES, true)                              \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     KERNEL_1(copy, T, lofi::Copy)                                                                                      \
     KERNEL_1(add_number, T, lofi::AddNumber<T>)                                                                        \
