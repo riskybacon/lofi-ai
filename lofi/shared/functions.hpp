@@ -1,9 +1,12 @@
 /**
  * @brief Formulas for one element
  *
- * Each of these is one loop on the CPU, and can be one kernel on the GPU. A formula with tensors, like
- * `out.grad() * (cdf + x * pdf)`, is easier to write, but computes one tensor for each operation in it.
- * That is only worth avoiding where a measurement shows that it takes long.
+ * Each of these is one loop on the CPU, and one kernel on the GPU. nvcc compiles the kernels separately
+ * from the rest of the program, so they can only use formulas that have a name here.
+ *
+ * A formula with tensors, like `out.grad() * (cdf + x * pdf)`, is easier to write, but computes one tensor
+ * for each operation in it. A name for the whole formula, like GeluGradient, avoids that. It is only worth
+ * it where a measurement shows that it takes long.
  */
 #pragma once
 
@@ -12,6 +15,107 @@
 #include <numbers>
 
 namespace lofi {
+
+struct Copy {
+    template <typename T>
+    constexpr T operator()(const T x) const {
+        return x;
+    }
+};
+
+struct Add {
+    template <typename T>
+    constexpr T operator()(const T x, const T y) const {
+        return x + y;
+    }
+};
+
+struct Subtract {
+    template <typename T>
+    constexpr T operator()(const T x, const T y) const {
+        return x - y;
+    }
+};
+
+struct Multiply {
+    template <typename T>
+    constexpr T operator()(const T x, const T y) const {
+        return x * y;
+    }
+};
+
+struct Divide {
+    template <typename T>
+    constexpr T operator()(const T x, const T y) const {
+        return x / y;
+    }
+};
+
+// The same with a number instead of one of the tensors
+
+template <typename T>
+struct AddNumber {
+    T number;
+    constexpr T operator()(const T x) const { return x + number; }
+};
+
+template <typename T>
+struct MultiplyNumber {
+    T number;
+    constexpr T operator()(const T x) const { return x * number; }
+};
+
+template <typename T>
+struct DivideNumber {
+    T number;
+    constexpr T operator()(const T x) const { return x / number; }
+};
+
+template <typename T>
+struct NumberSubtract {
+    T number;
+    constexpr T operator()(const T x) const { return number - x; }
+};
+
+template <typename T>
+struct NumberDivide {
+    T number;
+    constexpr T operator()(const T x) const { return number / x; }
+};
+
+template <std::floating_point T>
+struct Pow {
+    T exponent;
+    constexpr T operator()(const T x) const { return std::pow(x, exponent); }
+};
+
+struct Exp {
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return std::exp(x);
+    }
+};
+
+struct Log {
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return std::log(x);
+    }
+};
+
+struct Tanh {
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return std::tanh(x);
+    }
+};
+
+struct Erf {
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return std::erf(x);
+    }
+};
 
 /**
  * @brief The probability that a normally distributed number is smaller than x

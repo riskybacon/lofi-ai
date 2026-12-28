@@ -36,32 +36,43 @@ struct Standardized;
  * @brief A new tensor with func(x, others...) for each element. The inputs are broadcast to the same extents.
  *
  * This is only the computation. It isn't added to the graph.
+ *
+ * @param func One of the formulas in lofi/shared/functions.hpp. The CPU can use any other function as well.
  */
-template <typename Func, typename T, typename... Others>
-Tensor<T> elementwise(Func func, const Tensor<T> &x, const Others &...others) {
+template <typename Func, typename T, Device D, typename... Others>
+Tensor<T, D> elementwise(Func func, const Tensor<T, D> &x, const Others &...others) {
     extent_type extents = x.extents();
     ((extents = or_throw(broadcast_extents(extents, others.extents()))), ...);
 
-    const auto out = Tensor<T>::empty(extents);
-    for_each_element([func](T &out, const auto &...x) { out = func(x...); }, out.elements(),
-                     x.elements().broadcast(extents), others.elements().broadcast(extents)...);
+    const auto out = Tensor<T, D>::empty(extents);
+    compute_elements(func, out.elements(), x.elements().broadcast(extents), others.elements().broadcast(extents)...);
     return out;
 }
 
 /**
- * @brief The same as elementwise(), but on all cores if there are many elements. Only faster if func is slow.
+ * @brief The same as compute_elements(), but on all cores, unless OpenBLAS has threads of its own
  */
-template <typename Func, typename T, typename... Others>
-Tensor<T> elementwise_parallel(Func func, const Tensor<T> &x, const Others &...others) {
+template <typename Func, typename Out, typename... In>
+void compute_elements_parallel(Func func, const Elements<Out> &out, const Elements<In> &...x) {
     if (blas_has_own_threads()) {
-        return elementwise(func, x, others...);
+        compute_elements(func, out, x...);
+    } else {
+        for_each_element_parallel([func](Out &out, const In &...x) { out = func(x...); }, out, x...);
     }
+}
+
+/**
+ * @brief The same as elementwise(), but uses all cores of the CPU if there are many elements. Only faster if func
+ *        is slow. There is no difference on the GPU.
+ */
+template <typename Func, typename T, Device D, typename... Others>
+Tensor<T, D> elementwise_parallel(Func func, const Tensor<T, D> &x, const Others &...others) {
     extent_type extents = x.extents();
     ((extents = or_throw(broadcast_extents(extents, others.extents()))), ...);
 
-    const auto out = Tensor<T>::empty(extents);
-    for_each_element_parallel([func](T &out, const auto &...x) { out = func(x...); }, out.elements(),
-                              x.elements().broadcast(extents), others.elements().broadcast(extents)...);
+    const auto out = Tensor<T, D>::empty(extents);
+    compute_elements_parallel(func, out.elements(), x.elements().broadcast(extents),
+                              others.elements().broadcast(extents)...);
     return out;
 }
 
@@ -199,10 +210,10 @@ class Tensor {
     }
 
     /**
-     * @brief x = func(x, y) for each element x of this tensor
+     * @brief x = func(x, y...) for each element x of this tensor. y is nothing or one tensor.
      */
-    template <typename Func>
-    Tensor &update(Func func, const Tensor &y) {
+    template <typename Func, std::same_as<Tensor>... Y>
+    Tensor &update(Func func, const Y &...y) {
         if (!no_grad_) {
             throw std::logic_error("changing a tensor in place, for example with +=, is only possible inside of "
                                    "no_grad, because it isn't part of the graph");
@@ -212,18 +223,13 @@ class Tensor {
         }
 
         // If y is another view of the same elements, some of them could change before they are used
-        const bool same_data = values() == y.values() && layout() != y.layout();
-        const Tensor from = same_data ? elementwise(std::identity{}, y) : y;
-
-        for_each_element([func](T &x, const T &y) { x = func(x, y); }, elements(),
-                         from.elements().broadcast(extents()));
+        const auto unchanged = [&](const Tensor &y) {
+            const bool same_data = values() == y.values() && layout() != y.layout();
+            return same_data ? elementwise(lofi::Copy{}, y) : y;
+        };
+        update_elements(func, elements(), unchanged(y).elements().broadcast(extents())...);
         node_->data->mark_changed();
         return *this;
-    }
-
-    template <typename Func>
-    Tensor &update(Func func, const T &y) {
-        return update([func, y](T x, T) { return func(x, y); }, *this);
     }
 
     /**
@@ -395,10 +401,14 @@ class Tensor {
 
     // Math that changes the elements in place, so all views of them change as well. y is a tensor or a number.
 
-    Tensor &operator+=(const auto &y) { return update(std::plus{}, y); }
-    Tensor &operator-=(const auto &y) { return update(std::minus{}, y); }
-    Tensor &operator*=(const auto &y) { return update(std::multiplies{}, y); }
-    Tensor &operator/=(const auto &y) { return update(std::divides{}, y); }
+    Tensor &operator+=(const Tensor &y) { return update(lofi::Add{}, y); }
+    Tensor &operator-=(const Tensor &y) { return update(lofi::Subtract{}, y); }
+    Tensor &operator*=(const Tensor &y) { return update(lofi::Multiply{}, y); }
+    Tensor &operator/=(const Tensor &y) { return update(lofi::Divide{}, y); }
+    Tensor &operator+=(const T &y) { return update(lofi::AddNumber<T>{y}); }
+    Tensor &operator-=(const T &y) { return update(lofi::AddNumber<T>{static_cast<T>(-y)}); }
+    Tensor &operator*=(const T &y) { return update(lofi::MultiplyNumber<T>{y}); }
+    Tensor &operator/=(const T &y) { return update(lofi::DivideNumber<T>{y}); }
 
     // Views. They never copy elements.
 
@@ -653,7 +663,7 @@ class Tensor {
      */
     Tensor copy() const {
         return record(
-            "copy", elementwise(std::identity{}, *this), [](auto out, auto x) { x.add_grad(out.grad()); }, *this);
+            "copy", elementwise(lofi::Copy{}, *this), [](auto out, auto x) { x.add_grad(out.grad()); }, *this);
     }
 
     /**
@@ -921,7 +931,7 @@ class Tensor {
 
     friend Tensor operator+(const Tensor &x, const Tensor &y) {
         return record(
-            "+", elementwise(std::plus{}, x, y),
+            "+", elementwise(lofi::Add{}, x, y),
             [](auto out, auto x, auto y) {
                 x.add_grad(out.grad());
                 y.add_grad(out.grad());
@@ -931,7 +941,7 @@ class Tensor {
 
     friend Tensor operator-(const Tensor &x, const Tensor &y) {
         return record(
-            "-", elementwise(std::minus{}, x, y),
+            "-", elementwise(lofi::Subtract{}, x, y),
             [](auto out, auto x, auto y) {
                 x.add_grad(out.grad());
                 y.add_grad(-out.grad());
@@ -941,7 +951,7 @@ class Tensor {
 
     friend Tensor operator*(const Tensor &x, const Tensor &y) {
         return record(
-            "*", elementwise(std::multiplies{}, x, y),
+            "*", elementwise(lofi::Multiply{}, x, y),
             [](auto out, auto x, auto y) {
                 x.add_grad(out.grad() * y.data());
                 y.add_grad(out.grad() * x.data());
@@ -951,7 +961,7 @@ class Tensor {
 
     friend Tensor operator/(const Tensor &x, const Tensor &y) {
         return record(
-            "/", elementwise(std::divides{}, x, y),
+            "/", elementwise(lofi::Divide{}, x, y),
             [](auto out, auto x, auto y) {
                 x.add_grad(out.grad() / y.data());
                 y.add_grad(-out.grad() * (x.data() / y.data() / y.data()));
@@ -960,28 +970,27 @@ class Tensor {
     }
 
     friend Tensor operator+(const Tensor &x, const T &y) {
-        return record(
-            "+", elementwise([y](T x) { return x + y; }, x), [](auto out, auto x) { x.add_grad(out.grad()); }, x);
+        return record("+", elementwise(lofi::AddNumber<T>{y}, x), [](auto out, auto x) { x.add_grad(out.grad()); }, x);
     }
 
     friend Tensor operator*(const Tensor &x, const T &y) {
         return record(
-            "*", elementwise([y](T x) { return x * y; }, x), [y](auto out, auto x) { x.add_grad(out.grad() * y); }, x);
+            "*", elementwise(lofi::MultiplyNumber<T>{y}, x), [y](auto out, auto x) { x.add_grad(out.grad() * y); }, x);
     }
 
     friend Tensor operator/(const Tensor &x, const T &y) {
         return record(
-            "/", elementwise([y](T x) { return x / y; }, x), [y](auto out, auto x) { x.add_grad(out.grad() / y); }, x);
+            "/", elementwise(lofi::DivideNumber<T>{y}, x), [y](auto out, auto x) { x.add_grad(out.grad() / y); }, x);
     }
 
     friend Tensor operator-(const T &x, const Tensor &y) {
         return record(
-            "-", elementwise([x](T y) { return x - y; }, y), [](auto out, auto y) { y.add_grad(-out.grad()); }, y);
+            "-", elementwise(lofi::NumberSubtract<T>{x}, y), [](auto out, auto y) { y.add_grad(-out.grad()); }, y);
     }
 
     friend Tensor operator/(const T &x, const Tensor &y) {
         return record(
-            "/", elementwise([x](T y) { return x / y; }, y),
+            "/", elementwise(lofi::NumberDivide<T>{x}, y),
             [x](auto out, auto y) { y.add_grad(-out.grad() * (x / y.data() / y.data())); }, y);
     }
 
@@ -994,7 +1003,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "exp", elementwise_parallel([](T x) { return std::exp(x); }, *this),
+            "exp", elementwise_parallel(lofi::Exp{}, *this),
             [](auto out, auto x) { x.add_grad(out.grad() * out.data()); }, *this);
     }
 
@@ -1002,7 +1011,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "log", elementwise_parallel([](T x) { return std::log(x); }, *this),
+            "log", elementwise_parallel(lofi::Log{}, *this),
             [](auto out, auto x) { x.add_grad(out.grad() / x.data()); }, *this);
     }
 
@@ -1010,7 +1019,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "tanh", elementwise_parallel([](T x) { return std::tanh(x); }, *this),
+            "tanh", elementwise_parallel(lofi::Tanh{}, *this),
             [](auto out, auto x) { x.add_grad(out.grad() * (1 - out.data() * out.data())); }, *this);
     }
 
@@ -1018,7 +1027,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "erf", elementwise_parallel([](T x) { return std::erf(x); }, *this),
+            "erf", elementwise_parallel(lofi::Erf{}, *this),
             [](auto out, auto x) {
                 const T scale = 2 * std::numbers::inv_sqrtpi_v<T>;
                 x.add_grad(out.grad() * (-x.data() * x.data()).exp() * scale);
@@ -1043,7 +1052,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "pow", elementwise_parallel([p](T x) { return std::pow(x, p); }, *this),
+            "pow", elementwise_parallel(lofi::Pow<T>{p}, *this),
             [p](auto out, auto x) {
                 // x^0 is always 1, so its gradient is 0, even where x^-1 is infinite
                 if (p != 0) {

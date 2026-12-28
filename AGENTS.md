@@ -152,7 +152,7 @@ An operation is its value, and a formula for the gradient of each input:
 ```cpp
 friend Tensor operator*(const Tensor &x, const Tensor &y) {
     return record(
-        "*", elementwise(std::multiplies{}, x, y),
+        "*", elementwise(lofi::Multiply{}, x, y),
         [](auto out, auto x, auto y) {
             x.add_grad(out.grad() * y.data());
             y.add_grad(out.grad() * x.data());

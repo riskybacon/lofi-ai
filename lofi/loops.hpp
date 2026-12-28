@@ -210,6 +210,22 @@ void for_each_element_parallel(Func func, const Elements<T> &...arrays) {
 }
 
 /**
+ * @brief out = func(x...) for each element
+ */
+template <typename Func, typename Out, typename... In>
+void compute_elements(Func func, const Elements<Out> &out, const Elements<In> &...x) {
+    for_each_element([func](Out &out, const In &...x) { out = func(x...); }, out, x...);
+}
+
+/**
+ * @brief x = func(x, y...) for each element
+ */
+template <typename Func, typename T, typename... In>
+void update_elements(Func func, const Elements<T> &x, const Elements<In> &...y) {
+    for_each_element([func](T &x, const In &...y) { x = func(x, y...); }, x, y...);
+}
+
+/**
  * @brief Call func(y, x) for each element of y, and the element of x that index selects for it along an axis
  *
  * With three dimensions and axis 1, y[i][j][k] belongs to x[i][index[i][j][k]][k]. An element of x can
