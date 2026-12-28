@@ -28,7 +28,7 @@ are next to each other in memory.
 
 The result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
-`log`, `tanh`, `erf`, `pow` and `backward` don't compile for integers.
+`log`, `tanh`, `erf`, `gelu`, `pow` and `backward` don't compile for integers.
 
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.
@@ -70,6 +70,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a[1]` | `a.select(0, 1)` |
 | `a[1] = 7` | `a.select(0, 1) = 7` |
 | `a @ b` | `matmul(a, b)` |
+| `a @ b + c`, or `F.linear(a, b.mT, c)` | `matmul_add(a, b, c)`, which is faster than `matmul(a, b) + c` |
 | `a.mT` | `a.mT()` |
 | `a[index]`, if `index` is a tensor | `a[index]`, where `index` is a `Tensor<size_t>` |
 | `a[range(n), index]` | `a.gather(1, index.view({n, 1}))` |
@@ -83,6 +84,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.squeeze(1)` | `a.squeeze({1})` |
 | `a.clone()` or `a.contiguous()` | `a.copy()`, which always copies |
 | `a.sum(1, keepdim=True)`, also `mean`, `max` and `argmax` | `a.sum(1, KeepDim::True)` |
+| `F.gelu(a)` | `gelu(a)` |
 | `F.cross_entropy(logits, labels)` | `cross_entropy(logits, labels)` |
 | `F.batch_norm(a, None, None, training=True)` | `a.standardize(0, 1e-5).values` |
 | `F.layer_norm(a, a.shape[-1:])` | `a.standardize(a.rank() - 1, 1e-5).values` |
@@ -115,7 +117,7 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
   `a` becomes another name for `b`.
 * `sum` and `mean` over several dimensions at once, but not all of them. `max` over all elements.
 * `cross_entropy` with more than two dimensions, or without the mean
-* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf` and `pow` with a number
+* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `gelu` and `pow` with a number
 * `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation
 * Gradients of gradients, like with `create_graph=True`

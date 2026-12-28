@@ -3,6 +3,7 @@
  *
  * This file has only device code.
  */
+#include <lofi/shared/functions.hpp>
 #include <lofi/shared/tiles/layout.hpp>
 #include <lofi/shared/tiles/tiles.hpp>
 
@@ -43,6 +44,22 @@ __global__ void tile_for_each_thread(float *sums, const float *data, const Tiles
     float sum = 0;
     tile.for_each([&](const size_t row, const size_t column) { sum += data[tile[row, column]]; });
     sums[size_t{blockIdx.x} * blockDim.x + threadIdx.x] = sum;
+}
+
+/**
+ * @brief A formula with several steps for each element, without storing anything between the steps
+ */
+__global__ void gelu_gradient(float *x_grad, const float *y_grad, const float *x, const Tiles<16, 16> x_grad_tiles,
+                              const Tiles<16, 16> y_grad_tiles, const Tiles<16, 16> x_tiles) {
+    const unsigned row = threadIdx.y;
+    const unsigned column = threadIdx.x;
+    const auto x_grad_tile = x_grad_tiles[blockIdx.y, blockIdx.x];
+    const auto y_grad_tile = y_grad_tiles[blockIdx.y, blockIdx.x];
+    const auto x_tile = x_tiles[blockIdx.y, blockIdx.x];
+    if (x_grad_tile.contains(row, column)) {
+        x_grad[x_grad_tile[row, column]] +=
+            lofi::GeluGradient{}(y_grad[y_grad_tile[row, column]], x[x_tile[row, column]]);
+    }
 }
 
 /**

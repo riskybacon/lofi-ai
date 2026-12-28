@@ -32,6 +32,7 @@ concept has_functions = requires(Tensor<T> a) {
     a.log();
     a.tanh();
     a.erf();
+    gelu(a);
     a.pow(2);
 };
 static_assert(has_functions<float>);
@@ -270,6 +271,15 @@ void test_matmul() {
     throws_exception(std::invalid_argument, matmul(Tensor<T>({1, 3}).broadcast({2, 3}), c));
     is_equal(matmul(c.select(2, 0).copy(), c.select(0, 0)).extents(), std::vector<size_t>({3, 2}));
 
+    // With an addition
+    for (const auto &z : {Tensor<T>({2, 3, 5}), Tensor<T>({5}), Tensor<T>({3, 1}), Tensor<T>(extent_type())}) {
+        Tensor<T> filled = z.copy();
+        fill_tensor(filled, T{-3});
+        is_equal(matmul_add(a, b, filled), matmul(a, b) + filled);
+    }
+    throws_exception(std::invalid_argument, matmul_add(a, b, Tensor<T>({4})));
+    throws_exception(std::invalid_argument, matmul_add(a, b, Tensor<T>({2, 2, 3, 5}))); // More elements than a @ b
+
     // Extents that don't fit
     throws_exception(std::invalid_argument, matmul(a, a));
     throws_exception(std::invalid_argument, matmul(Tensor<T>({3, 2, 2}), Tensor<T>({2, 2, 2})));
@@ -317,6 +327,13 @@ void test_add_matmul() {
     check(a, b_gaps);
     check(a_gaps, b_gaps);
     check(create({2, 2, 2}), b);
+}
+
+template <typename T>
+void test_gelu() {
+    // From PyTorch
+    is_close(gelu(Tensor<T>({5}, {-3, -1, 0, 0.5, 2})),
+             Tensor<T>({5}, {-0.00404969409489031, -0.15865525393145702, 0, 0.34573123063700656, 1.9544997361036416}));
 }
 
 template <typename T>
@@ -532,6 +549,8 @@ int main(int argc, char **argv) {
     test_matmul<double>();
     test_add_matmul<float>();
     test_add_matmul<double>();
+    test_gelu<float>();
+    test_gelu<double>();
     test_softmax<float>();
     test_standardize<float>();
     test_in_place<float>();

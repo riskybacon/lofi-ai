@@ -17,6 +17,7 @@
 #include <lofi/layout.hpp>
 #include <lofi/loops.hpp>
 #include <lofi/node.hpp>
+#include <lofi/shared/functions.hpp>
 #include <lofi/util.hpp>
 
 template <typename T>
@@ -47,13 +48,17 @@ Tensor<T> elementwise(Func func, const Tensor<T> &x, const Others &...others) {
 /**
  * @brief The same as elementwise(), but on all cores if there are many elements. Only faster if func is slow.
  */
-template <typename Func, typename T>
-Tensor<T> elementwise_parallel(Func func, const Tensor<T> &x) {
+template <typename Func, typename T, typename... Others>
+Tensor<T> elementwise_parallel(Func func, const Tensor<T> &x, const Others &...others) {
     if (blas_has_own_threads()) {
-        return elementwise(func, x);
+        return elementwise(func, x, others...);
     }
-    const auto out = Tensor<T>::empty(x.extents());
-    for_each_element_parallel([func](T &out, const T &x) { out = func(x); }, out.elements(), x.elements());
+    extent_type extents = x.extents();
+    ((extents = or_throw(broadcast_extents(extents, others.extents()))), ...);
+
+    const auto out = Tensor<T>::empty(extents);
+    for_each_element_parallel([func](T &out, const auto &...x) { out = func(x...); }, out.elements(),
+                              x.elements().broadcast(extents), others.elements().broadcast(extents)...);
     return out;
 }
 
@@ -703,6 +708,27 @@ class Tensor {
     }
 
     /**
+     * @brief x @ y + z, but without a temporary tensor for x @ y
+     *
+     * z can be broadcast to the extents of x @ y, like the bias of a linear layer.
+     */
+    friend Tensor matmul_add(const Tensor &x, const Tensor &y, const Tensor &z)
+        requires std::floating_point<T>
+    {
+        const Tensor out(matmul_extents(x.extents(), y.extents()));
+        ::add_matmul(out.elements(), x.elements(), y.elements());
+        out.node_->data->add(out.layout(), z.elements().broadcast(out.extents()));
+        return record(
+            "@+", out,
+            [](auto out, auto x, auto y, auto z) {
+                x.add_matmul(out.grad(), y.data().mT());
+                y.add_matmul(x.data().mT(), out.grad());
+                z.add_grad(out.grad());
+            },
+            x, y, z);
+    }
+
+    /**
      * @brief exp(x) / sum(exp(x)) along an axis, so the results are positive and add up to 1
      */
     Tensor softmax(const size_t axis) const
@@ -879,6 +905,19 @@ class Tensor {
                 x.add_grad(out.grad() * (-x.data() * x.data()).exp() * scale);
             },
             *this);
+    }
+
+    /**
+     * @brief x, times the probability that a normally distributed number is smaller than x. Like F.gelu(x).
+     *
+     * This is similar to max(x, 0), but smooth.
+     */
+    friend Tensor gelu(const Tensor &x)
+        requires std::floating_point<T>
+    {
+        return record(
+            "gelu", elementwise_parallel(lofi::Gelu{}, x),
+            [](auto out, auto x) { x.add_grad(elementwise_parallel(lofi::GeluGradient{}, out.grad(), x.data())); }, x);
     }
 
     Tensor pow(const T &p) const

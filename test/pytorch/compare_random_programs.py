@@ -161,6 +161,19 @@ class Program:
             i = self.create([*random.choice([[], x.shape[:-2]]), x.shape[-1], random.randint(1, 4)])
         return x @ self.tensors[i], i
 
+    def matmul_add(self, x):
+        result = self.matmul(x)
+        if result is None:
+            return None
+        product, i = result
+        # The last tensor can be broadcast to the product, but not the other way around
+        fitting = [j for j, z in enumerate(self.tensors) if can_broadcast(z.shape, product.shape, product.shape)]
+        if fitting and random.random() < 0.6:
+            j = random.choice(fitting)
+        else:
+            j = self.create([random.choice([1, size]) for size in product.shape[random.randint(0, product.dim()) :]])
+        return product + self.tensors[j], f"{i} {j}"
+
     def add_number(self, x):
         return with_number(x, lambda x, number: x + number)
 
@@ -199,6 +212,9 @@ class Program:
 
     def erf(self, x):
         return x.erf(), ""
+
+    def gelu(self, x):
+        return F.gelu(x), ""
 
     def copy(self, x):
         return x.clone(), ""
@@ -330,8 +346,8 @@ class Program:
 
 # The names are also the names of the instructions. Views and matmul are more likely, because they are the hardest.
 VIEWS = ["slice", "view", "broadcast", "squeeze", "select", "transpose"]
-OPERATIONS = VIEWS * 3 + ["matmul"] * 5
-OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "copy"]
+OPERATIONS = VIEWS * 3 + ["matmul"] * 5 + ["matmul_add"] * 3
+OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "gelu", "copy"]
 OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtract", "number_divide"]
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]

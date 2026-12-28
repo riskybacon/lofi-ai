@@ -329,6 +329,13 @@ void test_matmul() {
     check_gradient(
         {c, b}, [&]() { return matmul(view_of(c.broadcast({2, 3, 4})).select(2, 0), view_of(c.select(2, 0)).mT()); });
 
+    // With an addition, also if one tensor is used twice
+    auto bias = input({3});
+    auto s = input({3, 3});
+    check_gradient({a, b, bias}, [&]() { return matmul_add(a, b, bias); });
+    check_gradient({a, b, s}, [&]() { return matmul_add(view_of(b.mT()), view_of(a.mT()), view_of(s.mT())); });
+    check_gradient({s}, [&]() { return matmul_add(s, s, s); });
+
     // The gradient that backward() adds to is also one of the matrices
     auto v = input({2, 2});
     v.grad() = 3;
@@ -387,12 +394,14 @@ void test_functions() {
     check_gradient({a}, [&]() { return a.tanh(); });
     check_gradient({a}, [&]() { return a.erf(); });
     check_gradient({a}, [&]() { return view_of((a - 1).mT()).erf(); });
+    check_gradient({a}, [&]() { return gelu(view_of((a - 1).mT())); });
     check_gradient({a}, [&]() { return a.pow(3); });
     check_gradient({a}, [&]() { return a.pow(-1); });
     check_gradient({a}, [&]() { return -a; });
 
     // Large tensors use several threads
     auto large = input({40, 30});
+    check_gradient({large}, [&]() { return gelu(large - 1); });
     for (const auto &y : {large, large.transpose(0, 1)}) {
         const auto exp = y.exp();
         is_equal(exp.slice({{0, 10}}), y.slice({{0, 10}}).exp());

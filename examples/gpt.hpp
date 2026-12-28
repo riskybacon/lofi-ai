@@ -12,7 +12,6 @@
 #include <concepts>
 #include <iterator>
 #include <limits>
-#include <numbers>
 #include <random>
 #include <vector>
 
@@ -39,17 +38,6 @@ std::vector<Tensor<T>> join_parameters(const Layers &...layers) {
     return all;
 }
 
-/**
- * @brief x, times the probability that a normally distributed number is smaller than x. Like F.gelu(x).
- *
- * This is similar to max(x, 0), but smooth.
- */
-template <std::floating_point T>
-Tensor<T> gelu(const Tensor<T> &x) {
-    const auto probability = 0.5 * (1 + (x / std::numbers::sqrt2_v<T>) .erf());
-    return x * probability;
-}
-
 template <std::floating_point T>
 struct Linear {
     Tensor<T> weight;
@@ -58,7 +46,7 @@ struct Linear {
     Linear(const size_t in, const size_t out, std::mt19937 &gen)
         : weight(random_weight<T>({in, out}, gen)), bias(Tensor<T>::zeros({out})) {}
 
-    Tensor<T> operator()(const Tensor<T> &x) const { return matmul(x, weight) + bias; }
+    Tensor<T> operator()(const Tensor<T> &x) const { return matmul_add(x, weight, bias); }
 
     std::vector<Tensor<T>> parameters() const { return {weight, bias}; }
 };

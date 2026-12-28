@@ -62,6 +62,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | File | Contents |
 | --- | --- |
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
+| `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
 | `lofi/loops.hpp` | All loops over elements. New operations should use these. |
@@ -97,7 +98,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
   name. A captured result would own itself and never be freed.
 - **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
-  is slower for some operations. Readable code is worth that here.
+  is slower for some operations. Readable code is worth that here. If a measurement shows that they
+  cost a lot, give the whole formula a name in `lofi/shared/functions.hpp`, like `GeluGradient`. It then
+  runs as one loop on the CPU, and can be one kernel on the GPU.
 - **Values only change in place inside of `no_grad`.** Each change increases a version number, and
   `backward()` throws if values that it needs were changed. It can't notice changes made with `at()`
   or an iterator.
@@ -123,7 +126,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 ```
 
 - `add_grad()` also handles inputs that were broadcast.
-- Combine existing operations if that is fast enough. They already have gradients.
+- Combine existing operations if that is fast enough. They already have gradients. If it isn't, see
+  `gelu()` for an operation with named formulas.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
   `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
   separate gradients.
@@ -144,6 +148,8 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] `gelu`: `erf`, and the exact GELU, which is faster. Finished, waits for my review. Based on `gpt`.
 - [ ] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul. Finished, waits for
       my review. Based on `gelu`.
+- [ ] `fused`: GELU, and matmul with an addition, as one operation each. A training step of `gpt` is 12%
+      faster. Finished, waits for my review. Based on `layout`.
 - [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
       `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
       step must not be slower than with `Matrix`. Start after both reviews, because it can't be done

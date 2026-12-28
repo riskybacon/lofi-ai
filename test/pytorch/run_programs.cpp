@@ -132,6 +132,12 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"multiply", with_two_tensors([](const auto &x, const auto &y) { return x * y; })},
     {"divide", with_two_tensors([](const auto &x, const auto &y) { return x / y; })},
     {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
+    {"matmul_add",
+     [](Arguments &args) {
+         const Floats x = args.tensor();
+         const Floats y = args.tensor();
+         return matmul_add(x, y, args.tensor());
+     }},
 
     {"add_number", with_number([](const auto &x, double y) { return x + y; })},
     {"multiply_number", with_number([](const auto &x, double y) { return x * y; })},
@@ -144,6 +150,7 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"log", with_tensor([](const auto &x, auto &) { return x.log(); })},
     {"tanh", with_tensor([](const auto &x, auto &) { return x.tanh(); })},
     {"erf", with_tensor([](const auto &x, auto &) { return x.erf(); })},
+    {"gelu", with_tensor([](const auto &x, auto &) { return gelu(x); })},
     {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
     {"sum_all", with_tensor([](const auto &x, auto &) { return x.sum(); })},
     {"mean_all", with_tensor([](const auto &x, auto &) { return x.mean(); })},

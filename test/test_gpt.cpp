@@ -15,13 +15,6 @@ Tensor<size_t> random_tokens(const extent_type &extents, std::mt19937 &gen) {
     return out;
 }
 
-void test_gelu() {
-    // From PyTorch
-    is_close(
-        gelu(Tensor<double>({5}, {-3, -1, 0, 0.5, 2})),
-        Tensor<double>({5}, {-0.00404969409489031, -0.15865525393145702, 0, 0.34573123063700656, 1.9544997361036416}));
-}
-
 /**
  * @brief Compare the gradient of each parameter with a numerical one
  */
@@ -90,7 +83,6 @@ void test_training() {
 }
 
 int main(int, char **argv) {
-    test_gelu();
     test_gradients();
     test_causal();
     test_training();
