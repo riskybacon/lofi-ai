@@ -133,7 +133,12 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   exist for each formula and element type that is used on the GPU. One list in C++ has all of them, so
   using another one doesn't compile, and a test looks up each name in the list. The library doesn't
   have to stay header-only.
-- **GPU memory comes from a pool** that reuses it, because the graph creates many temporary tensors.
+- **Kernels get layouts as arguments.** This was as fast as reading them from GPU memory, or faster,
+  unless a CUDA graph is replayed with other layouts.
+- **GPU tensors are in device memory** (`cudaMalloc`), from a pool that reuses it, because the graph
+  creates many temporary tensors. Unified memory made a kernel almost 3 times slower on the Orin.
+  Pinned memory is for what the CPU and the GPU exchange, like tokens and predictions. Tensors on the
+  CPU and the GPU never share memory, because one could change it while the other reads it.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
 ## Adding an operation
@@ -178,8 +183,11 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `Node` doesn't depend on the element type or the device, so that a graph can contain several of
       them. Conversions like `x.to<std::bfloat16_t>()`. Only on the CPU, and all losses stay the same.
 - [ ] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
+      `Elements` gets the device in its type, like `Vector` in the `gpu` branch, so that a loop on the CPU
+      can't use GPU memory. CUDA errors become exceptions with the file and the line.
 - [ ] Kernels for element-wise operations, sums and indexing. `matmul` with cuBLAS, and then with
-      tiles, to compare the two.
+      tiles, to compare the two. One kernel template for all element-wise formulas. Tests of tiles count
+      how often each element is visited, like `touch_elements_once` in the `gpu` branch.
 - [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit
       floats. The weights stay `float` in training. `matmul` doesn't support 16-bit floats yet, and
       the `eps` of `Adam` is 0 in FP16.
