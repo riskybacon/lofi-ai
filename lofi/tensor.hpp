@@ -164,8 +164,7 @@ class Tensor {
          * @brief Add g to the elements of the gradient that index selects
          */
         void add_grad(const Tensor &g, const size_t axis, const Tensor<size_t, D> &index) const {
-            for_each_selected([](const T &g, T &grad) { grad += g; }, g.elements(), grad().elements(), axis,
-                              index.elements());
+            scatter_add_elements(grad().elements(), g.elements(), axis, index.elements());
             node_.grad->mark_changed();
         }
 
@@ -741,7 +740,7 @@ class Tensor {
      */
     Tensor gather(const size_t axis, const Tensor<size_t, D> &index) const {
         const auto out = empty(index.extents());
-        for_each_selected([](T &out, const T &x) { out = x; }, out.elements(), elements(), axis, index.elements());
+        gather_elements(out.elements(), elements(), axis, index.elements());
         return record(
             "gather", out,
             [axis, index, version = index.node()->data->version()](auto out, auto x) {
@@ -784,23 +783,11 @@ class Tensor {
      * Like in PyTorch, NaN counts as the largest.
      */
     Tensor<size_t, D> argmax(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
-        const Tensor<size_t, D> out(reduced_extents(axis, KeepDim::True));
-        const size_t n = extents(axis);
-        if (n == 0) {
+        if (extents(axis) == 0) {
             throw std::invalid_argument(std::format("max: axis {} has no elements", axis));
         }
-        const Layout firsts = or_throw(layout().select(axis, 0, KeepDim::True));
-        const ssize_t stride = layout().strides(axis);
-        for_each_element(
-            [n, stride](size_t &max, const T &first) {
-                const Row x{&first, stride};
-                for (size_t i = 1; i < n; ++i) {
-                    if (x[i] > x[max] || (x[i] != x[i] && x[max] == x[max])) {
-                        max = i;
-                    }
-                }
-            },
-            out.elements(), Elements<T, D>{values(), firsts});
+        const auto out = Tensor<size_t, D>::empty(reduced_extents(axis, KeepDim::True));
+        argmax_elements(out.elements(), elements(), axis);
         return keepdim == KeepDim::True ? out : out.squeeze({axis});
     }
 

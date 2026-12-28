@@ -162,6 +162,95 @@ void test_in_place() {
     is_equal(square.to<CPU>(), Tensor<float>({2, 2}, {2, 5, 5, 8}));
 }
 
+/**
+ * @brief Sums with as many elements as one thread adds up, one more, and so many that they are added up several times
+ */
+template <typename T>
+void test_sums() {
+    for (const size_t n : {1, 2, 127, 128, 129, 1000, 16384, 16385, 40000}) {
+        // Whole numbers have no rounding errors
+        Tensor<T> x({3, n, 2});
+        std::ranges::generate(x, [i = 0]() mutable { return static_cast<T>(i++ % 11 - 3); });
+        const auto on_gpu = x.template to<CUDA>();
+        for (const size_t axis : {0, 1, 2}) {
+            is_equal(on_gpu.sum(axis).template to<CPU>(), x.sum(axis));
+        }
+        is_equal(on_gpu.sum().item(), x.sum().item());
+
+        const auto view = [n](const auto &x) { return x.transpose(0, 1).slice({{n / 3, n}, {1, 3}, {0, 1}}); };
+        for (const size_t axis : {0, 1, 2}) {
+            is_equal(view(on_gpu).sum(axis).template to<CPU>(), view(x).sum(axis));
+        }
+        is_equal(view(on_gpu).sum().item(), view(x).sum().item());
+    }
+
+    // With rounding errors, the result is still the same every time, and close to the right one
+    const auto x = Tensor<T>::randn({300000}, gen);
+    const auto on_gpu = x.template to<CUDA>();
+    const T sum = on_gpu.sum().item();
+    for (int i = 0; i < 20; ++i) {
+        is_equal(on_gpu.sum().item(), sum);
+    }
+    is_equal(std::abs(static_cast<double>(sum) - x.template to<double>().sum().item()) < 0.01, true);
+}
+
+template <typename T>
+void test_max() {
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const Tensor<T> x({3, 4}, {1, 5, 5, 2, nan, 3, nan, 9, -1, -7, -1, -8});
+    const auto on_gpu = x.template to<CUDA>();
+    is_equal(on_gpu.argmax(1).template to<CPU>(), Tensor<size_t>({3}, {1, 0, 0}));
+    is_equal(on_gpu.argmax(0).template to<CPU>(), x.argmax(0));
+    is_equal(on_gpu.transpose(0, 1).argmax(0).template to<CPU>(), x.argmax(1));
+
+    const auto large = Tensor<T>::randn({20, 700}, gen);
+    const auto [values, indices] = large.template to<CUDA>().max(1);
+    is_equal(values.template to<CPU>(), large.max(1).values);
+    is_equal(indices.template to<CPU>(), large.max(1).indices);
+    values.sum().backward();
+    is_equal(large.grad().sum().item(), T(20));
+}
+
+template <typename T>
+void test_indexing() {
+    const auto x = Tensor<T>::randn({30, 7}, gen);
+    const auto index = Tensor<size_t>::randint(0, 30, {40, 25}, gen);
+    const auto selected = x.template to<CUDA>()[index.to<CUDA>()];
+    is_equal(selected.template to<CPU>(), x[index]);
+
+    // Many threads add to the same rows
+    selected.backward(Tensor<T, CUDA>::ones({40, 25, 7}));
+    const auto grad = x.grad().copy();
+    x.zero_grad();
+    x[index].backward(Tensor<T>::ones({40, 25, 7}));
+    is_equal(grad, x.grad());
+
+    // The loss of a model
+    const auto logits = Tensor<T>::randn({100, 27}, gen);
+    const auto labels = Tensor<size_t>::randint(0, 27, {100}, gen);
+    const auto loss = cross_entropy(logits.template to<CUDA>(), labels.to<CUDA>());
+    is_close(loss.item(), cross_entropy(logits, labels).item());
+    loss.backward();
+    const auto from_gpu = logits.grad().copy();
+    logits.zero_grad();
+    cross_entropy(logits, labels).backward();
+    is_close(from_gpu, logits.grad());
+}
+
+/**
+ * @brief A kernel can't throw, so the next copy to the CPU does
+ */
+void test_wrong_index() {
+    const auto x = Tensor<float>({3, 2}, {1, 2, 3, 4, 5, 6}).to<CUDA>();
+    for (const size_t wrong : {size_t{3}, std::numeric_limits<size_t>::max()}) {
+        const auto selected = x[Tensor<size_t>({2}, {1, wrong}).to<CUDA>()];
+        throws_exception(std::out_of_range, selected.to<CPU>());
+    }
+    // It is only reported once, and later results are right
+    is_equal(x[Tensor<size_t>({1}, {2}).to<CUDA>()].to<CPU>(), Tensor<float>({1, 2}, {5, 6}));
+    throws_exception(std::invalid_argument, x.gather(0, Tensor<size_t>({2}, {0, 1}).to<CUDA>()));
+}
+
 void test_changed_values() {
     // The copy back doesn't need the values, so changing them is allowed, like for copy()
     auto x = Tensor<float>::ones({3});
@@ -223,6 +312,13 @@ int main(int, char **argv) {
     test_gradients<double>();
     test_elementwise<float>();
     test_elementwise<double>();
+    test_sums<float>();
+    test_sums<double>();
+    test_max<float>();
+    test_max<double>();
+    test_indexing<float>();
+    test_indexing<double>();
+    test_wrong_index();
     test_in_place();
     test_changed_values();
     test_memory();

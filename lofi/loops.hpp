@@ -12,6 +12,7 @@
 
 #include <lofi/device.hpp>
 #include <lofi/layout.hpp>
+#include <lofi/shared/functions.hpp>
 
 /**
  * @brief One dimension of a loop over N layouts
@@ -226,6 +227,24 @@ void update_elements(Func func, const Elements<T> &x, const Elements<In> &...y) 
 }
 
 /**
+ * @brief For each index in extents, where the element of x is that index 0 selects along an axis
+ *
+ * The elements that other indexes select follow at the distance x.strides(axis).
+ */
+inline Layout first_selected(const Layout &x, const size_t axis, const extent_type &extents) {
+    if (extents.size() != x.rank()) {
+        std::stringstream ss;
+        ss << "can't select from extents `" << x.extents() << "` with indexes with extents `" << extents << "`";
+        throw std::invalid_argument(ss.str());
+    }
+    Dims<Range> firsts;
+    for (size_t i = 0; i < extents.size(); ++i) {
+        firsts.push_back({0, i == axis ? 1 : extents[i]});
+    }
+    return or_throw(or_throw(x.slice(firsts)).broadcast(extents));
+}
+
+/**
  * @brief Call func(y, x) for each element of y, and the element of x that index selects for it along an axis
  *
  * With three dimensions and axis 1, y[i][j][k] belongs to x[i][index[i][j][k]][k]. An element of x can
@@ -234,19 +253,7 @@ void update_elements(Func func, const Elements<T> &x, const Elements<In> &...y) 
 template <typename Func, typename Y, typename X>
 void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, const size_t axis,
                        const Elements<size_t> &index) {
-    const extent_type &extents = index.layout.extents();
-    if (extents.size() != x.layout.rank()) {
-        std::stringstream ss;
-        ss << "can't select from extents `" << x.layout.extents() << "` with indexes with extents `" << extents << "`";
-        throw std::invalid_argument(ss.str());
-    }
-
-    // For each element of y, the element of x that index 0 selects. The others follow at a fixed distance.
-    Dims<Range> firsts;
-    for (size_t i = 0; i < extents.size(); ++i) {
-        firsts.push_back({0, i == axis ? 1 : extents[i]});
-    }
-    const Layout x_firsts = or_throw(or_throw(x.layout.slice(firsts)).broadcast(extents));
+    const Layout x_firsts = first_selected(x.layout, axis, index.layout.extents());
     const ssize_t stride = x.layout.strides(axis);
     const size_t size = x.layout.extents(axis);
 
@@ -272,4 +279,44 @@ void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, co
             }
         }
     });
+}
+
+/**
+ * @brief out = the elements of x that index selects along an axis, see for_each_selected()
+ */
+template <typename T>
+void gather_elements(const Elements<T> &out, const Elements<T> &x, const size_t axis, const Elements<size_t> &index) {
+    for_each_selected([](T &out, const T &x) { out = x; }, out, x, axis, index);
+}
+
+/**
+ * @brief Add g to the elements of x that index selects along an axis. An element can be selected more than once.
+ */
+template <typename T>
+void scatter_add_elements(const Elements<T> &x, const Elements<T> &g, const size_t axis,
+                          const Elements<size_t> &index) {
+    for_each_selected([](const T &g, T &x) { x += g; }, g, x, axis, index);
+}
+
+/**
+ * @brief The index of the largest element along an axis, and of the first one if there are several
+ *
+ * @param out Has the extents of x, but only one element along the axis
+ */
+template <typename T>
+void argmax_elements(const Elements<size_t> &out, const Elements<T> &x, const size_t axis) {
+    const Layout firsts = or_throw(x.layout.select(axis, 0, KeepDim::True));
+    const ssize_t stride = x.layout.strides(axis);
+    const size_t n = x.layout.extents(axis);
+    for_each_element(
+        [n, stride](size_t &max, const T &first) {
+            const Row x{&first, stride};
+            max = 0;
+            for (size_t i = 1; i < n; ++i) {
+                if (lofi::is_new_max(x[i], x[max])) {
+                    max = i;
+                }
+            }
+        },
+        out, Elements<T>{x.data, firsts});
 }

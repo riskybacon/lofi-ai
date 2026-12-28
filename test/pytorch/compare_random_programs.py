@@ -366,8 +366,7 @@ OPERATIONS += ["index", "gather", "cross_entropy"]
 OPERATIONS += ["through_float", "through_float16", "through_bfloat16"]
 
 
-NOT_ON_GPU = ["matmul", "matmul_add", "max", "softmax", "log_softmax", "index", "gather", "cross_entropy"]
-NOT_ON_GPU += ["through_float", "through_float16", "through_bfloat16"]
+NOT_ON_GPU = ["matmul", "matmul_add", "through_float", "through_float16", "through_bfloat16"]
 
 
 def with_number(x, func):

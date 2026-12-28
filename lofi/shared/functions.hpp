@@ -185,4 +185,12 @@ struct GeluGradient {
     }
 };
 
+/**
+ * @brief Whether max() should prefer x to the largest element so far. NaN counts as the largest, like in PyTorch.
+ */
+template <typename T>
+constexpr bool is_new_max(const T x, const T max) {
+    return x > max || (x != x && max == max);
+}
+
 } // namespace lofi

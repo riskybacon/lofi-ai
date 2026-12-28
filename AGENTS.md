@@ -195,7 +195,7 @@ CPU first, then CUDA. Update this list when a step is done.
       `Elements` gets the device in its type, like `Vector` in the `gpu` branch, so that a loop on the CPU
       can't use GPU memory. CUDA errors become exceptions with the file and the line.
 - [x] Kernels for element-wise operations: one template for all formulas
-- [ ] Kernels for indexing and `max`, and for `sum`, which works but uses atomic additions
+- [x] Kernels for indexing, `max` and `sum`
 - [ ] `matmul` on the GPU with cuBLAS, and then with tiles, to compare the two. Tests of tiles count how
       often each element is visited, like `touch_elements_once` in the `gpu` branch.
 - [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit

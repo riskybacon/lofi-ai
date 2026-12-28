@@ -10,6 +10,7 @@
 #include <lofi/shared/functions.hpp>
 #include <lofi/shared/tensor_view.hpp>
 
+using lofi::IndexError;
 using lofi::MAX_RANK;
 using lofi::TensorView;
 
@@ -51,18 +52,98 @@ __device__ void elementwise(const Func func, const TensorView<T> &out, const Ten
 }
 
 /**
- * @brief y += x
- *
- * @param has_repeats Whether several threads add to the same element of y
+ * @brief y += x. No element of y may be repeated, because several threads would then change it at the same time.
  */
 template <typename T>
-__device__ void accumulate(const TensorView<T> &y, const TensorView<const T> &x, const bool has_repeats) {
-    for_element_of_thread(y, [&](const auto... position) {
-        if (has_repeats) {
-            atomicAdd(&y[position...], x[position...]);
-        } else {
-            y[position...] += x[position...];
+__device__ void accumulate(const TensorView<T> &y, const TensorView<const T> &x) {
+    for_element_of_thread(y, [&](const auto... position) { y[position...] += x[position...]; });
+}
+
+/**
+ * @brief Divide the elements along an axis into parts, and add up each of them
+ *
+ * Part i has the elements i, i + num_parts, i + 2 * num_parts, and so on. Threads next to each other then read
+ * elements next to each other, which is much faster than if each thread had its own range.
+ *
+ * @param out The sums, with num_parts elements along the axis
+ * @param first The first element of each part
+ * @param part The number of each part. It has no data, only a view that counts them.
+ * @param n The number of elements along the axis
+ * @param stride The distance between them
+ */
+template <typename T>
+__device__ void sum(const TensorView<T> &out, const TensorView<const T> &first, const TensorView<const T> &part,
+                    const size_t num_parts, const size_t n, const ssize_t stride) {
+    for_element_of_thread(out, [&](const auto... position) {
+        const T *x = &first[position...];
+        T sum = 0;
+        for (size_t i = part.view[position...]; i < n; i += num_parts) {
+            sum += *x;
+            x += static_cast<ssize_t>(num_parts) * stride;
         }
+        out[position...] = sum;
+    });
+}
+
+/**
+ * @brief The index of the largest element along an axis
+ */
+template <typename T>
+__device__ void argmax(const TensorView<size_t> &out, const TensorView<const T> &first, const size_t n,
+                       const ssize_t stride) {
+    for_element_of_thread(out, [&](const auto... position) {
+        const T *x = &first[position...];
+        T max = *x;
+        size_t index = 0;
+        for (size_t i = 1; i < n; ++i) {
+            x += stride;
+            if (lofi::is_new_max(*x, max)) {
+                max = *x;
+                index = i;
+            }
+        }
+        out[position...] = index;
+    });
+}
+
+/**
+ * @brief Call func with the distance to the element that index selects. If it is out of range, only report that.
+ */
+template <typename Func>
+__device__ void with_selected(const size_t index, const size_t n, const ssize_t stride, IndexError *error,
+                              const Func func) {
+    if (index < n) {
+        func(static_cast<ssize_t>(index) * stride);
+    } else {
+        error->index = index;
+        error->size = n;
+    }
+}
+
+/**
+ * @brief out = the elements of x that index selects along an axis
+ *
+ * @param first The elements that index 0 would select
+ */
+template <typename T>
+__device__ void gather(const TensorView<T> &out, const TensorView<const T> &first,
+                       const TensorView<const size_t> &index, const size_t n, const ssize_t stride, IndexError *error) {
+    for_element_of_thread(out, [&](const auto... position) {
+        with_selected(index[position...], n, stride, error,
+                      [&](const ssize_t distance) { out[position...] = (&first[position...])[distance]; });
+    });
+}
+
+/**
+ * @brief Add g to the elements that index selects. Several threads can select the same one.
+ */
+template <typename T>
+__device__ void scatter_add(const TensorView<T> &first, const TensorView<const T> &g,
+                            const TensorView<const size_t> &index, const size_t n, const ssize_t stride,
+                            IndexError *error) {
+    for_element_of_thread(g, [&](const auto... position) {
+        with_selected(index[position...], n, stride, error,
+                      [&](const ssize_t distance) { atomicAdd(&(&first[position...])[distance], g[position...]); });
     });
 }
 
@@ -82,8 +163,21 @@ __device__ void fill(const TensorView<T> &y, const T value) {
     }
 
 #define KERNELS(T)                                                                                                     \
-    __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x, bool has_repeats) {                         \
-        accumulate(y, x, has_repeats);                                                                                 \
+    __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x) { accumulate(y, x); }                       \
+    __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t num_parts,  \
+                            size_t n, ssize_t stride) {                                                                \
+        sum(out, first, part, num_parts, n, stride);                                                                   \
+    }                                                                                                                  \
+    __global__ void argmax_##T(TensorView<size_t> out, TensorView<const T> first, size_t n, ssize_t stride) {          \
+        argmax(out, first, n, stride);                                                                                 \
+    }                                                                                                                  \
+    __global__ void gather_##T(TensorView<T> out, TensorView<const T> first, TensorView<const size_t> index, size_t n, \
+                               ssize_t stride, IndexError *error) {                                                    \
+        gather(out, first, index, n, stride, error);                                                                   \
+    }                                                                                                                  \
+    __global__ void scatter_add_##T(TensorView<T> first, TensorView<const T> g, TensorView<const size_t> index,        \
+                                    size_t n, ssize_t stride, IndexError *error) {                                     \
+        scatter_add(first, g, index, n, stride, error);                                                                \
     }                                                                                                                  \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     KERNEL_1(copy, T, lofi::Copy)                                                                                      \

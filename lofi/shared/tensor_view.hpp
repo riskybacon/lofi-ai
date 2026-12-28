@@ -31,6 +31,14 @@ struct TensorView {
     constexpr size_t extents(const size_t axis) const { return view.extents(axis); }
 };
 
+/**
+ * @brief Where kernels report an index that is out of range, because they can't throw
+ */
+struct IndexError {
+    size_t index;
+    size_t size; //< The number of elements that the index could select. 0 if there was no error.
+};
+
 // CUDA copies the arguments of a kernel byte by byte
 static_assert(std::is_trivially_copyable_v<TensorView<float>>);
 

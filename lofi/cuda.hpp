@@ -78,7 +78,11 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 19> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 23> kernel_operations = {"accumulate",
+                                                                       "sum",
+                                                                       "argmax",
+                                                                       "gather",
+                                                                       "scatter_add",
                                                                        "fill",
                                                                        "copy",
                                                                        "add",
@@ -161,31 +165,37 @@ void launch(const size_t kernel, const size_t num_elements, Args... args) {
 }
 
 /**
- * @brief Arrays with the same extents, as arguments of a kernel
+ * @brief The same layouts with MAX_RANK dimensions, after joining those that are next to each other in all of them
  *
- * Dimensions that are next to each other in all arrays are joined. Most arrays then have only one, and
- * kernels are faster with fewer dimensions.
+ * Most arrays then have only one dimension that is larger than 1, and kernels are faster with fewer.
  */
-template <typename... T>
-std::tuple<lofi::TensorView<T>...> kernel_views(const Elements<T, Device::CUDA> &...arrays) {
-    const Layout layouts[] = {arrays.layout...};
+template <size_t N>
+std::array<Layout, N> join_dims(const Layout (&layouts)[N]) {
     for (const Layout &layout : layouts) {
         assert_equal_extents(layout.extents(), layouts[0].extents());
     }
     const auto dims = loop_dims(layouts); // Starts with the last dimension
-
-    const auto make_view = [&](const size_t k) {
+    std::array<Layout, N> out;
+    for (size_t k = 0; k < N; ++k) {
         extent_type extents;
         stride_type strides;
         for (size_t axis = MAX_RANK; axis-- > 0;) {
             extents.push_back(axis < dims.size() ? dims[axis].size : 1);
             strides.push_back(axis < dims.size() ? dims[axis].strides[k] : 0);
         }
-        const auto joined = or_throw(Layout::create(extents, strides, layouts[k].offset()));
-        return or_throw(lofi::View<MAX_RANK>::create(joined));
-    };
+        out[k] = or_throw(Layout::create(extents, strides, layouts[k].offset()));
+    }
+    return out;
+}
+
+/**
+ * @brief Arrays with the same extents, as arguments of a kernel
+ */
+template <typename... T>
+std::tuple<lofi::TensorView<T>...> kernel_views(const Elements<T, Device::CUDA> &...arrays) {
+    const auto layouts = join_dims({arrays.layout...});
     return [&]<size_t... K>(std::index_sequence<K...>) {
-        return std::tuple{lofi::TensorView<T>{arrays.data, make_view(K)}...};
+        return std::tuple{lofi::TensorView<T>{arrays.data, or_throw(lofi::View<MAX_RANK>::create(layouts[K]))}...};
     }(std::index_sequence_for<T...>{});
 }
 
@@ -215,15 +225,134 @@ void update_elements(const Func func, const Elements<T, Device::CUDA> &x, const 
 }
 
 /**
- * @brief y += x for each element. If y repeats an element, this adds all of its copies, in any order.
+ * @brief The sums along an axis, in new memory. The result has one element along this axis.
+ *
+ * One thread adds up at most max_terms elements. If there are more, the sums are added up again. The order is
+ * always the same, and so is the result. The rounding errors are also smaller than when adding one element
+ * after the other, because the terms have similar sizes.
+ */
+template <typename T>
+std::pair<std::shared_ptr<T[]>, Layout> sum_along(const Elements<const T, Device::CUDA> &x, const size_t axis) {
+    constexpr size_t max_terms = 128;
+    const size_t n = x.layout.extents(axis);
+    const size_t num_parts = (n + max_terms - 1) / max_terms;
+
+    extent_type extents = x.layout.extents();
+    extents[axis] = num_parts;
+    const Layout sums = or_throw(Layout::create(extents));
+    const auto out = Memory<Device::CUDA>::allocate<T>(sums.size());
+
+    Dims<Range> firsts;
+    stride_type count;
+    for (size_t i = 0; i < extents.size(); ++i) {
+        firsts.push_back({0, extents[i]});
+        count.push_back(i == axis ? 1 : 0);
+    }
+    const auto [out_view, x_view, part_view] =
+        kernel_views(Elements<T, Device::CUDA>{out.get(), sums},
+                     Elements<const T, Device::CUDA>{x.data, or_throw(x.layout.slice(firsts))},
+                     Elements<const T, Device::CUDA>{nullptr, or_throw(Layout::create(extents, count, 0))});
+    launch(find_kernel<T>("sum"), sums.size(), out_view, x_view, part_view, num_parts, n, x.layout.strides(axis));
+    return num_parts == 1 ? std::pair{out, sums} : sum_along<T>({out.get(), sums}, axis);
+}
+
+/**
+ * @brief y += x for each element. If y repeats an element, this adds the sum of its copies.
  */
 template <typename T>
 void add_elements(const Elements<T, Device::CUDA> &y, const Elements<T, Device::CUDA> &x) {
     if (y.layout.size() == 0) {
         return;
     }
-    const auto [y_view, x_view] = kernel_views(y, Elements<const T, Device::CUDA>{x.data, x.layout});
-    launch(find_kernel<T>("accumulate"), y.layout.size(), y_view, x_view, y.layout.has_repeats());
+    auto [y_layout, x_layout] = join_dims({y.layout, x.layout}); // So that there are fewer axes to sum over
+    const T *x_data = x.data;
+    std::shared_ptr<T[]> sums;
+    for (size_t axis = 0; axis < MAX_RANK; ++axis) {
+        if (y_layout.strides(axis) == 0 && y_layout.extents(axis) > 1) {
+            std::tie(sums, x_layout) = sum_along<T>({x_data, x_layout}, axis);
+            x_data = sums.get();
+            y_layout = or_throw(y_layout.select(axis, 0, KeepDim::True));
+        }
+    }
+    const auto [y_view, x_view] =
+        kernel_views(Elements<T, Device::CUDA>{y.data, y_layout}, Elements<const T, Device::CUDA>{x_data, x_layout});
+    launch(find_kernel<T>("accumulate"), y_layout.size(), y_view, x_view);
+}
+
+/**
+ * @brief The index of the largest element along an axis, see the version for the CPU
+ */
+template <typename T>
+void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T, Device::CUDA> &x, const size_t axis) {
+    if (out.layout.size() == 0) {
+        return;
+    }
+    const Layout firsts = or_throw(x.layout.select(axis, 0, KeepDim::True));
+    const auto [out_view, x_view] = kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts});
+    launch(find_kernel<T>("argmax"), out.layout.size(), out_view, x_view, x.layout.extents(axis),
+           x.layout.strides(axis));
+}
+
+/**
+ * @brief Where kernels report indexes that are out of range. The CPU can read it without a copy.
+ */
+inline lofi::IndexError *index_error() {
+    static lofi::IndexError *const error = [] {
+        void *memory = nullptr;
+        check_cuda(cudaMallocHost(&memory, sizeof(lofi::IndexError)));
+        return new (memory) lofi::IndexError{};
+    }();
+    return error;
+}
+
+/**
+ * @brief Throw if an earlier kernel found an index that is out of range. The kernels must be finished.
+ */
+inline void check_index_error() {
+    const lofi::IndexError error = std::exchange(*index_error(), {});
+    if (error.size > 0) {
+        throw std::out_of_range(std::format("an earlier operation on the GPU used index {}, which is out of range for "
+                                            "{} elements, so its result is wrong",
+                                            error.index, error.size));
+    }
+}
+
+/**
+ * @brief out = the elements of x that index selects along an axis, see the version for the CPU
+ *
+ * If an index is out of range, the next copy to the CPU throws an exception.
+ */
+template <typename T>
+void gather_elements(const Elements<T, Device::CUDA> &out, const Elements<T, Device::CUDA> &x, const size_t axis,
+                     const Elements<size_t, Device::CUDA> &index) {
+    const Layout firsts = first_selected(x.layout, axis, index.layout.extents());
+    if (out.layout.size() == 0) {
+        return;
+    }
+    const auto [out_view, x_view, index_view] =
+        kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts},
+                     Elements<const size_t, Device::CUDA>{index.data, index.layout});
+    launch(find_kernel<T>("gather"), out.layout.size(), out_view, x_view, index_view, x.layout.extents(axis),
+           x.layout.strides(axis), index_error());
+}
+
+/**
+ * @brief Add g to the elements of x that index selects along an axis, see the version for the CPU
+ *
+ * Several threads can add to the same element, in any order, so rounding errors can be different every time.
+ */
+template <typename T>
+void scatter_add_elements(const Elements<T, Device::CUDA> &x, const Elements<T, Device::CUDA> &g, const size_t axis,
+                          const Elements<size_t, Device::CUDA> &index) {
+    const Layout firsts = first_selected(x.layout, axis, index.layout.extents());
+    if (g.layout.size() == 0) {
+        return;
+    }
+    const auto [x_view, g_view, index_view] =
+        kernel_views(Elements<T, Device::CUDA>{x.data, firsts}, Elements<const T, Device::CUDA>{g.data, g.layout},
+                     Elements<const size_t, Device::CUDA>{index.data, index.layout});
+    launch(find_kernel<T>("scatter_add"), g.layout.size(), x_view, g_view, index_view, x.layout.extents(axis),
+           x.layout.strides(axis), index_error());
 }
 
 template <typename T>
@@ -251,7 +380,8 @@ void copy_elements(const Elements<T, Device::CUDA> &to, const Elements<T> &from)
 }
 
 /**
- * @brief Copy elements from the GPU to a compact array on the CPU. Waits until they are computed.
+ * @brief Copy elements from the GPU to a compact array on the CPU. Waits until they are computed, and throws if
+ *        an earlier kernel used an index that is out of range.
  */
 template <typename T>
 void copy_elements(const Elements<T> &to, const Elements<T, Device::CUDA> &from) {
@@ -261,6 +391,7 @@ void copy_elements(const Elements<T> &to, const Elements<T, Device::CUDA> &from)
     }
     if (layout.is_compact()) {
         check_cuda(cudaMemcpy(to.data, from.data + layout.offset(), layout.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        check_index_error();
         return;
     }
 
@@ -272,6 +403,7 @@ void copy_elements(const Elements<T> &to, const Elements<T, Device::CUDA> &from)
     const size_t size = layout.required_size() - static_cast<size_t>(first);
     const auto values = Memory<Device::CPU>::allocate<T>(size);
     check_cuda(cudaMemcpy(values.get(), from.data + first, size * sizeof(T), cudaMemcpyDeviceToHost));
+    check_index_error();
     const Layout shifted = or_throw(Layout::create(layout.extents(), layout.strides(), layout.offset() - first));
     for_each_element([](T &to, const T &from) { to = from; }, to, Elements<T>{values.get(), shifted});
 }

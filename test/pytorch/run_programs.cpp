@@ -27,7 +27,7 @@ constexpr Device device = Device::CPU;
 #endif
 
 using Floats = Tensor<double, device>;
-using Indexes = Tensor<size_t>;
+using Indexes = Tensor<size_t, device>;
 
 /**
  * @brief The arguments of an instruction, which are read from left to right
@@ -77,11 +77,11 @@ class Arguments {
     }
 
     Indexes indexes() {
-        Indexes out(extents());
+        Tensor<size_t> out(extents());
         for (auto &x : out) {
             x = integer();
         }
-        return out;
+        return out.to<device>();
     }
 };
 
@@ -163,6 +163,16 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"sum", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.sum(axis, keep); })},
     {"mean", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.mean(axis, keep); })},
 
+    {"softmax", with_axis([](const auto &x, auto axis) { return x.softmax(axis); })},
+    {"log_softmax", with_axis([](const auto &x, auto axis) { return x.log_softmax(axis); })},
+    {"max", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.max(axis, keep).values; })},
+    {"index", with_tensor([](const auto &x, auto &args) { return x[args.indexes()]; })},
+    {"cross_entropy", with_tensor([](const auto &x, auto &args) { return cross_entropy(x, args.indexes()); })},
+    {"gather", with_tensor([](const auto &x, auto &args) {
+         const size_t axis = args.integer();
+         return x.gather(axis, args.indexes());
+     })},
+
 #ifndef RUN_ON_GPU
     // These have no kernels yet
     {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
@@ -178,15 +188,6 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     // PyTorch always converts to bfloat16 through float, see PYTORCH.md
     {"through_bfloat16", with_tensor([](const auto &x, auto &) {
          return x.template to<float>().template to<std::bfloat16_t>().template to<float>().template to<double>();
-     })},
-    {"softmax", with_axis([](const auto &x, auto axis) { return x.softmax(axis); })},
-    {"log_softmax", with_axis([](const auto &x, auto axis) { return x.log_softmax(axis); })},
-    {"max", with_axis_and_keepdim([](const auto &x, auto axis, auto keep) { return x.max(axis, keep).values; })},
-    {"index", with_tensor([](const auto &x, auto &args) { return x[args.indexes()]; })},
-    {"cross_entropy", with_tensor([](const auto &x, auto &args) { return cross_entropy(x, args.indexes()); })},
-    {"gather", with_tensor([](const auto &x, auto &args) {
-         const size_t axis = args.integer();
-         return x.gather(axis, args.indexes());
      })},
 #endif
 };

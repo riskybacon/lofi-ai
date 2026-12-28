@@ -38,6 +38,9 @@ be different.
 The device is a part of the type, like in `Tensor<float, Device::CUDA>`. Using tensors on different devices in
 one operation doesn't compile. In PyTorch it is an error when the program runs.
 
+A kernel can't throw. If an index in a GPU tensor is out of range, the next copy to the CPU throws, for example
+in `item()`. No memory outside of the tensor is used, and the program can go on after the exception.
+
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.
 
@@ -133,7 +136,6 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
 * Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `gelu` and `pow` with a number
 * `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation. Convert one of them with `to()`.
-* On the GPU: `matmul`, `max`, `softmax`, `cross_entropy`, indexing, converting the element type, and math with
-  other types than `float` and `double`
+* On the GPU: `matmul`, converting the element type, and math with other types than `float` and `double`
 * Gradients of gradients, like with `create_graph=True`
 * Optimizers other than `Adam`, and its options other than `betas` and `eps`
