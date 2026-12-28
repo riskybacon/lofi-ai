@@ -21,8 +21,10 @@
 #include <type_traits>
 #include <utility>
 
+#include <cublas_v2.h>
 #include <cuda_runtime_api.h>
 
+#include <lofi/blas.hpp>
 #include <lofi/device.hpp>
 #include <lofi/loops.hpp>
 #include <lofi/shared/tensor_view.hpp>
@@ -277,6 +279,58 @@ void add_elements(const Elements<T, Device::CUDA> &y, const Elements<T, Device::
     const auto [y_view, x_view] =
         kernel_views(Elements<T, Device::CUDA>{y.data, y_layout}, Elements<const T, Device::CUDA>{x_data, x_layout});
     launch(find_kernel<T>("accumulate"), y_layout.size(), y_view, x_view);
+}
+
+/**
+ * @brief Throw an exception if a function of cuBLAS failed
+ */
+inline void check_cublas(const cublasStatus_t status,
+                         const std::source_location location = std::source_location::current()) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::format("cuBLAS error `{}` in {}:{}", cublasGetStatusString(status),
+                                             location.file_name(), location.line()));
+    }
+}
+
+/**
+ * @brief What cuBLAS needs for every call. It uses the default stream, like the kernels.
+ */
+inline cublasHandle_t cublas_handle() {
+    static const cublasHandle_t handle = [] {
+        cublasHandle_t handle = nullptr;
+        check_cublas(cublasCreate(&handle));
+        return handle;
+    }();
+    return handle;
+}
+
+/**
+ * @brief out += a @ b for num matrices, see the version for the CPU
+ *
+ * cuBLAS reads matrices column by column, so for it, all of ours are transposed: it computes
+ * out.T += b.T @ a.T, and n and m change places.
+ */
+template <typename T>
+    requires std::same_as<T, float> || std::same_as<T, double>
+void add_products(const BlasMatrices<T, Device::CUDA> &out, const BlasMatrices<T, Device::CUDA> &a,
+                  const BlasMatrices<T, Device::CUDA> &b, const int m, const int n, const int k, const size_t num) {
+    constexpr auto gemm = [] {
+        if constexpr (std::same_as<T, float>) {
+            return cublasSgemmStridedBatched;
+        } else {
+            return cublasDgemmStridedBatched;
+        }
+    }();
+    const auto order = [](const BlasMatrix &x) { return x.order == CblasNoTrans ? CUBLAS_OP_N : CUBLAS_OP_T; };
+    // cuBLAS computes a batch at the same time, so it can't add several products to the same matrix
+    const size_t batch = out.distance == 0 ? 1 : std::min<size_t>(num, std::numeric_limits<int>::max());
+    const T one = 1;
+    for (size_t i = 0; i < num; i += batch) {
+        const auto matrix = [i](const auto &x) { return x.data + static_cast<ssize_t>(i) * x.distance; };
+        check_cublas(gemm(cublas_handle(), order(b.as), order(a.as), n, m, k, &one, matrix(b), b.as.stride, b.distance,
+                          matrix(a), a.as.stride, a.distance, &one, matrix(out), out.as.stride, out.distance,
+                          static_cast<int>(std::min(batch, num - i))));
+    }
 }
 
 /**

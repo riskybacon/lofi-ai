@@ -33,7 +33,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 ```
 
 - On an Arm computer with Linux, like a Jetson Orin, `pixi.toml` adds what Ubuntu 24.04 doesn't have:
-  an `nvcc` with C++23, PyTorch and numpy. Start each command with `pixi run`. The compiler, OpenBLAS, CMake and clang-format still
+  an `nvcc` with C++23, cuBLAS, PyTorch with CUDA and numpy. Start each command with `pixi run`. The compiler, OpenBLAS, CMake and clang-format still
   come from Ubuntu: `sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format`.
 - If you call this `nvcc` yourself for code that runs on an Orin, add `-arch=sm_87`. Without it, the
   driver of JetPack 7.2 can't start the kernel, and only `cudaGetLastError()` tells you.
@@ -77,20 +77,20 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
 | `lofi/device.hpp` | `Device`, and how to get memory on it |
 | `lofi/loops.hpp` | All loops over elements. New operations should use these. |
-| `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read |
+| `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read. The plan for both devices, and the calls on the CPU. |
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/optim.hpp` | `Adam` |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
-| `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, and how to start kernels |
+| `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
 | `lofi/cuda/kernels.cu` | The kernels, the only code that `nvcc` compiles |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
-| `test/test_cuda.cpp` | Tensors on the GPU. Only built if there is an `nvcc` with C++23. |
+| `test/test_cuda.cpp` | Tensors on the GPU. Only built if there are an `nvcc` with C++23 and cuBLAS. |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
@@ -196,8 +196,9 @@ CPU first, then CUDA. Update this list when a step is done.
       can't use GPU memory. CUDA errors become exceptions with the file and the line.
 - [x] Kernels for element-wise operations: one template for all formulas
 - [x] Kernels for indexing, `max` and `sum`
-- [ ] `matmul` on the GPU with cuBLAS, and then with tiles, to compare the two. Tests of tiles count how
-      often each element is visited, like `touch_elements_once` in the `gpu` branch.
+- [x] `matmul` on the GPU with cuBLAS
+- [ ] `matmul` on the GPU with tiles, to compare the two. Tests of tiles count how often each element is
+      visited, like `touch_elements_once` in the `gpu` branch.
 - [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit
       floats. The weights stay `float` in training. `matmul` doesn't support 16-bit floats yet, and
       the `eps` of `Adam` is 0 in FP16.

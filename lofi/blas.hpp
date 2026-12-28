@@ -13,6 +13,7 @@
 
 #include <cblas.h>
 
+#include <lofi/device.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/loops.hpp>
 
@@ -84,6 +85,32 @@ inline void gemm(const BlasMatrix a_as, const BlasMatrix b_as, const int m, cons
 }
 
 /**
+ * @brief Matrices on a device that BLAS can read, with the same distance from each one to the next
+ */
+template <typename T, Device D>
+struct BlasMatrices {
+    T *data;
+    BlasMatrix as;
+    ssize_t distance;
+
+    BlasMatrices transpose() const { return {data, as.transpose(), distance}; }
+};
+
+/**
+ * @brief out += a @ b for num matrices, one after the other. The rows of out must not have gaps.
+ *
+ * a has m rows, b has n columns, and k is the size that they share. The version for the GPU is in lofi/cuda.hpp.
+ */
+template <typename T>
+void add_products(const BlasMatrices<T, Device::CPU> &out, const BlasMatrices<T, Device::CPU> &a,
+                  const BlasMatrices<T, Device::CPU> &b, const int m, const int n, const int k, const size_t num) {
+    for (size_t i = 0; i < num; ++i) {
+        const auto matrix = [i](const auto &x) { return x.data + static_cast<ssize_t>(i) * x.distance; };
+        gemm(a.as, b.as, m, n, k, matrix(a), matrix(b), matrix(out), out.as.stride);
+    }
+}
+
+/**
  * @brief The extents without the last two dimensions, which are the matrices
  */
 inline extent_type batch_extents(extent_type extents) {
@@ -115,8 +142,8 @@ inline extent_type matmul_extents(const extent_type &a, const extent_type &b) {
  * This calls BLAS as few times as it can, because small matrices are slow: each call has a fixed cost,
  * and only uses one core.
  */
-template <typename T>
-void add_matmul(const Elements<T> &out, const Elements<T> &a, const Elements<T> &b) {
+template <typename T, Device D = Device::CPU>
+void add_matmul(const Elements<T, D> &out, const Elements<T, D> &a, const Elements<T, D> &b) {
     const extent_type product = matmul_extents(a.layout.extents(), b.layout.extents());
     const extent_type batch = or_throw(broadcast_extents(batch_extents(out.layout.extents()), batch_extents(product)));
     const size_t m = product[product.size() - 2];
@@ -150,32 +177,26 @@ void add_matmul(const Elements<T> &out, const Elements<T> &a, const Elements<T> 
     const auto lhs = get_matrices(a.layout, m, k);
     const auto rhs = get_matrices(b.layout, k, n);
 
-    for_each_row(
-        {outs.firsts, lhs.firsts, rhs.firsts}, [&](const auto &offsets, const auto &strides, const size_t num) {
-            const Row out_i{out.data + offsets[0], strides[0]};
-            const Row a_i{a.data + offsets[1], strides[1]};
-            const Row b_i{b.data + offsets[2], strides[2]};
+    for_each_row({outs.firsts, lhs.firsts, rhs.firsts},
+                 [&](const auto &offsets, const auto &strides, const size_t num) {
+                     const BlasMatrices<T, D> out_i{out.data + offsets[0], outs.as, strides[0]};
+                     const BlasMatrices<T, D> a_i{a.data + offsets[1], lhs.as, strides[1]};
+                     const BlasMatrices<T, D> b_i{b.data + offsets[2], rhs.as, strides[2]};
 
-            // Each product has the same b: the rows of all a, one below the other, give the rows of all out
-            const bool join_rows = strides[2] == 0 && lhs.as.continues(CblasNoTrans, m, strides[1]) &&
-                                   outs.as.continues(CblasNoTrans, m, strides[0]);
-            // All products are added to the same out: they are one product with a longer sum
-            const bool join_sums = strides[0] == 0 && outs.as.order == CblasNoTrans &&
-                                   lhs.as.continues(CblasTrans, k, strides[1]) &&
-                                   rhs.as.continues(CblasNoTrans, k, strides[2]);
-            if ((join_rows || join_sums) && num * std::max(m, k) <= INT_MAX) {
-                gemm(lhs.as, rhs.as, join_rows ? m * num : m, n, join_sums ? k * num : k, &a_i[0], &b_i[0], &out_i[0],
-                     outs.as.stride);
-                return;
-            }
-
-            for (size_t i = 0; i < num; ++i) {
-                if (outs.as.order == CblasNoTrans) {
-                    gemm(lhs.as, rhs.as, m, n, k, &a_i[i], &b_i[i], &out_i[i], outs.as.stride);
-                } else {
-                    // BLAS writes rows, so compute the transposed result: (a @ b).T = b.T @ a.T
-                    gemm(rhs.as.transpose(), lhs.as.transpose(), n, m, k, &b_i[i], &a_i[i], &out_i[i], outs.as.stride);
-                }
-            }
-        });
+                     // Each product has the same b: the rows of all a, one below the other, give the rows of all out
+                     const bool join_rows = strides[2] == 0 && lhs.as.continues(CblasNoTrans, m, strides[1]) &&
+                                            outs.as.continues(CblasNoTrans, m, strides[0]);
+                     // All products are added to the same out: they are one product with a longer sum
+                     const bool join_sums = strides[0] == 0 && outs.as.order == CblasNoTrans &&
+                                            lhs.as.continues(CblasTrans, k, strides[1]) &&
+                                            rhs.as.continues(CblasNoTrans, k, strides[2]);
+                     if ((join_rows || join_sums) && num * std::max(m, k) <= INT_MAX) {
+                         add_products(out_i, a_i, b_i, join_rows ? m * num : m, n, join_sums ? k * num : k, 1);
+                     } else if (outs.as.order == CblasNoTrans) {
+                         add_products(out_i, a_i, b_i, m, n, k, num);
+                     } else {
+                         // BLAS writes rows, so compute the transposed results: (a @ b).T = b.T @ a.T
+                         add_products(out_i.transpose(), b_i.transpose(), a_i.transpose(), n, m, k, num);
+                     }
+                 });
 }

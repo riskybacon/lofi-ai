@@ -238,6 +238,52 @@ void test_indexing() {
 }
 
 /**
+ * @brief Products of matrices with different extents and strides, with the same result and gradients as on the CPU
+ */
+template <typename T>
+void test_matmul() {
+    const auto check = [](const extent_type &x_extents, const extent_type &y_extents, const auto &func) {
+        const auto x = Tensor<T>::randn(x_extents, gen);
+        const auto y = Tensor<T>::randn(y_extents, gen);
+        const auto on_cpu = func(x, y);
+        const auto weights = Tensor<T>::randn(on_cpu.extents(), gen);
+        on_cpu.backward(weights);
+        const auto x_grad = x.grad().copy();
+        const auto y_grad = y.grad().copy();
+        x.zero_grad();
+        y.zero_grad();
+
+        const auto on_gpu = func(x.template to<CUDA>(), y.template to<CUDA>());
+        on_gpu.backward(weights.template to<CUDA>());
+        is_close(on_gpu.template to<CPU>(), on_cpu);
+        is_close(x.grad(), x_grad);
+        is_close(y.grad(), y_grad);
+    };
+    const auto product = [](const auto &x, const auto &y) { return matmul(x, y); };
+    check({5, 7}, {7, 3}, product);
+    check({1, 7}, {7, 1}, product);
+    check({4, 2, 5, 7}, {4, 2, 7, 3}, product);
+    // The same matrix for each product, on either side
+    check({4, 5, 7}, {7, 3}, product);
+    check({5, 7}, {4, 7, 3}, product);
+    check({4, 1, 5, 7}, {3, 7, 2}, product);
+    // Attention
+    check({4, 6, 2, 8}, {4, 6, 2, 8},
+          [](const auto &x, const auto &y) { return matmul(x.transpose(1, 2), y.transpose(1, 2).mT()); });
+    // Matrices with gaps between their rows, or between their columns
+    check({6, 9}, {9, 8},
+          [](const auto &x, const auto &y) { return matmul(x.slice({{1, 5}, {2, 7}}), y.slice({{3, 8}, {0, 4}})); });
+    check({9, 6}, {8, 9}, [](const auto &x, const auto &y) {
+        return matmul(x.slice({{2, 7}, {1, 5}}).mT(), y.slice({{0, 4}, {3, 8}}).mT());
+    });
+    // The sum of no products is 0
+    const Tensor<T, CUDA> no_columns({2, 0});
+    const Tensor<T, CUDA> no_rows({0, 3});
+    is_equal(matmul(no_columns, no_rows).template to<CPU>(), Tensor<T>::zeros({2, 3}));
+    throws_exception(std::invalid_argument, matmul(no_rows, no_columns.mT()));
+}
+
+/**
  * @brief A kernel can't throw, so the next copy to the CPU does
  */
 void test_wrong_index() {
@@ -318,6 +364,8 @@ int main(int, char **argv) {
     test_max<double>();
     test_indexing<float>();
     test_indexing<double>();
+    test_matmul<float>();
+    test_matmul<double>();
     test_wrong_index();
     test_in_place();
     test_changed_values();

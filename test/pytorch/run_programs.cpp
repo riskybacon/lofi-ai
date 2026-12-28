@@ -173,8 +173,6 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
          return x.gather(axis, args.indexes());
      })},
 
-#ifndef RUN_ON_GPU
-    // These have no kernels yet
     {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
     {"matmul_add",
      [](Arguments &args) {
@@ -182,6 +180,9 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
          const Floats y = args.tensor();
          return matmul_add(x, y, args.tensor());
      }},
+
+#ifndef RUN_ON_GPU
+    // These have no kernels yet
     {"through_float", with_tensor([](const auto &x, auto &) { return x.template to<float>().template to<double>(); })},
     {"through_float16",
      with_tensor([](const auto &x, auto &) { return x.template to<std::float16_t>().template to<double>(); })},

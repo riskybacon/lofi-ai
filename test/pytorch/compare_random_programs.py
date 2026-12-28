@@ -7,7 +7,8 @@ extents, values, gradients and errors must be the same.
 
 Usage: python3 compare_random_programs.py PATH_TO_RUN_PROGRAMS [SEED] [NUMBER_OF_PROGRAMS] [--gpu]
 
-With --gpu, only operations that have kernels are used.
+With --gpu, PyTorch also runs on the GPU, and only operations that have kernels are used. It has to be the same
+device, because 0 * NaN is NaN in a matmul on the GPU, but can be 0 on the CPU.
 """
 import random
 import subprocess
@@ -336,7 +337,7 @@ class Program:
     def compare_gradients(self):
         for i, x in enumerate(self.tensors):
             self.instructions.append(f"print_values {i}")
-            self.expected.append(("values", x.detach().clone()))
+            self.expected.append(("values", x.detach().clone().cpu()))
 
         for repeat in range(random.randint(1, 3)):
             i = len(self.tensors) - 1 if repeat == 0 else random.randrange(len(self.tensors))
@@ -353,7 +354,7 @@ class Program:
             for j in self.leaves + (self.retained if repeat == 0 else []):
                 x = self.tensors[j]
                 self.instructions.append(f"print_gradient {j}")
-                self.expected.append(("gradient", torch.zeros(x.shape) if x.grad is None else x.grad.clone()))
+                self.expected.append(("gradient", torch.zeros(x.shape).cpu() if x.grad is None else x.grad.clone().cpu()))
 
 
 # The names are also the names of the instructions. Views and matmul are more likely, because they are the hardest.
@@ -366,7 +367,7 @@ OPERATIONS += ["index", "gather", "cross_entropy"]
 OPERATIONS += ["through_float", "through_float16", "through_bfloat16"]
 
 
-NOT_ON_GPU = ["matmul", "matmul_add", "through_float", "through_float16", "through_bfloat16"]
+NOT_ON_GPU = ["through_float", "through_float16", "through_bfloat16"]
 
 
 def with_number(x, func):
@@ -398,7 +399,7 @@ def is_same(line, expected):
     shape = [int(size) for size in rest[: int(rank)]]
     if actual_name != name or shape != list(tensor.shape):
         return False
-    actual = torch.tensor([float(value) for value in rest[int(rank) :]]).reshape(shape)
+    actual = torch.tensor([float(value) for value in rest[int(rank) :]], device="cpu").reshape(shape)
     return torch.allclose(actual, tensor, rtol=1e-7, atol=1e-9, equal_nan=True)
 
 
@@ -425,6 +426,10 @@ def check(program, lines):
 def main():
     arguments = [argument for argument in sys.argv[1:] if argument != "--gpu"]
     if "--gpu" in sys.argv:
+        if not torch.cuda.is_available():
+            print("PyTorch can't use a GPU")
+            return 77
+        torch.set_default_device("cuda")
         OPERATIONS[:] = [name for name in OPERATIONS if name not in NOT_ON_GPU]
     executable = arguments[0]
     seed = int(arguments[1]) if len(arguments) > 1 else 1
