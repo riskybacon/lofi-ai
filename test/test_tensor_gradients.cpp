@@ -1,7 +1,9 @@
 /**
  * @brief Tests of the graph that tensors form, and of the gradients of all operations on tensors
  */
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <random>
 #include <source_location>
 #include <vector>
@@ -231,6 +233,152 @@ void test_lifetime() {
     x = Ten();
 }
 
+void test_copy() {
+    auto a = input({2, 3, 4});
+
+    check_gradient({a}, [&]() { return a.copy(); });
+    check_gradient({a}, [&]() { return view_of(view_of(a.transpose(0, 2)).copy().view({4, 6})); });
+    check_gradient({a}, [&]() { return view_of(a.select(1, 0)).broadcast({3, 2, 4}).copy(); });
+}
+
+void test_sums() {
+    auto a = input({2, 3, 4});
+
+    check_gradient({a}, [&]() { return a.sum(); });
+    check_gradient({a}, [&]() { return a.mean(); });
+    for (size_t axis = 0; axis < 3; ++axis) {
+        for (const auto keepdim : {KeepDim::False, KeepDim::True}) {
+            check_gradient({a}, [&]() { return a.sum(axis, keepdim); });
+            check_gradient({a}, [&]() { return a.mean(axis, keepdim); });
+        }
+    }
+
+    // Views, and a sum that is broadcast again
+    check_gradient({a}, [&]() { return view_of(a.transpose(0, 2).slice({{1, 3}})).sum(1); });
+    check_gradient({a}, [&]() { return view_of(a.select(1, 0).broadcast({3, 2, 4})).sum(0); });
+    check_gradient({a}, [&]() { return a / a.sum(2, KeepDim::True); });
+}
+
+void test_select_with_indexes() {
+    auto a = input({3, 4});
+    auto b = input({3, 2, 2});
+
+    // Some rows and elements are selected more than once, and some never
+    const Tensor<size_t> rows({2, 3}, {0, 2, 2, 0, 0, 2});
+    check_gradient({a}, [&]() { return a[rows]; });
+    check_gradient({b}, [&]() { return b[rows]; });
+    check_gradient({a}, [&]() { return view_of(a.transpose(0, 1))[rows]; });
+    check_gradient({a}, [&]() { return view_of(a.select(1, 2))[rows]; });
+
+    const Tensor<size_t> columns({3, 2}, {3, 3, 0, 1, 2, 3});
+    check_gradient({a}, [&]() { return a.gather(1, columns); });
+    check_gradient({a}, [&]() { return view_of(a.transpose(0, 1)).gather(0, columns.transpose(0, 1)); });
+    check_gradient({a}, [&]() { return view_of(a.slice({{0, 1}}).broadcast({3, 4})).gather(1, columns); });
+
+    // backward() needs the indexes
+    auto index = Tensor<size_t>({1}, {1});
+    auto row = a[index];
+    {
+        no_grad ng_;
+        index += 1;
+    }
+    throws_exception(std::runtime_error, row.backward(Ten::ones({1, 4})));
+}
+
+void test_max() {
+    auto a = input({3, 4, 2});
+
+    for (size_t axis = 0; axis < 3; ++axis) {
+        check_gradient({a}, [&]() { return a.max(axis).values; });
+        check_gradient({a}, [&]() { return a - a.max(axis, KeepDim::True).values; });
+    }
+    check_gradient({a}, [&]() { return view_of(a.transpose(0, 1).slice({{1, 3}})).max(1).values; });
+
+    // Only the first one of equal elements gets the gradient
+    auto b = Ten::ones({3});
+    b.max(0).values.backward();
+    is_equal(b.grad(), std::vector<value_type>({1, 0, 0}));
+}
+
+void test_matmul() {
+    auto a = input({2, 3, 4});
+    auto b = input({2, 4, 3});
+    auto w = input({4, 2});
+
+    check_gradient({a, b}, [&]() { return matmul(a, b); });
+    check_gradient({a, w}, [&]() { return matmul(a, w); });
+    check_gradient({b, w}, [&]() { return matmul(w.mT(), b); });
+    check_gradient({a, b}, [&]() { return matmul(a.view({2, 1, 3, 4}), b); });
+    check_gradient({a}, [&]() { return matmul(a.mT(), a); });
+
+    // The same matrix for a whole batch: transposed, and a batch with gaps
+    check_gradient({a}, [&]() { return matmul(a, view_of(a.select(0, 0).mT())); });
+    check_gradient({a, w}, [&]() { return matmul(view_of(a.slice({{0, 2}, {0, 2}})), w); });
+    check_gradient({a, w}, [&]() { return matmul(view_of(a.slice({{0, 2}, {0, 3}, {1, 3}})), w.slice({{0, 2}})); });
+
+    // Views, whose gradients are parts of another gradient or transposed
+    check_gradient({a}, [&]() { return matmul(view_of(a.mT()), view_of(a.slice({{1, 2}}))); });
+    check_gradient({a, b}, [&]() {
+        return matmul(view_of(a.slice({{0, 2}, {1, 3}, {0, 2}})), view_of(b.slice({{0, 2}, {2, 4}})));
+    });
+    check_gradient({w}, [&]() { return matmul(view_of(w.select(0, 1).view({1, 2})), view_of(w.mT())); });
+    check_gradient({w}, [&]() { return matmul(view_of(w.broadcast({3, 4, 2})), w.slice({{0, 2}})); });
+
+    // BLAS can read the elements of this view, but if it has its own gradient, not that one
+    auto c = input({2, 3, 1});
+    check_gradient(
+        {c, b}, [&]() { return matmul(view_of(c.broadcast({2, 3, 4})).select(2, 0), view_of(c.select(2, 0)).mT()); });
+
+    // The gradient that backward() adds to is also one of the matrices
+    auto v = input({2, 2});
+    v.grad() = 3;
+    const auto before = v.grad().copy();
+    matmul(v, v.grad()).backward(Ten::ones({2, 2}));
+    is_close(v.grad(), before + matmul(Ten::ones({2, 2}), before.mT()));
+}
+
+void test_softmax() {
+    auto a = input({3, 4, 2});
+    auto logits = input({3, 5});
+
+    for (size_t axis = 0; axis < 3; ++axis) {
+        check_gradient({a}, [&]() { return a.softmax(axis); });
+        check_gradient({a}, [&]() { return a.log_softmax(axis); });
+    }
+    check_gradient({a}, [&]() { return view_of(a.mT()).softmax(2); });
+
+    const Tensor<size_t> labels({3}, {4, 0, 4});
+    check_gradient({logits}, [&]() { return cross_entropy(logits, labels); });
+    check_gradient({logits}, [&]() { return cross_entropy(logits * 3, labels) * 2; });
+
+    // Masked elements have no gradient, and don't make the others NaN
+    const value_type inf = std::numeric_limits<value_type>::infinity();
+    const Ten mask({3}, {0, 0, -inf});
+    auto x = input({3});
+    (x + mask).softmax(0).backward(Ten({3}, {1, 0, 0}));
+    is_equal(x.grad().at(2), 0.0);
+    is_close(x.grad().at(0), -x.grad().at(1));
+}
+
+void test_standardize() {
+    auto x = input({5, 3});
+    auto gamma = input({3});
+    auto beta = input({3});
+
+    // Batch norm and layer norm
+    check_gradient({x, gamma, beta}, [&]() { return gamma * x.standardize(0, 1e-5).values + beta; });
+    check_gradient({x, gamma, beta}, [&]() { return gamma * x.standardize(1, 1e-5).values + beta; });
+    check_gradient({x}, [&]() { return view_of(x.mT()).standardize(0, 0.5).values; });
+
+    // backward() needs the standard deviation
+    auto [values, mean, stddev] = x.standardize(0, 1e-5);
+    {
+        no_grad ng_;
+        stddev += 1;
+    }
+    throws_exception(std::runtime_error, values.backward(Ten::ones({5, 3})));
+}
+
 void test_functions() {
     auto a = input({4, 3});
 
@@ -240,6 +388,14 @@ void test_functions() {
     check_gradient({a}, [&]() { return a.pow(3); });
     check_gradient({a}, [&]() { return a.pow(-1); });
     check_gradient({a}, [&]() { return -a; });
+
+    // Large tensors use several threads
+    auto large = input({40, 30});
+    for (const auto &y : {large, large.transpose(0, 1)}) {
+        const auto exp = y.exp();
+        is_equal(exp.slice({{0, 10}}), y.slice({{0, 10}}).exp());
+        is_equal(exp.slice({{20, 30}}), y.slice({{20, 30}}).exp());
+    }
 
     // The result is always 1, also for x = 0
     auto x = arange({3});
@@ -292,6 +448,44 @@ void test_binary() {
         (x / y).backward();
         is_equal(y.grad().item() * value, -1.0);
     }
+}
+
+/**
+ * @brief Causal self-attention with several heads, which uses most operations together
+ */
+void test_attention() {
+    const size_t batch = 2, tokens = 3, heads = 2, channels = 4;
+    const size_t head_size = channels / heads;
+
+    auto x = input({batch, tokens, channels});
+    auto w = input({channels, 3 * channels});
+    auto w_out = input({channels, channels});
+
+    // A token must not use the ones after it
+    Ten mask({tokens, tokens});
+    for (size_t i = 0; i < tokens; ++i) {
+        mask.slice({{i, i + 1}, {i + 1, tokens}}) = -std::numeric_limits<value_type>::infinity();
+    }
+
+    const auto attention = [&]() {
+        const auto h = matmul(x, w);
+        const auto part = [&](const size_t i) {
+            return view_of(h.slice({{0, batch}, {0, tokens}, {i * channels, (i + 1) * channels}}))
+                .view({batch, tokens, heads, head_size})
+                .transpose(1, 2);
+        };
+        const auto q = part(0), k = part(1), v = part(2);
+        const auto scores = matmul(q, k.mT()) / std::sqrt(static_cast<value_type>(head_size));
+        const auto y = matmul((scores + mask).softmax(3), v);
+        return matmul(y.transpose(1, 2).copy().view({batch, tokens, channels}), w_out);
+    };
+    check_gradient({x, w, w_out}, attention);
+
+    // The first token doesn't depend on the others
+    const auto y = attention();
+    y.zero_grad();
+    y.select(1, 0).copy().backward(Ten::ones({batch, channels}));
+    is_equal(x.grad().slice({{0, batch}, {1, tokens}}), Ten::zeros({batch, tokens - 1, channels}));
 }
 
 void test_math_with_views() {
@@ -431,9 +625,17 @@ int main(int argc, char **argv) {
     test_no_grad();
     test_backward_arguments();
     test_lifetime();
+    test_copy();
+    test_sums();
+    test_select_with_indexes();
+    test_max();
+    test_matmul();
+    test_softmax();
+    test_standardize();
     test_functions();
     test_scalars();
     test_binary();
+    test_attention();
     test_math_with_views();
     test_graph();
     test_changed_values();

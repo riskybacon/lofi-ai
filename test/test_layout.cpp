@@ -688,6 +688,38 @@ void test_for_each_element() {
     is_equal(sum, 21);
 }
 
+void test_for_each_element_parallel() {
+    omp_set_num_threads(3); // Also if this computer has only one core
+    const Layout a({20, 7, 30});
+    const std::vector<Layout> layouts = {
+        a,
+        a.transpose(0, 2),
+        a.slice({{1, 19}, {0, 5}, {3, 28}}),
+        a.view({1, 4200, 1}),
+        Layout({2, 3}),
+        Layout({0, 2000}),
+    };
+    for (const auto &layout : layouts) {
+        // Each element must be visited once, with the right element of the other array
+        std::vector<size_t> visits(a.size());
+        std::vector<size_t> positions(a.size());
+        for (size_t i = 0; const size_t idx : layout) {
+            positions[idx] = i++;
+        }
+        std::vector<size_t> out(layout.size(), -1);
+        for_each_element_parallel(
+            [](size_t &out, const size_t &position, size_t &visits) {
+                out = position;
+                ++visits;
+            },
+            Elements{out.data(), Layout(layout.extents())}, Elements{positions.data(), layout},
+            Elements{visits.data(), layout});
+        is_equal(out, iota(size_t{0}, layout.size()));
+        is_equal(std::accumulate(visits.begin(), visits.end(), size_t{0}), layout.size());
+        is_equal(layout.size() == 0 ? 0 : *std::ranges::max_element(visits), layout.size() == 0 ? 0 : 1);
+    }
+}
+
 int main(int argc, char **argv) {
     test_dims();
     test_copy();
@@ -708,5 +740,6 @@ int main(int argc, char **argv) {
     test_at();
     test_for_each_row();
     test_for_each_element();
+    test_for_each_element_parallel();
     return report_results(argv[0]);
 }

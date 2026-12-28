@@ -1,7 +1,10 @@
 #include <concepts>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <numeric>
+#include <vector>
 
 #include <lofi/tensor.hpp>
 #include <lofi/test_helper.hpp>
@@ -112,6 +115,239 @@ void test_functions() {
 }
 
 template <typename T>
+void test_copy() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a);
+
+    // In the order of the view, and stored in that order
+    const auto swapped = a.transpose(0, 1);
+    const auto copy = swapped.copy();
+    is_equal(copy, std::vector<T>({0, 3, 1, 4, 2, 5}));
+    is_equal(copy.layout(), Layout({3, 2}));
+    throws_exception(std::invalid_argument, swapped.view({6}));
+    is_equal(copy.view({6}), std::vector<T>({0, 3, 1, 4, 2, 5}));
+
+    // Doesn't use the same elements
+    a = 7;
+    is_equal(copy.at(1, 0), static_cast<T>(1));
+}
+
+template <typename T>
+void test_sum() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a);
+
+    is_equal(a.sum(), std::vector<T>({15}));
+    is_equal(a.sum().rank(), 0);
+    is_equal(a.sum(0), std::vector<T>({3, 5, 7}));
+    is_equal(a.sum(1), std::vector<T>({3, 12}));
+    is_equal(a.sum(1).extents(), std::vector<size_t>({2}));
+    is_equal(a.sum(1, KeepDim::True).extents(), std::vector<size_t>({2, 1}));
+    is_equal(a.mean(), std::vector<T>({2.5}));
+    is_equal(a.mean(0), std::vector<T>({1.5, 2.5, 3.5}));
+    throws_exception(std::out_of_range, a.sum(2));
+
+    // Views, and more dimensions
+    is_equal(a.transpose(0, 1).sum(0), std::vector<T>({3, 12}));
+    is_equal(a.broadcast({4, 2, 3}).sum(0), std::vector<T>({0, 4, 8, 12, 16, 20}));
+    is_equal(a.view({1, 2, 3, 1}).sum(2), std::vector<T>({3, 12}));
+
+    // The sum of nothing is 0
+    is_equal(Tensor<T>({2, 0}).sum(1), std::vector<T>({0, 0}));
+    is_equal(Tensor<T>({2, 0}).sum(0).size(), 0);
+    is_equal(Tensor<T>().sum(), std::vector<T>({0}));
+}
+
+template <typename T>
+void test_select_with_indexes() {
+    Tensor<T> a({3, 4});
+    fill_tensor(a);
+
+    // Rows, which can repeat
+    is_equal(a[Tensor<size_t>({2}, {2, 0})], std::vector<T>({8, 9, 10, 11, 0, 1, 2, 3}));
+    const auto rows = a[Tensor<size_t>({2, 3}, {0, 1, 2, 1, 1, 0})];
+    is_equal(rows.extents(), std::vector<size_t>({2, 3, 4}));
+    is_equal(rows.select(0, 1), std::vector<T>({4, 5, 6, 7, 4, 5, 6, 7, 0, 1, 2, 3}));
+    is_equal(a[Tensor<size_t>({}, {1})], std::vector<T>({4, 5, 6, 7}));
+    is_equal(a.select(1, 1)[Tensor<size_t>({2}, {2, 1})], std::vector<T>({9, 5}));
+    is_equal(a.transpose(0, 1)[Tensor<size_t>({1}, {3})], std::vector<T>({3, 7, 11}));
+    is_equal(a[Tensor<size_t>({0})].extents(), std::vector<size_t>({0, 4}));
+
+    // One element for each position
+    is_equal(a.gather(1, Tensor<size_t>({3, 1}, {3, 0, 2})), std::vector<T>({3, 4, 10}));
+    is_equal(a.gather(1, Tensor<size_t>({2, 2}, {3, 0, 2, 2})), std::vector<T>({3, 0, 6, 6}));
+    is_equal(a.gather(0, Tensor<size_t>({1, 4}, {2, 0, 1, 2})), std::vector<T>({8, 1, 6, 11}));
+
+    // Never outside of a
+    throws_exception(std::out_of_range, a[Tensor<size_t>({1}, {3})]);
+    throws_exception(std::out_of_range, a.gather(1, Tensor<size_t>({3, 1}, {0, 4, 0})));
+    throws_exception(std::invalid_argument, a.gather(1, Tensor<size_t>({4, 1}, {0, 0, 0, 0})));
+    throws_exception(std::invalid_argument, a.gather(1, Tensor<size_t>({3}, {0, 0, 0})));
+    throws_exception(std::out_of_range, a.gather(2, Tensor<size_t>({3, 1}, {0, 0, 0})));
+}
+
+template <typename T>
+void test_max() {
+    const Tensor<T> a({2, 3}, {4, 9, 9, 7, 5, 6});
+
+    const auto [values, indices] = a.max(1);
+    is_equal(values, std::vector<T>({9, 7}));
+    is_equal(indices, std::vector<size_t>({1, 0}));
+    is_equal(a.max(0).values, std::vector<T>({7, 9, 9}));
+    is_equal(a.max(0).indices, std::vector<size_t>({1, 0, 0}));
+    is_equal(a.max(1, KeepDim::True).values.extents(), std::vector<size_t>({2, 1}));
+    is_equal(a.max(1).values.extents(), std::vector<size_t>({2}));
+    is_equal(a.transpose(0, 1).argmax(0), std::vector<size_t>({1, 0}));
+    is_equal(Tensor<T>({3}, {-5, -2, -3}).argmax(0), std::vector<size_t>({1}));
+
+    // NaN is the largest, wherever it is
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    is_equal(Tensor<T>({3, 3}, {nan, 2, 3, 1, nan, 3, 1, nan, nan}).argmax(1), std::vector<size_t>({0, 1, 1}));
+
+    throws_exception(std::invalid_argument, a.max(2));
+    throws_exception(std::invalid_argument, Tensor<T>({2, 0}).max(1));
+}
+
+/**
+ * @brief Matrix multiplication without BLAS and with any layout
+ */
+template <typename T>
+Tensor<T> matmul_reference(const Tensor<T> &x, const Tensor<T> &y) {
+    // (..., m, k, 1) * (..., 1, k, n), summed over k
+    const auto insert_axis = [](extent_type extents, const size_t from_end) {
+        extents.resize(extents.size() + 1);
+        std::rotate(extents.end() - from_end - 1, extents.end() - 1, extents.end());
+        extents[extents.size() - from_end - 1] = 1;
+        return extents;
+    };
+    const auto product = x.view(insert_axis(x.extents(), 0)) * y.view(insert_axis(y.extents(), 2));
+    return product.sum(product.rank() - 2);
+}
+
+template <typename T>
+void test_matmul() {
+    Tensor<T> a({2, 3, 4});
+    Tensor<T> b({2, 4, 5});
+    fill_tensor(a);
+    fill_tensor(b);
+
+    is_equal(matmul(Tensor<T>({2, 2}, {1, 2, 3, 4}), Tensor<T>({2, 2}, {5, 6, 7, 8})),
+             std::vector<T>({19, 22, 43, 50}));
+
+    // The dimensions before the matrices are broadcast
+    const auto check = [](const auto &x, const auto &y) { is_close(matmul(x, y), matmul_reference(x, y)); };
+    check(a, b);
+    check(a.select(0, 1), b);
+    check(a, b.select(0, 1));
+    check(a.view({2, 1, 3, 4}), b);
+    is_equal(matmul(a.view({2, 1, 3, 4}), b).extents(), std::vector<size_t>({2, 2, 3, 5}));
+
+    // Transposed matrices, parts of matrices, and single rows and columns
+    check(a.mT(), a);
+    check(a, a.mT());
+    check(b.mT(), a.mT());
+    check(a.slice({{0, 2}, {1, 3}, {1, 3}}), b.slice({{0, 2}, {2, 4}, {0, 4}}));
+    check(b.slice({{0, 2}, {1, 3}, {1, 4}}).mT(), a.slice({{0, 2}, {0, 2}, {1, 3}}));
+    check(a.slice({{0, 2}, {0, 3}, {1, 2}}), a.slice({{0, 2}, {2, 3}, {0, 4}}));
+    check(a.slice({{0, 2}, {2, 3}, {0, 4}}), b.slice({{0, 2}, {0, 4}, {3, 4}}));
+    check(a.slice({{0, 2}, {0, 3}, {1, 2}}).mT(), a);
+
+    // The same matrix for a whole batch, which is one call of BLAS if the batch has no gaps
+    const auto w = b.select(0, 1);
+    check(a.slice({{0, 2}, {0, 3}, {0, 4}}), w);
+    check(a.slice({{0, 2}, {0, 2}, {0, 4}}), w);                 // Gaps between the matrices
+    check(a.slice({{0, 2}, {0, 3}, {1, 3}}), w.slice({{0, 2}})); // Gaps between all rows
+    check(a.mT(), a.select(0, 1));                               // Columns
+    check(a.view({2, 1, 3, 4}).broadcast({2, 2, 3, 4}), w);      // Repeated matrices
+    check(a.view({2, 1, 3, 4}).broadcast({2, 2, 3, 4}).transpose(0, 1), w);
+
+    // Matrices that BLAS can't read: gaps in both directions, and repeated rows
+    const Tensor<T> c({3, 3, 2});
+    throws_exception(std::invalid_argument, matmul(c.select(2, 0), c.select(0, 0)));
+    throws_exception(std::invalid_argument, matmul(c.select(0, 0).mT(), c.select(2, 0)));
+    throws_exception(std::invalid_argument, matmul(Tensor<T>({1, 3}).broadcast({2, 3}), c));
+    is_equal(matmul(c.select(2, 0).copy(), c.select(0, 0)).extents(), std::vector<size_t>({3, 2}));
+
+    // Extents that don't fit
+    throws_exception(std::invalid_argument, matmul(a, a));
+    throws_exception(std::invalid_argument, matmul(Tensor<T>({3, 2, 2}), Tensor<T>({2, 2, 2})));
+    throws_exception(std::invalid_argument, matmul(Tensor<T>({4}), Tensor<T>({4, 4})));
+
+    // Nothing to add up
+    is_equal(matmul(Tensor<T>({2, 0}), Tensor<T>({0, 2})), std::vector<T>({0, 0, 0, 0}));
+    is_equal(matmul(Tensor<T>({0, 2}), Tensor<T>({2, 3})).size(), 0);
+}
+
+/**
+ * @brief Add a batch of products to one matrix, like the gradient of a matrix that a whole batch uses
+ */
+template <typename T>
+void test_add_matmul() {
+    std::vector<T> a_data(24);
+    std::vector<T> b_data(24);
+    std::iota(a_data.begin(), a_data.end(), T{1});
+    std::iota(b_data.begin(), b_data.end(), T{-5});
+
+    const auto check = [&](const Layout &a, const Layout &b) {
+        std::vector<T> actual(6, 1);
+        std::vector<T> expected(6, 1);
+        for (size_t batch = 0; batch < 2; ++batch) {
+            for (size_t i = 0; i < 2; ++i) {
+                for (size_t j = 0; j < 3; ++j) {
+                    for (size_t k = 0; k < 2; ++k) {
+                        expected[i * 3 + j] += a_data[a.at(batch, i, k)] * b_data[b.at(batch, k, j)];
+                    }
+                }
+            }
+        }
+        add_matmul<T>({actual.data(), Layout({2, 3}).broadcast({2, 2, 3})}, {a_data.data(), a}, {b_data.data(), b});
+        is_equal(actual, expected);
+    };
+    // Without gaps, and with gaps between the matrices
+    const Layout a = Layout({2, 2, 2}).transpose(1, 2);
+    const Layout a_gaps = Layout({2, 3, 2}).slice({{0, 2}, {0, 2}, {0, 2}}).transpose(1, 2);
+    const Layout b({2, 2, 3});
+    const Layout b_gaps = Layout({2, 4, 3}).slice({{0, 2}, {0, 2}, {0, 3}});
+    check(a, b);
+    check(a_gaps, b);
+    check(a, b_gaps);
+    check(a_gaps, b_gaps);
+    check(Layout({2, 2, 2}), b);
+}
+
+template <typename T>
+void test_softmax() {
+    const Tensor<T> a({2, 3}, {0, std::log(T{2}), std::log(T{5}), 1, 1, 1});
+    const Tensor<T> expected({2, 3}, {0.125, 0.25, 0.625, 1. / 3, 1. / 3, 1. / 3});
+    is_close(a.softmax(1), expected);
+    is_close(a.log_softmax(1), expected.log());
+    is_close(a.mT().softmax(0).mT(), expected);
+
+    // Large numbers don't overflow, and -infinity has no effect on the others. Attention uses this as a mask.
+    const T inf = std::numeric_limits<T>::infinity();
+    is_equal(Tensor<T>({3}, {1000, 1000, -inf}).softmax(0), std::vector<T>({0.5, 0.5, 0}));
+    is_equal(Tensor<T>({2}, {-1000, 0}).log_softmax(0), std::vector<T>({-1000, 0}));
+
+    const Tensor<size_t> labels({2}, {2, 0});
+    is_close(cross_entropy(a, labels).item(), -(std::log(T{0.625}) + std::log(T{1} / 3)) / 2);
+    is_equal(std::signbit(cross_entropy(Tensor<T>({1, 1}), Tensor<size_t>({1})).item()), false); // Not -0
+    throws_exception(std::out_of_range, cross_entropy(a, Tensor<size_t>({2}, {3, 0})));
+    throws_exception(std::invalid_argument, cross_entropy(a, Tensor<size_t>({3})));
+    throws_exception(std::invalid_argument, cross_entropy(a.view({1, 2, 3}), labels));
+}
+
+template <typename T>
+void test_standardize() {
+    const Tensor<T> a({4, 2}, {1, 10, 3, 10, 5, 10, 7, 10});
+
+    const auto [values, mean, stddev] = a.standardize(0, 0.25);
+    is_close(mean, Tensor<T>({1, 2}, {4, 10}));
+    is_close(stddev, Tensor<T>({1, 2}, {std::sqrt(T{5.25}), 0.5}));
+    is_close(values, (a - mean) / stddev);
+    is_close(a.mT().standardize(1, 0.25).values.mT(), values);
+}
+
+template <typename T>
 void test_in_place() {
     Tensor<T> a({2, 3});
     fill_tensor(a, static_cast<T>(1));
@@ -175,6 +411,10 @@ void test_data_size() {
 
     const Tensor<T> a(Layout({2, 3}), data, 6);
     is_equal(a.slice({{1, 2}}), std::vector<T>({3, 4, 5}));
+
+    // A copy of the elements
+    is_equal(Tensor<T>({2, 2}, {1, 2, 3, 4}).transpose(0, 1), std::vector<T>({1, 3, 2, 4}));
+    throws_exception(std::invalid_argument, Tensor<T>({2, 2}, {1, 2, 3}));
 
     // Would read past the end of data
     throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 4}), data, 6));
@@ -249,6 +489,16 @@ int main(int argc, char **argv) {
     test_math<float>();
     test_scalar_math<float>();
     test_functions<float>();
+    test_copy<float>();
+    test_sum<float>();
+    test_select_with_indexes<float>();
+    test_max<float>();
+    test_matmul<float>();
+    test_matmul<double>();
+    test_add_matmul<float>();
+    test_add_matmul<double>();
+    test_softmax<float>();
+    test_standardize<float>();
     test_in_place<float>();
     test_data_size<float>();
     test_fill_view<float>();

@@ -42,8 +42,17 @@ add_test(NAME test_pytorch_equivalence_bn
 )
 set_tests_properties(test_pytorch_equivalence_bn PROPERTIES FIXTURES_REQUIRED test_pytorch_equivalence_bn_executable)
 
+# Compares Tensor with PyTorch on random programs
+add_executable(run_programs run_programs.cpp)
+target_include_directories(run_programs PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(run_programs PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME compare_random_programs
+    COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs>
+)
+
 # These need PyTorch. Skip them with `ctest -LE pytorch`.
 set_tests_properties(
+    compare_random_programs
     make_pytorch_fixtures
     build_test_pytorch_equivalence
     test_pytorch_equivalence

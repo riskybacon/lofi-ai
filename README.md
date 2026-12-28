@@ -28,8 +28,9 @@ and elementwise transformations.
 other matrices.
 
 *N-dimensional tensors*: `slice`, `broadcast`, `transpose` and `view` work like in
-PyTorch, without copying. [PYTORCH.md](PYTORCH.md) lists the differences. These
-tensors have gradients for element-wise math. The layers still use matrices.
+PyTorch, without copying. [PYTORCH.md](PYTORCH.md) lists the differences. They
+have all operations that attention needs, with gradients. The layers still use
+matrices.
 
 *Autograd*: Backward pass differentiation is performed automatically, with the
 computational graph being traversed in a single call.
@@ -72,14 +73,46 @@ ctest -LE pytorch --output-on-failure
 The `format` test checks that the code is formatted. It is disabled if
 clang-format isn't installed.
 
-If you have PyTorch installed, also check that the matrices and layers give the
-same results as in PyTorch, with
+If you have PyTorch installed, also check that the results are the same as in
+PyTorch, with
 
 ```bash
 ctest -L pytorch --output-on-failure
 ```
 
+One of these tests runs 2,000 random programs with `Tensor` and with PyTorch. To
+run other ones, for example 10,000 with the seed 7:
+
+```bash
+python3 ../test/pytorch/compare_random_programs.py ./test/pytorch/run_programs 7 10000
+```
+
 See MACOS.md for MacOS specific instructions.
+
+### ⏱️ Performance
+
+Use an OpenBLAS that was built with OpenMP. The one that Ubuntu installs by
+default has its own threads, which compete with the ones of OpenMP. That can make
+training several times slower. On Ubuntu:
+
+```bash
+sudo apt install libopenblas-openmp-dev
+cmake \
+  -DCMAKE_CXX_COMPILER=$(which g++) \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas \
+  ..
+```
+
+To compare the speed of `Tensor` and `Matrix` on your computer, for a training
+step and its parts:
+
+```bash
+./benchmark/training_step
+```
+
+It also says so if the OpenBLAS that it uses has its own threads. Set
+`OMP_NUM_THREADS` to try fewer cores.
 
 ### 🧪 Example:
 

@@ -40,3 +40,6 @@ build/
 *.png
 TODO.md
 pt1_one_layer
+
+# Notes about your own computers, see AGENTS.md
+LOCAL.md

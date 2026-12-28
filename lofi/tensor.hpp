@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
@@ -8,7 +9,9 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
+#include <lofi/blas.hpp>
 #include <lofi/graph.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/loops.hpp>
@@ -17,6 +20,12 @@
 
 template <typename T>
 class Tensor;
+
+template <typename T>
+struct ValuesAndIndices;
+
+template <typename T>
+struct Standardized;
 
 /**
  * @brief A new tensor with func(x, others...) for each element. The inputs are broadcast to the same extents.
@@ -31,6 +40,19 @@ Tensor<T> elementwise(Func func, const Tensor<T> &x, const Others &...others) {
     const auto out = Tensor<T>::empty(extents);
     for_each_element([func](T &out, const auto &...x) { out = func(x...); }, out.elements(),
                      x.elements().broadcast(extents), others.elements().broadcast(extents)...);
+    return out;
+}
+
+/**
+ * @brief The same as elementwise(), but on all cores if there are many elements. Only faster if func is slow.
+ */
+template <typename Func, typename T>
+Tensor<T> elementwise_parallel(Func func, const Tensor<T> &x) {
+    if (blas_has_own_threads()) {
+        return elementwise(func, x);
+    }
+    const auto out = Tensor<T>::empty(x.extents());
+    for_each_element_parallel([func](T &out, const T &x) { out = func(x); }, out.elements(), x.elements());
     return out;
 }
 
@@ -91,9 +113,7 @@ class Tensor {
          * @brief The values that the operation used. Throws if they were changed since then.
          */
         Tensor data() const {
-            if (node_.data->version() != version_) {
-                throw std::runtime_error("backward: values that are needed for a gradient were changed in place");
-            }
+            node_.data->check_version(version_);
             return Tensor(node_.data, node_.layout);
         }
 
@@ -104,6 +124,28 @@ class Tensor {
          */
         void add_grad(const Tensor &g) const {
             node_.grad->add(node_.grad_layout.broadcast(g.extents()), g.elements());
+        }
+
+        /**
+         * @brief Add g to the elements of the gradient that index selects
+         */
+        void add_grad(const Tensor &g, const size_t axis, const Tensor<size_t> &index) const {
+            for_each_selected([](const T &g, T &grad) { grad += g; }, g.elements(), grad().elements(), axis,
+                              index.elements());
+            node_.grad->mark_changed();
+        }
+
+        /**
+         * @brief Add the matrix product a @ b to the gradient, without a temporary tensor if possible
+         */
+        void add_matmul(const Tensor &a, const Tensor &b) const {
+            const bool overlaps = a.node_->data == node_.grad || b.node_->data == node_.grad;
+            if (overlaps || !blas_matrix(node_.grad_layout)) {
+                add_grad(matmul(a, b));
+                return;
+            }
+            ::add_matmul(grad().elements(), a.elements(), b.elements());
+            node_.grad->mark_changed();
         }
     };
 
@@ -160,6 +202,36 @@ class Tensor {
         return update([func, y](T x, T) { return func(x, y); }, *this);
     }
 
+    /**
+     * @brief The extents after an operation such as sum() has joined all elements along an axis
+     */
+    extent_type reduced_extents(const size_t axis, const KeepDim keepdim) const {
+        extent_type out;
+        for (size_t i = 0; i < rank(); ++i) {
+            if (i != axis) {
+                out.push_back(extents(i));
+            } else if (keepdim == KeepDim::True) {
+                out.push_back(1);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief Sum over the dimensions that have size 1 in kept
+     *
+     * @param out_extents The extents of the result: kept, or kept without some dimensions of size 1
+     */
+    Tensor sum_to(const extent_type &kept, const extent_type &out_extents) const {
+        Tensor out(out_extents);
+        // Broadcast to the extents of this tensor, out contains each sum once for each of its elements
+        out.node_->data->add(Layout(kept).broadcast(extents()), elements());
+        return record(
+            "sum", out,
+            [kept, extents = extents()](auto out, auto x) { x.add_grad(out.grad().view(kept).broadcast(extents)); },
+            *this);
+    }
+
   public:
     /**
      * @brief An empty tensor, with one dimension of size 0
@@ -171,6 +243,18 @@ class Tensor {
      */
     explicit Tensor(const extent_type &extents)
         : Tensor(std::make_shared<Buffer<T>>(num_elements(extents)), Layout(extents)) {}
+
+    /**
+     * @brief A new tensor with these elements, row by row
+     */
+    Tensor(const extent_type &extents, const std::vector<T> &values) : Tensor(empty(extents)) {
+        if (values.size() != size()) {
+            std::stringstream ss;
+            ss << "extents `" << extents << "` need " << size() << " elements, got " << values.size();
+            throw std::invalid_argument(ss.str());
+        }
+        std::ranges::copy(values, node_->data->values());
+    }
 
     /**
      * @brief Use existing data
@@ -287,6 +371,16 @@ class Tensor {
 
     Tensor transpose(const size_t axis0, const size_t axis1) const {
         return make_view([&](const Layout &layout) { return layout.transpose(axis0, axis1); });
+    }
+
+    /**
+     * @brief Transpose the matrices in the last two dimensions
+     */
+    Tensor mT() const {
+        if (rank() < 2) {
+            throw std::invalid_argument("mT: needs at least two dimensions");
+        }
+        return transpose(rank() - 2, rank() - 1);
     }
 
     Tensor squeeze() const {
@@ -464,6 +558,211 @@ class Tensor {
      */
     T item() const { return node_->data->values()[layout().item()]; }
 
+    /**
+     * @brief A new tensor with the same elements, stored row by row and without gaps
+     *
+     * This is the only operation whose purpose is to copy. For example, it makes a view() possible
+     * after a transpose().
+     */
+    Tensor copy() const {
+        return record(
+            "copy", elementwise(std::identity{}, *this), [](auto out, auto x) { x.add_grad(out.grad()); }, *this);
+    }
+
+    /**
+     * @brief The sum along an axis
+     */
+    Tensor sum(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
+        extents(axis); // Throws if there is no such axis
+        return sum_to(reduced_extents(axis, KeepDim::True), reduced_extents(axis, keepdim));
+    }
+
+    /**
+     * @brief The sum of all elements
+     */
+    Tensor sum() const { return sum_to({}, {}); }
+
+    Tensor mean(const size_t axis, const KeepDim keepdim = KeepDim::False) const
+        requires std::floating_point<T>
+    {
+        return sum(axis, keepdim) / static_cast<T>(extents(axis));
+    }
+
+    Tensor mean() const
+        requires std::floating_point<T>
+    {
+        return sum() / static_cast<T>(size());
+    }
+
+    /**
+     * @brief A new tensor with the elements that index selects along an axis
+     *
+     * With two dimensions and axis 1, out[i][j] = a[i][index[i][j]]. The result has the extents of index.
+     */
+    Tensor gather(const size_t axis, const Tensor<size_t> &index) const {
+        const auto out = empty(index.extents());
+        for_each_selected([](T &out, const T &x) { out = x; }, out.elements(), elements(), axis, index.elements());
+        return record(
+            "gather", out,
+            [axis, index, version = index.node()->data->version()](auto out, auto x) {
+                index.node()->data->check_version(version);
+                x.add_grad(out.grad(), axis, index);
+            },
+            *this);
+    }
+
+    /**
+     * @brief A new tensor with a[i] for each i in index. If a is a matrix, this selects rows.
+     *
+     * The result has the extents of index, followed by the extents of a row. For example, if a has one
+     * row for each token, and index is (batch, tokens), the result is (batch, tokens, columns of a).
+     */
+    Tensor operator[](const Tensor<size_t> &index) const {
+        // Make this a gather() by repeating the rows for each index, and each index for the whole row.
+        // These are views, so nothing is copied.
+        extent_type rows = {extents(0)};
+        extent_type indexes = {1};
+        extent_type all = {extents(0)};
+        for (const size_t extent : index.extents()) {
+            rows.push_back(1);
+            indexes.push_back(extent);
+            all.push_back(extent);
+        }
+        for (size_t axis = 1; axis < rank(); ++axis) {
+            rows.push_back(extents(axis));
+            indexes.push_back(1);
+            all.push_back(extents(axis));
+        }
+        const auto repeated = view(rows).broadcast(all);
+        all[0] = 1;
+        return repeated.gather(0, index.view(indexes).broadcast(all)).select(0, 0);
+    }
+
+    /**
+     * @brief The index of the largest element along an axis, and the first one if there are several
+     *
+     * Like in PyTorch, NaN counts as the largest.
+     */
+    Tensor<size_t> argmax(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
+        const Tensor<size_t> out(reduced_extents(axis, KeepDim::True));
+        const Layout firsts = layout().select(axis, 0, KeepDim::True); // Throws if there are no elements
+        const size_t n = extents(axis);
+        const ssize_t stride = layout().strides(axis);
+        for_each_element(
+            [n, stride](size_t &max, const T &first) {
+                const Row x{&first, stride};
+                for (size_t i = 1; i < n; ++i) {
+                    if (x[i] > x[max] || (x[i] != x[i] && x[max] == x[max])) {
+                        max = i;
+                    }
+                }
+            },
+            out.elements(), Elements<T>{node_->data->values(), firsts});
+        return keepdim == KeepDim::True ? out : out.squeeze({axis});
+    }
+
+    /**
+     * @brief The largest element along an axis, and its index. The gradient goes only to this element.
+     */
+    ValuesAndIndices<T> max(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
+        const auto indices = argmax(axis, KeepDim::True);
+        const auto values = gather(axis, indices);
+        if (keepdim == KeepDim::True) {
+            return {values, indices};
+        }
+        return {values.squeeze({axis}), indices.squeeze({axis})};
+    }
+
+    /**
+     * @brief The matrix product x @ y
+     *
+     * The last two dimensions are the matrices, and the others are broadcast. BLAS has to be able to
+     * read the matrices. It is an error if it can't, and then copy() helps.
+     */
+    friend Tensor matmul(const Tensor &x, const Tensor &y)
+        requires std::floating_point<T>
+    {
+        const Tensor out(matmul_extents(x.extents(), y.extents()));
+        ::add_matmul(out.elements(), x.elements(), y.elements());
+        return record(
+            "@", out,
+            [](auto out, auto x, auto y) {
+                x.add_matmul(out.grad(), y.data().mT());
+                y.add_matmul(x.data().mT(), out.grad());
+            },
+            x, y);
+    }
+
+    /**
+     * @brief exp(x) / sum(exp(x)) along an axis, so the results are positive and add up to 1
+     */
+    Tensor softmax(const size_t axis) const
+        requires std::floating_point<T>
+    {
+        const auto compute = [&]() {
+            no_grad ng_;
+            // This doesn't change the result, but the largest exponent is 0, so that it can't overflow
+            const auto counts = (*this - max(axis, KeepDim::True).values).exp();
+            return counts / counts.sum(axis, KeepDim::True);
+        };
+        return record(
+            "softmax", compute(),
+            [axis](auto out, auto x) {
+                const auto g = out.grad() * out.data();
+                x.add_grad(g - out.data() * g.sum(axis, KeepDim::True));
+            },
+            *this);
+    }
+
+    /**
+     * @brief The logarithm of softmax(), but more accurate, because small results don't become 0 first
+     */
+    Tensor log_softmax(const size_t axis) const
+        requires std::floating_point<T>
+    {
+        const auto compute = [&]() {
+            no_grad ng_;
+            const auto x = *this - max(axis, KeepDim::True).values;
+            return x - x.exp().sum(axis, KeepDim::True).log();
+        };
+        return record(
+            "log_softmax", compute(),
+            [axis](auto out, auto x) {
+                x.add_grad(out.grad() - out.data().exp() * out.grad().sum(axis, KeepDim::True));
+            },
+            *this);
+    }
+
+    /**
+     * @brief (x - mean) / sqrt(variance + eps), so that the mean along an axis is 0 and the variance is 1
+     *
+     * This is the main part of batch norm if the axis is the batch, and of layer norm if it is the
+     * last one. Like there, the variance is the mean of the squared distances, without a correction.
+     */
+    Standardized<T> standardize(const size_t axis, const T &eps) const
+        requires std::floating_point<T>
+    {
+        const auto compute = [&]() -> Standardized<T> {
+            no_grad ng_;
+            const auto mean = this->mean(axis, KeepDim::True);
+            const auto distance = *this - mean;
+            const auto stddev = ((distance * distance).mean(axis, KeepDim::True) + eps).pow(0.5);
+            return {distance / stddev, mean, stddev};
+        };
+        const auto [values, mean, stddev] = compute();
+        const auto out = record(
+            "standardize", values,
+            [axis, stddev, version = stddev.node()->data->version()](auto out, auto x) {
+                stddev.node()->data->check_version(version);
+                // The mean and the variance also depend on x, which gives the second and the third part
+                const auto g = out.grad();
+                const auto y = out.data();
+                x.add_grad((g - g.mean(axis, KeepDim::True) - y * (g * y).mean(axis, KeepDim::True)) / stddev);
+            },
+            *this);
+        return {out, mean, stddev};
+    }
+
     // Element-wise math. Operands are broadcast to the same extents.
 
     friend Tensor operator+(const Tensor &x, const Tensor &y) {
@@ -541,7 +840,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "exp", elementwise([](T x) { return std::exp(x); }, *this),
+            "exp", elementwise_parallel([](T x) { return std::exp(x); }, *this),
             [](auto out, auto x) { x.add_grad(out.grad() * out.data()); }, *this);
     }
 
@@ -549,7 +848,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "log", elementwise([](T x) { return std::log(x); }, *this),
+            "log", elementwise_parallel([](T x) { return std::log(x); }, *this),
             [](auto out, auto x) { x.add_grad(out.grad() / x.data()); }, *this);
     }
 
@@ -557,7 +856,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "tanh", elementwise([](T x) { return std::tanh(x); }, *this),
+            "tanh", elementwise_parallel([](T x) { return std::tanh(x); }, *this),
             [](auto out, auto x) { x.add_grad(out.grad() * (1 - out.data() * out.data())); }, *this);
     }
 
@@ -565,7 +864,7 @@ class Tensor {
         requires std::floating_point<T>
     {
         return record(
-            "pow", elementwise([p](T x) { return std::pow(x, p); }, *this),
+            "pow", elementwise_parallel([p](T x) { return std::pow(x, p); }, *this),
             [p](auto out, auto x) {
                 // x^0 is always 1, so its gradient is 0, even where x^-1 is infinite
                 if (p != 0) {
@@ -575,6 +874,43 @@ class Tensor {
             *this);
     }
 };
+
+/**
+ * @brief The result of max(). Can be used like `auto [values, indices] = a.max(1);`
+ */
+template <typename T>
+struct ValuesAndIndices {
+    Tensor<T> values;
+    Tensor<size_t> indices;
+};
+
+/**
+ * @brief The result of standardize()
+ */
+template <typename T>
+struct Standardized {
+    Tensor<T> values;
+    Tensor<T> mean;   //< Before the change. Not part of the graph.
+    Tensor<T> stddev; //< The same, and includes eps
+};
+
+/**
+ * @brief How far predictions are from the right labels: the mean of -log(probability of the label)
+ *
+ * @param logits One row for each prediction, with a score for each class. Softmax turns them into probabilities.
+ * @param labels The index of the right class for each row
+ */
+template <std::floating_point T>
+Tensor<T> cross_entropy(const Tensor<T> &logits, const Tensor<size_t> &labels) {
+    if (logits.rank() != 2 || labels.extents() != extent_type{logits.extents(0)}) {
+        std::stringstream ss;
+        ss << "cross_entropy: needs logits with extents [n,classes] and labels with extents [n], got `"
+           << logits.extents() << "` and `" << labels.extents() << "`";
+        throw std::invalid_argument(ss.str());
+    }
+    const auto log_probabilities = logits.log_softmax(1).gather(1, labels.view({labels.size(), 1}));
+    return (-log_probabilities).mean();
+}
 
 template <typename T>
 void print(std::ostream &os, const Tensor<T> &t, const size_t indent) {

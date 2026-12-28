@@ -7,6 +7,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +66,15 @@ class Buffer {
      */
     size_t version() const { return version_; }
     void mark_changed() { ++version_; }
+
+    /**
+     * @brief Throw if the values were changed since they had this version
+     */
+    void check_version(const size_t version) const {
+        if (version != version_) {
+            throw std::runtime_error("backward: values that are needed for a gradient were changed in place");
+        }
+    }
 
     /**
      * @brief Whether the values were computed by an operation in the graph

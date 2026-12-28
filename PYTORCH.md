@@ -5,8 +5,8 @@ and `view` give the same elements in the same order. This page lists the excepti
 gives another result than in PyTorch and isn't listed here, treat it as a bug. Many functions of
 PyTorch don't exist here yet, so code that doesn't compile isn't a bug.
 
-`Tensor` has gradients for views and element-wise math. `matmul`, sums and the layers still need
-`Matrix`, which isn't covered here, because it always has two dimensions.
+`Tensor` doesn't have layers yet. They still need `Matrix`, which isn't covered here, because it
+always has two dimensions.
 
 ## Differences on purpose
 
@@ -17,13 +17,21 @@ A wrong index or size is an error here. It never gives you other elements than t
 | A slice ends past the end, like `a[2:6]` with 4 rows | Shortened to `a[2:4]` | Error |
 | A slice stops before it starts, like `a[3:2]` | Empty | Error |
 | A negative index or dimension, like `a[-1]` or `a.transpose(-2, -1)` | Counts from the end | Error |
-| Number of dimensions | Not limited to 5 | Up to 5 |
+| `matmul` with matrices that BLAS can't read, because their rows and their columns have gaps or are repeated | Copied first | Error. Use `copy()` first. |
+| Number of dimensions | Not limited to 5 | Up to 5, and up to 4 for the result of `a[index]` |
 
 The number of dimensions is limited so that a layout never has to allocate memory.
+
+BLAS can read new tensors, transposed ones, and parts of them. It can't read `a.select(2, 0)` of a
+tensor with three dimensions, for example, because neither the rows nor the columns of this matrix
+are next to each other in memory.
 
 The result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
 `log`, `tanh`, `pow` and `backward` don't compile for integers.
+
+If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
+PyTorch it is a view.
 
 ## Gradients
 
@@ -44,6 +52,8 @@ The gradients are the same as in PyTorch. How you get to them is different in a 
 | Math in place, like `+=`, outside of `no_grad` | Allowed for results | Error |
 | Filling a tensor, like `a = 7`, outside of `no_grad` | Allowed for results | Error for results, allowed for other tensors |
 | Changing one element, like `a.at(1, 2) = 7`, if `backward()` needs the old value | Error | Not noticed, so the gradient is wrong |
+| Changing `a` in place before `backward()`, after `a.gather(...)` or `a.pow(0)` | Error | Allowed, because the gradient doesn't need `a` |
+| Changing `a` in place before `backward()`, after `1 / a` | Allowed | Error |
 | `a += b`, if both are different views of the same elements | Error | Uses the values of `b` from before the change |
 | `w.grad()` as a value, if `backward()` changes it before it is used, like in `w * 5 + w * w.grad()` | Allowed | Error |
 
@@ -59,6 +69,11 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a[1:3, 0:2]` | `a.slice({{1, 3}, {0, 2}})` |
 | `a[1]` | `a.select(0, 1)` |
 | `a[1] = 7` | `a.select(0, 1) = 7` |
+| `a @ b` | `matmul(a, b)` |
+| `a.mT` | `a.mT()` |
+| `a[index]`, if `index` is a tensor | `a[index]`, where `index` is a `Tensor<size_t>` |
+| `a[range(n), index]` | `a.gather(1, index.view({n, 1}))` |
+| `torch.tensor([[1., 2.], [3., 4.]])` | `Tensor<float>({2, 2}, {1, 2, 3, 4})` |
 | `a[1, 2]` | `a.at(1, 2)`, with a position for every dimension |
 | `for row in a` | `for (auto row : a.slices(0))`. `for (auto &x : a)` visits every element. |
 | `a.shape` | `a.extents()` |
@@ -66,6 +81,12 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.fill_(7)` | `a = 7` |
 | `a.view(2, 6)` | `a.view({2, 6})` |
 | `a.squeeze(1)` | `a.squeeze({1})` |
+| `a.clone()` or `a.contiguous()` | `a.copy()`, which always copies |
+| `a.sum(1, keepdim=True)`, also `mean`, `max` and `argmax` | `a.sum(1, KeepDim::True)` |
+| `F.cross_entropy(logits, labels)` | `cross_entropy(logits, labels)` |
+| `F.batch_norm(a, None, None, training=True)` | `a.standardize(0, 1e-5).values` |
+| `F.layer_norm(a, a.shape[-1:])` | `a.standardize(a.rank() - 1, 1e-5).values` |
+| `values, indices = a.max(1)` | `auto [values, indices] = a.max(1);` |
 | `a.broadcast_to((4, 3))` | `a.broadcast({4, 3})` |
 | `a.grad` | `a.grad()` |
 | `with torch.no_grad():` | `no_grad guard;` until the end of the block |
@@ -82,13 +103,17 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
 
 ## Not supported yet
 
-* `reshape`, which copies if it has to. `view` never copies, and is an error if it would have to.
+* `reshape`, which copies if it has to. `view` never copies, and is an error if it would have to. Then
+  use `a.copy().view(...)`.
 * Slices with a step, like `a[::2]`
 * `-1` in a `view`, to work out one of the sizes
 * `...` and `None` as an index. To add a dimension of size 1, use `view`.
-* Indexing with a list or with a condition, like `a[[0, 2]]` or `a[a > 0]`
+* Indexing with a condition, like `a[a > 0]`
 * Copying elements into a tensor, like `a[1] = b`. This doesn't compile. `a = b` works like in PyTorch:
   `a` becomes another name for `b`.
+* `sum` and `mean` over several dimensions at once, but not all of them. `max` over all elements.
+* `cross_entropy` with more than two dimensions, or without the mean
 * Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh` and `pow` with a number
+* `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation
 * Gradients of gradients, like with `create_graph=True`

@@ -1,0 +1,129 @@
+# lofi-ai
+
+A header-only C++23 machine learning library that I write to learn how frameworks work. It should
+read like [micrograd](https://github.com/karpathy/micrograd), behave like PyTorch, and later run on
+CUDA. The code moves from `Matrix`, which has two dimensions, to `Tensor`, which has up to five.
+
+`README.md` describes the project. `PYTORCH.md` lists every difference from PyTorch.
+
+If there is a file `LOCAL.md`, read it first. It describes the computers that you can use for tests,
+and isn't committed, because this repository is public.
+
+## How we work
+
+- Work in small steps. Each step is one commit that builds, passes all tests and is formatted.
+- Each review gets its own branch. I review it, and then you squash-merge it into `main`.
+- **Never merge into `main` or push to it unless I say so for that branch.**
+- A branch in review may be rewritten to keep it easy to read. Fix a mistake in the commit that made
+  it, with `git commit --fixup` and `git rebase --autosquash`, and not in a new commit at the end.
+  Push with `--force-with-lease`.
+- Don't change or delete branches that you didn't create. `gpu` is my old CUDA attempt.
+- Discuss a change to one of the design decisions below with me before you write it.
+- Say what you measured and what you only assume.
+- `CLAUDE.md` only imports this file, for Claude Code. Change the rules here.
+
+## Build and test
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+  -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas
+cmake --build build -j
+ctest --test-dir build -LE pytorch --output-on-failure  # Before every commit
+ctest --test-dir build -L pytorch --output-on-failure   # Before every push, needs torch and numpy
+```
+
+- Needs g++ 13 or newer, and `libopenblas-openmp-dev` on Ubuntu. The default OpenBLAS of Ubuntu has
+  its own threads, which compete with OpenMP and can make training several times slower.
+- The `format` test fails if clang-format would change a file. To fix it, run `clang-format -i` on
+  the `.hpp` and `.cpp` files that you changed.
+- To check each commit of a branch, starting after `BASE`:
+  `git rebase --exec 'cmake --build build -j && ctest --test-dir build -LE pytorch' BASE`
+- For memory errors, compile one test with sanitizers:
+
+  ```bash
+  g++ -std=c++23 -O1 -g -fsanitize=address,undefined -fopenmp -I. \
+    -I/usr/include/$(uname -m)-linux-gnu/openblas-openmp \
+    test/test_tensor_gradients.cpp -lopenblas -o /tmp/test && /tmp/test
+  ```
+
+- `build/benchmark/training_step` compares the speed of `Tensor` and `Matrix`.
+- `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
+  about 2.045 and 2.064. Changes to the code must not make it worse.
+
+## Where things are
+
+| File | Contents |
+| --- | --- |
+| `lofi/dims.hpp`, `lofi/layout.hpp` | Extents, strides and offset. Views and broadcasting, without any data. |
+| `lofi/loops.hpp` | All loops over elements. New operations should use these. |
+| `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read |
+| `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
+| `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
+| `lofi/tensor.hpp` | `Tensor` and its operations |
+| `lofi/storage.hpp`, `context.hpp`, `engine.hpp` | `MatrixStorage`, `Context` and `Matrix`. Old, don't add to them. |
+| `lofi/nn.hpp`, `lofi/graphviz.hpp`, `examples/` | Still use `Matrix` |
+| `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
+| `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
+
+## Design decisions
+
+- **PyTorch is the reference.** If something behaves differently, it is either a bug or a line in
+  `PYTORCH.md`. Check what PyTorch really does by running it.
+- **Nothing copies elements silently.** `slice`, `view`, `transpose`, `broadcast` and so on only
+  change the layout. If a `view` or a `matmul` would need a copy, it is an error, and the user calls
+  `copy()`.
+- **Views share their gradient** with the tensor that they are a view of, so they need no backward
+  function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
+- **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
+  name. A captured result would own itself and never be freed.
+- **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
+  is slower for some operations. Readable code is worth that here.
+- **Values only change in place inside of `no_grad`.** Each change increases a version number, and
+  `backward()` throws if values that it needs were changed. It can't notice changes made with `at()`
+  or an iterator.
+- **`sum`, `mean` and `max` remove the dimension**, unless `KeepDim::True` is given.
+- **An index is never out of range.** Layouts are checked when they are created, and indexes from
+  outside before they are used.
+- **One thread by default.** Only add threads where a measurement shows that they help.
+
+## Adding an operation
+
+An operation is its value, and a formula for the gradient of each input:
+
+```cpp
+friend Tensor operator*(const Tensor &x, const Tensor &y) {
+    return record(
+        "*", elementwise(std::multiplies{}, x, y),
+        [](auto out, auto x, auto y) {
+            x.add_grad(out.grad() * y.data());
+            y.add_grad(out.grad() * x.data());
+        },
+        x, y);
+}
+```
+
+- `add_grad()` also handles inputs that were broadcast.
+- Combine existing operations if that is fast enough. They already have gradients.
+- Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
+  `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
+  separate gradients.
+- Add it to `test/pytorch/compare_random_programs.py` and `run_programs.cpp`, which compare random
+  programs with PyTorch. Run a few seeds with 10,000 programs. A difference is a bug, or a line in
+  `PYTORCH.md` that explains it.
+
+## Plan
+
+CPU first, then CUDA. Update this list when a step is done.
+
+- [x] Correct tests and gradients of `Matrix`, safe layouts
+- [ ] `tensor-graph`: graph, views and element-wise math for `Tensor`. Finished, waits for my review.
+- [ ] `tensor-ops`: sums, indexing, `matmul`, softmax, cross entropy, batch norm, threads, benchmark.
+      Finished, waits for my review. Based on `tensor-graph`, so that one is merged first.
+- [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
+      `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
+      step must not be slower than with `Matrix`. Start after both reviews, because it can't be done
+      halfway.
+- [ ] Transformer parts: layer norm (`standardize()` is most of it), causal mask, Adam, GPT
+- [ ] Train a small GPT on the names. It should get a better test loss than the 2.045 of `mlp`.
+- [ ] Move the layout code to its own library, `lofi-layout`
+- [ ] CUDA. The design isn't decided yet, so discuss it with me first.

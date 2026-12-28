@@ -2,6 +2,7 @@
 find_program(CLANG_FORMAT clang-format)
 file(GLOB_RECURSE FORMATTED_FILES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/lofi/*.hpp
+    ${PROJECT_SOURCE_DIR}/benchmark/*.cpp
     ${PROJECT_SOURCE_DIR}/examples/*.cpp
     ${PROJECT_SOURCE_DIR}/test/*.cpp
 )

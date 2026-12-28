@@ -1,8 +1,14 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
 #include <utility>
+
+#include <omp.h>
 
 #include <lofi/layout.hpp>
 
@@ -96,6 +102,34 @@ void for_each_row(const Layout (&layouts)[N], Func func) {
 }
 
 /**
+ * @brief Elements at the same distance from each other
+ */
+template <typename T>
+struct Row {
+    T *data;
+    ssize_t stride;
+
+    T &operator[](const size_t i) const { return data[static_cast<ssize_t>(i) * stride]; }
+};
+
+/**
+ * @brief Call func(a, b, ...) with element i of each row, for all i below n
+ */
+template <typename Func, typename... T>
+void for_each_in_rows(const size_t n, Func func, const Row<T>... rows) {
+    if (((rows.stride == 1) && ...)) {
+        // The same loop, but the compiler can use vector instructions
+        for (size_t i = 0; i < n; ++i) {
+            func(rows.data[i]...);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            func(rows[i]...);
+        }
+    }
+}
+
+/**
  * @brief An array, and which of its elements to use in which order
  */
 template <typename T>
@@ -104,6 +138,18 @@ struct Elements {
     Layout layout;
 
     Elements broadcast(const extent_type &extents) const { return {data, layout.broadcast(extents)}; }
+
+    /**
+     * @brief Part i of n parts, divided along an axis
+     */
+    Elements part(const size_t axis, const size_t i, const size_t n) const {
+        Dims<std::tuple<size_t, size_t>> range;
+        for (size_t before = 0; before < axis; ++before) {
+            range.push_back({0, layout.extents(before)});
+        }
+        range.push_back({layout.extents(axis) * i / n, layout.extents(axis) * (i + 1) / n});
+        return {data, layout.slice(range)};
+    }
 };
 
 /**
@@ -115,18 +161,83 @@ template <typename Func, typename... T>
     requires std::invocable<const Func &, T &...>
 void for_each_element(Func func, const Elements<T> &...arrays) {
     [&]<size_t... K>(std::index_sequence<K...>) {
-        for_each_row({arrays.layout...},
-                     [func, ... data = arrays.data](const auto &offsets, const auto &strides, const size_t n) {
-                         if (((strides[K] == 1) && ...)) {
-                             // The same loop, but the compiler can use vector instructions
-                             for (size_t i = 0; i < n; ++i) {
-                                 func(data[offsets[K] + i]...);
-                             }
-                         } else {
-                             for (size_t i = 0; i < n; ++i) {
-                                 func(data[offsets[K] + i * strides[K]]...);
-                             }
-                         }
-                     });
+        for_each_row({arrays.layout...}, [&](const auto &offsets, const auto &strides, const size_t n) {
+            for_each_in_rows(n, func, Row{arrays.data + offsets[K], strides[K]}...);
+        });
     }(std::index_sequence_for<T...>{});
+}
+
+/**
+ * @brief The same as for_each_element(), but on all cores if there are many elements
+ *
+ * This is only faster if func is slow, like std::exp(). For a sum, starting the threads takes longer
+ * than the work. func must not change the same element at two positions, because two threads could
+ * then do so at the same time.
+ */
+template <typename Func, typename... T>
+    requires std::invocable<const Func &, T &...>
+void for_each_element_parallel(Func func, const Elements<T> &...arrays) {
+    const extent_type extents = std::get<0>(std::tie(arrays...)).layout.extents();
+    if (num_elements(extents) < 1000) {
+        for_each_element(func, arrays...);
+        return;
+    }
+
+    // One part for each thread, along the largest dimension
+    const size_t axis = std::ranges::max_element(extents) - extents.begin();
+    const int num_parts = omp_get_max_threads();
+    const auto run_part = [&](const int i) { for_each_element(func, arrays.part(axis, i, num_parts)...); };
+#pragma omp parallel for
+    for (int i = 0; i < num_parts; ++i) {
+        run_part(i);
+    }
+}
+
+/**
+ * @brief Call func(y, x) for each element of y, and the element of x that index selects for it along an axis
+ *
+ * With three dimensions and axis 1, y[i][j][k] belongs to x[i][index[i][j][k]][k]. An element of x can
+ * be selected more than once. Each index is checked before it is used.
+ */
+template <typename Func, typename Y, typename X>
+void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, const size_t axis,
+                       const Elements<size_t> &index) {
+    const extent_type &extents = index.layout.extents();
+    if (extents.size() != x.layout.rank()) {
+        std::stringstream ss;
+        ss << "can't select from extents `" << x.layout.extents() << "` with indexes with extents `" << extents << "`";
+        throw std::invalid_argument(ss.str());
+    }
+
+    // For each element of y, the element of x that index 0 selects. The others follow at a fixed distance.
+    Dims<std::tuple<size_t, size_t>> firsts;
+    for (size_t i = 0; i < extents.size(); ++i) {
+        firsts.push_back({0, i == axis ? 1 : extents[i]});
+    }
+    const Layout x_firsts = x.layout.slice(firsts).broadcast(extents);
+    const ssize_t stride = x.layout.strides(axis);
+    const size_t size = x.layout.extents(axis);
+
+    const auto distance = [=](const size_t i) {
+        if (i >= size) {
+            std::stringstream ss;
+            ss << "index " << i << " is out of range for axis " << axis << " with " << size << " elements";
+            throw std::out_of_range(ss.str());
+        }
+        return static_cast<ssize_t>(i) * stride;
+    };
+
+    for_each_row({y.layout, x_firsts, index.layout}, [&](const auto &offsets, const auto &strides, const size_t n) {
+        const Row y_row{y.data + offsets[0], strides[0]};
+        const Row x_row{x.data + offsets[1], strides[1]};
+        const Row index_row{index.data + offsets[2], strides[2]};
+        if (index_row.stride == 0) {
+            // One index for the whole row, so it is enough to look it up once
+            for_each_in_rows(n, func, y_row, Row{x_row.data + distance(index_row[0]), x_row.stride});
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                func(y_row[i], (&x_row[i])[distance(index_row[i])]);
+            }
+        }
+    });
 }

@@ -16,6 +16,7 @@ add_definitions(-DPROJECT_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 enable_testing()
 
+add_subdirectory(benchmark)
 add_subdirectory(examples)
 add_subdirectory(test)
 
