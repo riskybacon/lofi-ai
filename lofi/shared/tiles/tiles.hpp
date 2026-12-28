@@ -59,6 +59,19 @@ class View {
     constexpr ssize_t strides(const size_t axis) const { return strides_[axis]; }
 
     /**
+     * @brief The elements from a position on, up to a number of them along each axis. Less at the end of the array.
+     */
+    constexpr View part(const std::array<size_t, Rank> &start, const std::array<size_t, Rank> &size) const {
+        View out = *this;
+        for (size_t axis = 0; axis < Rank; ++axis) {
+            const size_t left = start[axis] < extents_[axis] ? extents_[axis] - start[axis] : 0;
+            out.extents_[axis] = std::min(size[axis], left);
+            out.offset_ += static_cast<ssize_t>(start[axis]) * strides_[axis];
+        }
+        return out;
+    }
+
+    /**
      * @brief Whether there is an element at this position
      */
     template <std::unsigned_integral... Position>
@@ -108,9 +121,9 @@ class Tiles {
         return out;
     }
 
+  public:
     constexpr explicit Tiles(const View<Rank> &view) : view_(view) {}
 
-  public:
     static constexpr Result<Tiles> create(const Layout &layout) {
         return View<Rank>::create(layout).transform([](const View<Rank> &view) { return Tiles(view); });
     }
@@ -140,6 +153,11 @@ class Tiles {
         }
 
         /**
+         * @brief How far the next element along an axis is
+         */
+        constexpr ssize_t strides(const size_t axis) const { return view_.strides(axis); }
+
+        /**
          * @brief Whether the array has an element at this position, which has to be inside of the shape
          */
         template <std::unsigned_integral... Position>
@@ -161,6 +179,17 @@ class Tiles {
                 // couldn't use vector instructions for a loop over the positions.
                 return view_[(static_cast<ssize_t>(start_[Axis]) + static_cast<ssize_t>(position))...];
             }(std::make_index_sequence<Rank>{});
+        }
+
+        /**
+         * @brief Divide this tile into smaller ones, for example the tile of a block into one for each warp
+         *
+         *     const auto part = tile.template divide<16, 16>()[row, column];
+         */
+        template <size_t... Smaller>
+            requires(sizeof...(Smaller) == Rank)
+        constexpr Tiles<Smaller...> divide() const {
+            return Tiles<Smaller...>(view_.part(start_, {Shape...}));
         }
 
         /**
@@ -193,6 +222,29 @@ class Tiles {
     constexpr Tile operator[](const Index... index) const {
         return Tile(view_, {static_cast<size_t>(index) * Shape...});
     }
+};
+
+/**
+ * @brief Memory for a copy of one tile of a matrix, where the elements of a row are next to each other
+ *
+ * Unlike in a View, the strides are known at compile time. A tile that doesn't have such strides, or isn't in fast
+ * memory, can be copied to a buffer first. In a kernel, this can be a __shared__ variable.
+ *
+ * @tparam Padding Unused elements after each row. Shared memory has 32 banks with 4 bytes each, and can only read one
+ *                 address of a bank at once. If rows are a multiple of 128 bytes apart, all of them start in the same
+ *                 bank. This made loads for tensor cores 7 times slower than with 16 more bytes for each row.
+ */
+template <typename T, size_t Rows, size_t Columns, size_t Padding = 0>
+    requires(Rows > 0 && Columns > 0)
+struct TileBuffer {
+    static constexpr size_t rows = Rows;
+    static constexpr size_t columns = Columns;
+    static constexpr size_t stride = Columns + Padding; //< From one row to the next
+
+    // Tensor cores can only load from some addresses, for example multiples of 16 bytes
+    alignas(32) T data[Rows * stride];
+
+    constexpr T &operator[](const size_t row, const size_t column) { return data[row * stride + column]; }
 };
 
 // So that they can be parameters of a kernel

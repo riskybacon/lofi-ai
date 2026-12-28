@@ -41,9 +41,29 @@ struct TensorRows {
 };
 
 /**
+ * @brief Matrices with the same extents, in the last two dimensions of a tensor
+ */
+template <typename T>
+struct MatrixView {
+    T *data;
+    View<MAX_RANK - 2> batch; //< The first element of each matrix
+    View<2> matrix;           //< The elements of the first one, relative to its first element
+
+    /**
+     * @brief The first element of a matrix
+     */
+    constexpr T *first(const auto... position) const { return data + static_cast<ssize_t>(batch[position...]); }
+};
+
+/**
  * @brief The number of threads in each block of a kernel
  */
 inline constexpr unsigned THREADS_PER_BLOCK = 256;
+
+/**
+ * @brief The rows and columns of the result that each block of a matmul with tensor cores computes
+ */
+inline constexpr size_t MATMUL_TILE = 64;
 
 /**
  * @brief Where kernels report an index that is out of range, because they can't throw
@@ -54,6 +74,6 @@ struct IndexError {
 };
 
 // CUDA copies the arguments of a kernel byte by byte
-static_assert(std::is_trivially_copyable_v<TensorView<float>>);
+static_assert(std::is_trivially_copyable_v<TensorView<float>> && std::is_trivially_copyable_v<MatrixView<float>>);
 
 } // namespace lofi

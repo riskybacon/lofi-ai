@@ -105,6 +105,49 @@ void test_all_elements() {
 }
 
 /**
+ * @brief Tiles of tiles, like the parts of a block that each warp computes
+ */
+void test_tiles_of_tiles() {
+    const std::vector<Layout> layouts = {
+        create({9, 21}),
+        create({21, 9}).transpose(0, 1).value(),
+        create({30, 40}).slice({{4, 13}, {7, 28}}).value(),
+    };
+    for (const Layout &layout : layouts) {
+        const auto tiles = Tiles<4, 12>::create(layout).value();
+        std::vector<size_t> indexes;
+        for (size_t block = 0; block < tiles.count(0) * tiles.count(1); ++block) {
+            const auto parts = tiles[block / tiles.count(1), block % tiles.count(1)].divide<4, 6>();
+            // Also the parts that are empty, because the tile is at the end
+            for (size_t warp = 0; warp < 2; ++warp) {
+                const auto smallest = parts[size_t{0}, warp].divide<2, 2>();
+                for (size_t i = 0; i < 6; ++i) {
+                    const auto part = smallest[i / 3, i % 3];
+                    part.for_each([&](const size_t row, const size_t column) {
+                        indexes.push_back(part[row, column]);
+                        const ssize_t distance = static_cast<ssize_t>(row) * part.strides(0) +
+                                                 static_cast<ssize_t>(column) * part.strides(1);
+                        is_equal((part[row, column]), (part[0u, 0u] + static_cast<size_t>(distance)));
+                    });
+                }
+            }
+        }
+        std::vector<size_t> expected(layout.begin(), layout.end());
+        std::ranges::sort(indexes);
+        std::ranges::sort(expected);
+        is_equal(indexes, expected);
+    }
+}
+
+void test_buffer() {
+    TileBuffer<float, 3, 4, 2> buffer;
+    is_equal(buffer.stride, 6);
+    is_equal((&buffer[2u, 3u] - buffer.data), 15);
+    is_equal((sizeof(TileBuffer<float, 4, 4>)), 64);
+    is_equal(reinterpret_cast<size_t>(buffer.data) % 32, 0);
+}
+
+/**
  * @brief A position in a tile means the same in several arrays, also if one of them is broadcast
  */
 void test_several_arrays() {
@@ -185,6 +228,8 @@ void test_is_compact() {
 }
 
 int main(int, char **argv) {
+    test_tiles_of_tiles();
+    test_buffer();
     test_view();
     test_picture();
     test_all_elements();

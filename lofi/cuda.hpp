@@ -131,7 +131,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 30> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 31> kernel_operations = {"accumulate",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -160,7 +160,8 @@ inline constexpr std::array<std::string_view, 30> kernel_operations = {"accumula
                                                                        "log_softmax_gradient",
                                                                        "standardize",
                                                                        "standardize_gradient",
-                                                                       "adam_step"};
+                                                                       "adam_step",
+                                                                       "matmul_bf16"};
 
 using kernel_types = std::tuple<float, double>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
@@ -434,6 +435,59 @@ void add_products(const BlasMatrices<T, Device::CUDA> &out, const BlasMatrices<T
                           matrix(a), a.as.stride, a.distance, &one, matrix(out), out.as.stride, out.distance,
                           static_cast<int>(std::min(batch, num - i))));
     }
+}
+
+/**
+ * @brief The matrices in the last two dimensions, for kernels
+ *
+ * @param batch The extents before them. x is broadcast to these.
+ */
+template <typename T>
+lofi::MatrixView<T> matrix_view(const Elements<T, Device::CUDA> &x, const extent_type &batch) {
+    extent_type extents = batch;
+    const size_t rank = x.layout.rank();
+    extents.push_back(x.layout.extents(rank - 2));
+    extents.push_back(x.layout.extents(rank - 1));
+    const Layout layout = or_throw(x.layout.broadcast(extents));
+
+    // All kernels get MAX_RANK dimensions. The ones that are missing have size 1.
+    extent_type first_extents;
+    stride_type first_strides;
+    for (size_t axis = 0; axis < MAX_RANK - 2; ++axis) {
+        const size_t missing = MAX_RANK - 2 - batch.size();
+        first_extents.push_back(axis < missing ? 1 : batch[axis - missing]);
+        first_strides.push_back(axis < missing ? 0 : layout.strides(axis - missing));
+    }
+    const size_t row = batch.size();
+    const Layout firsts = or_throw(Layout::create(first_extents, first_strides, layout.offset()));
+    const Layout matrix = or_throw(Layout::create({layout.extents(row), layout.extents(row + 1)},
+                                                  {layout.strides(row), layout.strides(row + 1)}, 0));
+    return {x.data, or_throw(lofi::View<MAX_RANK - 2>::create(firsts)), or_throw(lofi::View<2>::create(matrix))};
+}
+
+/**
+ * @brief out = a @ b, but a and b are rounded to 16-bit floats (BF16), so that the tensor cores can multiply them
+ *
+ * Unlike add_matmul(), this can read any layout, for example with gaps between columns. It is slower for those, and for
+ * rows whose distance isn't a multiple of 16 bytes.
+ */
+template <typename T>
+void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device::CUDA> &a,
+                 const Elements<T, Device::CUDA> &b) {
+    const extent_type extents = matmul_extents(a.layout.extents(), b.layout.extents());
+    assert_equal_extents(out.layout.extents(), extents);
+    if (out.layout.size() == 0) {
+        return;
+    }
+    const extent_type batch = batch_extents(extents);
+    const auto count = [](const size_t extent) { return (extent + lofi::MATMUL_TILE - 1) / lofi::MATMUL_TILE; };
+    const size_t num_blocks =
+        num_elements(batch) * count(extents[extents.size() - 2]) * count(extents[extents.size() - 1]);
+    const auto as_input = [&](const auto &x) {
+        return matrix_view(Elements<const T, Device::CUDA>{x.data, x.layout}, batch);
+    };
+    launch(find_kernel<T>("matmul_bf16"), num_blocks * lofi::THREADS_PER_BLOCK, matrix_view(out, batch), as_input(a),
+           as_input(b));
 }
 
 /**

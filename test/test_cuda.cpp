@@ -301,6 +301,64 @@ void test_matmul() {
 /**
  * @brief The same seed gives the same model on both devices, and they stay the same in training
  */
+/**
+ * @brief Products of small integers are exact in BF16, so every element has to be equal
+ */
+template <typename T>
+void test_tensor_cores() {
+    const auto integers = [](const extent_type &extents) {
+        return Tensor<size_t>::randint(0, 17, extents, gen).template to<T>() - T(8);
+    };
+    const auto check = [](const Tensor<T> &a, const Tensor<T> &b, const auto &view_of_a, const auto &view_of_b) {
+        no_grad ng_;
+        const auto expected = matmul(view_of_a(a).copy(), view_of_b(b).copy());
+        const auto out = Tensor<T, CUDA>::empty(expected.extents());
+        matmul_bf16(out.elements(), view_of_a(a.template to<CUDA>()).elements(),
+                    view_of_b(b.template to<CUDA>()).elements());
+        is_equal(out.template to<CPU>(), expected);
+    };
+    const auto same = [](const auto &x) { return x; };
+    const auto transposed = [](const auto &x) { return x.mT(); };
+
+    // Sizes around those of the tiles
+    for (const size_t m : {1, 16, 63, 64, 130}) {
+        for (const size_t n : {1, 17, 64, 65}) {
+            for (const size_t k : {1, 4, 15, 32, 33, 100}) {
+                check(integers({m, k}), integers({k, n}), same, same);
+            }
+        }
+    }
+    check(integers({40, 70}), integers({90, 40}), transposed, transposed);
+
+    // Rows and columns with gaps, and an address that isn't a multiple of 16 bytes
+    const auto odd_rows = [](const auto &x) { return x.slice({{3, 70}, {1, 65}}); };
+    const auto every_third = [](const auto &x) { return x.select(2, 1); };
+    check(integers({80, 72}), integers({80, 72}), odd_rows, [&](const auto &x) { return odd_rows(x).mT(); });
+    check(integers({70, 50, 3}), integers({50, 66, 3}), every_third, every_third);
+
+    // Several matrices, also if some of them are repeated
+    check(integers({3, 2, 20, 40}), integers({3, 2, 40, 70}), same, same);
+    check(integers({2, 3, 2, 20, 40}), integers({2, 40, 70}), same, same);
+    check(integers({20, 40}), integers({3, 1, 40, 5}), same, same);
+    check(integers({5, 2, 40}), integers({2, 40, 5}), [](const auto &x) { return x.transpose(0, 1); }, same);
+
+    // Nothing to compute, and a sum without terms
+    check(integers({0, 4}), integers({4, 3}), same, same);
+    check(integers({2, 0}), integers({0, 3}), same, same);
+    throws_exception(std::invalid_argument, check(integers({2, 3}), integers({2, 3}), same, same));
+
+    // Other numbers are rounded to 8 significant bits
+    const auto a = Tensor<T>::randn({100, 80}, gen);
+    const auto b = Tensor<T>::randn({80, 90}, gen);
+    no_grad ng_;
+    const auto out = Tensor<T, CUDA>::empty({100, 90});
+    matmul_bf16(out.elements(), a.template to<CUDA>().elements(), b.template to<CUDA>().elements());
+    const auto exact = matmul(a, b);
+    const auto error = out.template to<CPU>() - exact;
+    const T relative = std::sqrt((error * error).sum().item() / (exact * exact).sum().item());
+    is_equal(relative > T(1e-4) && relative < T(4e-3), true);
+}
+
 void test_layers() {
     const auto make_model = []<Device D>(std::integral_constant<Device, D>) {
         std::mt19937 model_gen(5);
@@ -547,6 +605,8 @@ int main(int, char **argv) {
     test_indexing<double>();
     test_matmul<float>();
     test_matmul<double>();
+    test_tensor_cores<float>();
+    test_tensor_cores<double>();
     test_layers();
     test_rows<float>();
     test_rows<double>();

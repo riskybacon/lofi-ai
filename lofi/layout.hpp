@@ -32,6 +32,7 @@ using lofi::make_strides_row_major;
 using lofi::MAX_RANK;
 using lofi::num_elements;
 using lofi::Range;
+using lofi::TileBuffer;
 using lofi::Tiles;
 using lofi::unravel_index;
 using lofi::View;
