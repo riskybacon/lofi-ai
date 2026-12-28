@@ -20,8 +20,8 @@
  *
  * @param rankdir "LR" to draw it from left to right, "TB" from top to bottom
  */
-template <typename T>
-std::string to_dot(const Tensor<T> &root, const std::string &rankdir = "LR") {
+template <typename T, Device D>
+std::string to_dot(const Tensor<T, D> &root, const std::string &rankdir = "LR") {
     const auto nodes = topological_order(root.node());
     std::unordered_map<const Node *, size_t> ids;
     for (const auto *node : nodes) {
@@ -49,8 +49,8 @@ std::string to_dot(const Tensor<T> &root, const std::string &rankdir = "LR") {
 /**
  * @brief Write the graph to NAME.dot, and also draw it as NAME.svg if Graphviz is installed
  */
-template <typename T>
-void draw_graph(const Tensor<T> &root, const std::string &name, const std::string &rankdir = "LR") {
+template <typename T, Device D>
+void draw_graph(const Tensor<T, D> &root, const std::string &name, const std::string &rankdir = "LR") {
     std::ofstream(name + ".dot") << to_dot(root, rankdir);
     if (std::system(std::format("dot -Tsvg {0}.dot -o {0}.svg", name).c_str()) == 0) {
         std::cout << std::format("The graph is in {}.svg", name) << std::endl;

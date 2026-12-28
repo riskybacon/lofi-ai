@@ -222,7 +222,7 @@ void test_lifetime() {
     // The graph keeps x alive as long as the view exists, and no longer
     is_equal(parent.expired(), false);
     view.backward(Ten::ones({2}));
-    is_equal(parent.lock()->grad->values<value_type>()[2], 1.0);
+    is_equal((parent.lock()->grad->values<value_type, Device::CPU>()[2]), 1.0);
     view = Ten();
     is_equal(parent.expired(), true);
 
@@ -680,7 +680,7 @@ void test_conversions() {
             z = z.to<float>().to<value_type>();
         }
         z.backward();
-        is_equal(first.lock()->grad->values<value_type>()[0], 1.0);
+        is_equal((first.lock()->grad->values<value_type, Device::CPU>()[0]), 1.0);
     }
     is_equal(first.expired(), true);
 }

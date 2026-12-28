@@ -10,6 +10,7 @@
 
 #include <omp.h>
 
+#include <lofi/device.hpp>
 #include <lofi/layout.hpp>
 
 /**
@@ -130,9 +131,11 @@ void for_each_in_rows(const size_t n, Func func, const Row<T>... rows) {
 }
 
 /**
- * @brief An array, and which of its elements to use in which order
+ * @brief An array on a device, and which of its elements to use in which order
+ *
+ * The loops below only take elements on the CPU, so using them for memory of the GPU doesn't compile.
  */
-template <typename T>
+template <typename T, Device D = Device::CPU>
 struct Elements {
     T *data;
     Layout layout;
@@ -165,6 +168,14 @@ void for_each_element(Func func, const Elements<T> &...arrays) {
             for_each_in_rows(n, func, Row{arrays.data + offsets[K], strides[K]}...);
         });
     }(std::index_sequence_for<T...>{});
+}
+
+/**
+ * @brief y += x for each element
+ */
+template <typename T>
+void add_elements(const Elements<T> &y, const Elements<T> &x) {
+    for_each_element([](T &y, const T &x) { y += x; }, y, x);
 }
 
 /**

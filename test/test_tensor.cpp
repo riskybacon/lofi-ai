@@ -536,6 +536,28 @@ void test_no_grad_in_other_file() {
     is_equal(first_row(x).node()->prev.size(), 0);
 }
 
+// Mistakes with devices must not compile. This doesn't need a GPU.
+template <typename X, typename Y>
+concept can_add = requires(X x, Y y) { x + y; };
+template <typename X, typename Y>
+concept can_matmul = requires(X x, Y y) { matmul(x, y); };
+template <typename X, typename Index>
+concept can_index = requires(X x, Index index) { x[index]; };
+template <typename X>
+concept has_at = requires(X x) { x.at(0); };
+template <typename X>
+concept has_iterator = requires(X x) { x.begin(); };
+template <typename X, typename Y>
+concept can_loop = requires(X x, Y y) { for_each_element([](auto &, auto &) {}, x.elements(), y.elements()); };
+
+using OnCpu = Tensor<float>;
+using OnGpu = Tensor<float, Device::CUDA>;
+static_assert(can_add<OnCpu, OnCpu> && can_add<OnGpu, OnGpu> && !can_add<OnCpu, OnGpu> && !can_add<OnGpu, OnCpu>);
+static_assert(can_matmul<OnCpu, OnCpu> && can_matmul<OnGpu, OnGpu> && !can_matmul<OnCpu, OnGpu>);
+static_assert(can_index<OnGpu, Tensor<size_t, Device::CUDA>> && !can_index<OnGpu, Tensor<size_t>>);
+static_assert(has_at<OnCpu> && !has_at<OnGpu> && has_iterator<OnCpu> && !has_iterator<OnGpu>);
+static_assert(can_loop<OnCpu, OnCpu> && !can_loop<OnGpu, OnGpu> && !can_loop<OnCpu, OnGpu>);
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
     test_math<float>();

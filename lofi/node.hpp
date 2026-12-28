@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstring>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -15,53 +14,66 @@
 #include <utility>
 #include <vector>
 
+#include <lofi/device.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/loops.hpp>
 
 /**
  * @brief Memory for the values of a tensor and all of its views, or for their gradients
  *
- * It doesn't know the type of its elements, so that nodes with different types can be in one graph.
- * Tensor<T> knows it, and only Tensor should use values<T>().
+ * Its type doesn't say what the elements are and on which device, so that nodes with different types
+ * can be in one graph. Tensor<T, D> knows that, and only Tensor should use values<T, D>().
  */
 class Buffer {
+    using SetZero = void (*)(void *values, size_t num_bytes);
+
     std::shared_ptr<void> values_; // Also knows how to free the memory
     size_t size_;
     size_t element_size_;
+    SetZero set_zero_;
     size_t version_ = 0;
     bool is_result_ = false;
 
   public:
-    Buffer(const size_t size, const size_t element_size) : size_(size), element_size_(element_size) {}
-
-    template <typename T>
-    Buffer(std::shared_ptr<T[]> values, const size_t size)
-        : values_(std::move(values)), size_(size), element_size_(sizeof(T)) {}
+    /**
+     * @param values Existing memory, or nullptr to allocate it when it is first used
+     * @param size The number of elements
+     * @param set_zero How to set memory on this device to zero
+     */
+    Buffer(std::shared_ptr<void> values, const size_t size, const size_t element_size, const SetZero set_zero)
+        : values_(std::move(values)), size_(size), element_size_(element_size), set_zero_(set_zero) {}
 
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
 
-    size_t size() const { return size_; } //< The number of elements
-    size_t element_size() const { return element_size_; }
+    /**
+     * @brief A buffer for the same type of elements on the same device, without memory yet
+     */
+    std::shared_ptr<Buffer> empty_like(const size_t size) const {
+        return std::make_shared<Buffer>(nullptr, size, element_size_, set_zero_);
+    }
+
+    size_t size() const { return size_; }
 
     /**
      * @brief The values. They are allocated, and set to 0, when they are first used. Tensors that
      *        never get a gradient therefore don't need memory for one. Call mark_changed() after
      *        changing them.
      */
-    template <typename T>
+    template <typename T, Device D>
     T *values() {
         static_assert(std::is_arithmetic_v<T>, "the elements must be numbers, because set_zero() sets all bytes to 0");
-        assert(sizeof(T) == element_size_);
+        assert(sizeof(T) == element_size_ && set_zero_ == Memory<D>::set_zero);
         if (!values_) {
-            values_ = std::make_shared<T[]>(size_);
+            values_ = Memory<D>::template allocate<T>(size_);
+            set_zero_(values_.get(), size_ * element_size_);
         }
         return static_cast<T *>(values_.get());
     }
 
     void set_zero() {
         if (values_) {
-            std::memset(values_.get(), 0, size_ * element_size_);
+            set_zero_(values_.get(), size_ * element_size_);
             mark_changed();
         }
     }
@@ -69,9 +81,9 @@ class Buffer {
     /**
      * @brief Add x to the elements that layout contains. If it repeats an element, this adds the sum of its copies.
      */
-    template <typename T>
-    void add(const Layout &layout, const Elements<T> &x) {
-        for_each_element([](T &to, const T &from) { to += from; }, Elements<T>{values<T>(), layout}, x);
+    template <typename T, Device D>
+    void add(const Layout &layout, const Elements<T, D> &x) {
+        add_elements(Elements<T, D>{values<T, D>(), layout}, x);
         mark_changed();
     }
 
@@ -104,7 +116,8 @@ class Buffer {
  * The graph owns its nodes through prev, from the results to the inputs. Nothing points the other
  * way, so a graph is freed together with its last result.
  *
- * A node has no element type, because the inputs of an operation can have other types than its result.
+ * A node doesn't have the element type and the device in its type, because the inputs of an operation can
+ * have others than its result.
  */
 struct Node {
     std::shared_ptr<Buffer> data;
@@ -126,7 +139,7 @@ struct Node {
      * @brief A node with a gradient of its own
      */
     Node(std::shared_ptr<Buffer> values, const Layout &layout)
-        : data(std::move(values)), grad(std::make_shared<Buffer>(layout.size(), data->element_size())), layout(layout),
+        : data(std::move(values)), grad(data->empty_like(layout.size())), layout(layout),
           grad_layout(layout.compact()) {}
 
     Node(const Node &) = delete;

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <lofi/blas.hpp>
+#include <lofi/device.hpp>
 #include <lofi/graph.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/loops.hpp>
@@ -22,13 +23,13 @@
 #include <lofi/shared/functions.hpp>
 #include <lofi/util.hpp>
 
-template <typename T>
+template <typename T, Device D = Device::CPU>
 class Tensor;
 
-template <typename T>
+template <typename T, Device D>
 struct ValuesAndIndices;
 
-template <typename T>
+template <typename T, Device D>
 struct Standardized;
 
 /**
@@ -70,15 +71,18 @@ Tensor<T> elementwise_parallel(Func func, const Tensor<T> &x, const Others &...o
  * A tensor is a handle to a Node, so copying a tensor is cheap, and the copy has the same elements
  * and the same gradient. The graph keeps the nodes that it needs alive, so tensors can go out of
  * scope before backward() is called.
+ *
+ * T is the type of the elements, and D is where they are. Tensors on different devices can't be used in
+ * one operation. That doesn't compile. to() copies them to another device.
  */
-template <typename T>
+template <typename T, Device D>
 class Tensor {
   public:
     using value_type = T;
 
   private:
-    // Tensors with other element types, for to()
-    template <typename>
+    // Tensors with other element types and on other devices, for to()
+    template <typename, Device>
     friend class Tensor;
 
     std::shared_ptr<Node> node_;
@@ -86,7 +90,14 @@ class Tensor {
     Tensor(std::shared_ptr<Buffer> data, const Layout &layout)
         : node_(std::make_shared<Node>(std::move(data), layout)) {}
 
-    T *values() const { return node_->data->values<T>(); }
+    /**
+     * @param values Existing memory, or nullptr to allocate it when it is first used, filled with zeros
+     */
+    static std::shared_ptr<Buffer> make_buffer(const size_t size, std::shared_ptr<T[]> values = nullptr) {
+        return std::make_shared<Buffer>(std::move(values), size, sizeof(T), Memory<D>::set_zero);
+    }
+
+    T *values() const { return node_->data->values<T, D>(); }
 
     /**
      * @brief Another view of the elements of this tensor
@@ -141,7 +152,7 @@ class Tensor {
         /**
          * @brief Add g to the elements of the gradient that index selects
          */
-        void add_grad(const Tensor &g, const size_t axis, const Tensor<size_t> &index) const {
+        void add_grad(const Tensor &g, const size_t axis, const Tensor<size_t, D> &index) const {
             for_each_selected([](const T &g, T &grad) { grad += g; }, g.elements(), grad().elements(), axis,
                               index.elements());
             node_.grad->mark_changed();
@@ -255,12 +266,14 @@ class Tensor {
      * @brief A new tensor, filled with zeros
      */
     explicit Tensor(const extent_type &extents)
-        : Tensor(std::make_shared<Buffer>(num_elements(extents), sizeof(T)), or_throw(Layout::create(extents))) {}
+        : Tensor(make_buffer(num_elements(extents)), or_throw(Layout::create(extents))) {}
 
     /**
      * @brief A new tensor with these elements, row by row
      */
-    Tensor(const extent_type &extents, const std::vector<T> &values) : Tensor(empty(extents)) {
+    Tensor(const extent_type &extents, const std::vector<T> &values)
+        requires(D == Device::CPU)
+        : Tensor(empty(extents)) {
         if (values.size() != size()) {
             std::stringstream ss;
             ss << "extents `" << extents << "` need " << size() << " elements, got " << values.size();
@@ -275,7 +288,7 @@ class Tensor {
      * @param data_size The number of elements in data. Must be enough for all indexes of layout.
      */
     Tensor(const Layout &layout, std::shared_ptr<T[]> data, const size_t data_size)
-        : Tensor(std::make_shared<Buffer>(std::move(data), data_size), layout) {
+        : Tensor(make_buffer(data_size, std::move(data)), layout) {
         if (layout.required_size() > data_size) {
             std::stringstream ss;
             ss << "layout " << layout << " needs " << layout.required_size() << " elements, but there are only "
@@ -306,7 +319,7 @@ class Tensor {
      */
     static Tensor empty(const extent_type &extents) {
         const Layout layout = or_throw(Layout::create(extents));
-        return Tensor(layout, std::make_shared_for_overwrite<T[]>(layout.size()), layout.size());
+        return Tensor(layout, Memory<D>::template allocate<T>(layout.size()), layout.size());
     }
 
     static Tensor empty_like(const Tensor &other) { return empty(other.extents()); }
@@ -315,7 +328,7 @@ class Tensor {
      * @brief Random numbers with a normal distribution around 0
      */
     static Tensor randn(const extent_type &extents, std::mt19937 &gen, const T &stddev = 1)
-        requires std::floating_point<T>
+        requires(std::floating_point<T> && D == Device::CPU)
     {
         // The standard library only supports float and larger types. With 16 bits, it can return NaN.
         using Drawn = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
@@ -329,7 +342,7 @@ class Tensor {
      * @brief Random numbers from low up to high, without high
      */
     static Tensor randint(const T &low, const T &high, const extent_type &extents, std::mt19937 &gen)
-        requires std::integral<T>
+        requires(std::integral<T> && D == Device::CPU)
     {
         if (low >= high) {
             throw std::invalid_argument(std::format("randint: there are no numbers from {} up to {}", low, high));
@@ -361,7 +374,7 @@ class Tensor {
     }
 
     // For for_each_element()
-    Elements<T> elements() const { return {values(), layout()}; }
+    Elements<T, D> elements() const { return {values(), layout()}; }
 
     /**
      * @brief Set every element of this view, and no other elements of the data
@@ -470,15 +483,15 @@ class Tensor {
 
         const Layout in_parent = node_->grad_layout;
         if (in_parent.has_repeats()) {
-            node_->grad = std::make_shared<Buffer>(size(), sizeof(T));
+            node_->grad = make_buffer(size());
             node_->grad_layout = layout().compact();
         } else {
             // Keep the layout, so that the same views of this view are possible as before
-            node_->grad = std::make_shared<Buffer>(node_->grad->size(), sizeof(T));
+            node_->grad = make_buffer(node_->grad->size());
         }
         node_->shares_grad = false;
         node_->backward = [in_parent](Node &out) {
-            out.prev[0]->grad->add(in_parent, Elements<T>{out.grad->values<T>(), out.grad_layout});
+            out.prev[0]->grad->add(in_parent, Elements<T, D>{out.grad->values<T, D>(), out.grad_layout});
         };
     }
 
@@ -544,7 +557,7 @@ class Tensor {
         backward(ones_like(*this));
     }
 
-    // Elements
+    // Elements. Only the CPU can access them one by one.
 
     class Iterator {
         std::shared_ptr<Node> node; // Keeps the layout alive, which offsets refers to
@@ -558,7 +571,7 @@ class Tensor {
         Iterator() = default;
 
         Iterator(const std::shared_ptr<Node> &node, Layout::Iterator offsets)
-            : node(node), data(node->data->values<T>()), offsets(offsets) {}
+            : node(node), data(node->data->values<T, D>()), offsets(offsets) {}
 
         bool operator==(Iterator const &other) const { return offsets == other.offsets; }
 
@@ -578,13 +591,29 @@ class Tensor {
         value_type &operator*() const { return data[*offsets]; }
     };
 
-    auto begin() const { return Iterator{node_, layout().begin()}; }
+    auto begin() const
+        requires(D == Device::CPU)
+    {
+        return Iterator{node_, layout().begin()};
+    }
 
-    auto end() const { return Iterator{node_, layout().end()}; }
+    auto end() const
+        requires(D == Device::CPU)
+    {
+        return Iterator{node_, layout().end()};
+    }
 
-    auto cbegin() const { return begin(); }
+    auto cbegin() const
+        requires(D == Device::CPU)
+    {
+        return begin();
+    }
 
-    auto cend() const { return end(); }
+    auto cend() const
+        requires(D == Device::CPU)
+    {
+        return end();
+    }
 
     /**
      * @brief One element, for example at(row, col). Always checked.
@@ -592,18 +621,26 @@ class Tensor {
      * backward() doesn't notice changes that are made with at() or with an iterator.
      */
     template <std::integral... Idx>
-    const T &at(const Idx... idx) const {
+    const T &at(const Idx... idx) const
+        requires(D == Device::CPU)
+    {
         return values()[or_throw(layout().at(idx...))];
     }
     template <std::integral... Idx>
-    T &at(const Idx... idx) {
+    T &at(const Idx... idx)
+        requires(D == Device::CPU)
+    {
         return values()[or_throw(layout().at(idx...))];
     }
 
     /**
      * @brief The value of a tensor with one element
      */
-    T item() const { return values()[or_throw(layout().item())]; }
+    T item() const
+        requires(D == Device::CPU)
+    {
+        return values()[or_throw(layout().item())];
+    }
 
     /**
      * @brief A new tensor with the same elements, stored row by row and without gaps
@@ -623,14 +660,14 @@ class Tensor {
      * is converted back. There is no gradient if one of the types is an integer.
      */
     template <typename To>
-    Tensor<To> to() const {
+    Tensor<To, D> to() const {
         if constexpr (std::same_as<To, T>) {
             return *this;
         } else {
-            const auto out = Tensor<To>::empty(extents());
+            const auto out = Tensor<To, D>::empty(extents());
             for_each_element([](To &out, const T &x) { out = static_cast<To>(x); }, out.elements(), elements());
             if constexpr (std::floating_point<To> && std::floating_point<T>) {
-                return Tensor<To>::record(
+                return Tensor<To, D>::record(
                     "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<T>()); }, *this);
             } else {
                 return out;
@@ -668,7 +705,7 @@ class Tensor {
      *
      * With two dimensions and axis 1, out[i][j] = a[i][index[i][j]]. The result has the extents of index.
      */
-    Tensor gather(const size_t axis, const Tensor<size_t> &index) const {
+    Tensor gather(const size_t axis, const Tensor<size_t, D> &index) const {
         const auto out = empty(index.extents());
         for_each_selected([](T &out, const T &x) { out = x; }, out.elements(), elements(), axis, index.elements());
         return record(
@@ -686,7 +723,7 @@ class Tensor {
      * The result has the extents of index, followed by the extents of a row. For example, if a has one
      * row for each token, and index is (batch, tokens), the result is (batch, tokens, columns of a).
      */
-    Tensor operator[](const Tensor<size_t> &index) const {
+    Tensor operator[](const Tensor<size_t, D> &index) const {
         // Make this a gather() by repeating the rows for each index, and each index for the whole row.
         // These are views, so nothing is copied.
         extent_type rows = {extents(0)};
@@ -712,8 +749,8 @@ class Tensor {
      *
      * Like in PyTorch, NaN counts as the largest.
      */
-    Tensor<size_t> argmax(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
-        const Tensor<size_t> out(reduced_extents(axis, KeepDim::True));
+    Tensor<size_t, D> argmax(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
+        const Tensor<size_t, D> out(reduced_extents(axis, KeepDim::True));
         const size_t n = extents(axis);
         if (n == 0) {
             throw std::invalid_argument(std::format("max: axis {} has no elements", axis));
@@ -729,14 +766,14 @@ class Tensor {
                     }
                 }
             },
-            out.elements(), Elements<T>{values(), firsts});
+            out.elements(), Elements<T, D>{values(), firsts});
         return keepdim == KeepDim::True ? out : out.squeeze({axis});
     }
 
     /**
      * @brief The largest element along an axis, and its index. The gradient goes only to this element.
      */
-    ValuesAndIndices<T> max(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
+    ValuesAndIndices<T, D> max(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
         const auto indices = argmax(axis, KeepDim::True);
         const auto values = gather(axis, indices);
         if (keepdim == KeepDim::True) {
@@ -832,10 +869,10 @@ class Tensor {
      * This is the main part of batch norm if the axis is the batch, and of layer norm if it is the
      * last one. Like there, the variance is the mean of the squared distances, without a correction.
      */
-    Standardized<T> standardize(const size_t axis, const T &eps) const
+    Standardized<T, D> standardize(const size_t axis, const T &eps) const
         requires std::floating_point<T>
     {
-        const auto compute = [&]() -> Standardized<T> {
+        const auto compute = [&]() -> Standardized<T, D> {
             no_grad ng_;
             const auto mean = this->mean(axis, KeepDim::True);
             const auto distance = *this - mean;
@@ -996,20 +1033,20 @@ class Tensor {
 /**
  * @brief The result of max(). Can be used like `auto [values, indices] = a.max(1);`
  */
-template <typename T>
+template <typename T, Device D>
 struct ValuesAndIndices {
-    Tensor<T> values;
-    Tensor<size_t> indices;
+    Tensor<T, D> values;
+    Tensor<size_t, D> indices;
 };
 
 /**
  * @brief The result of standardize()
  */
-template <typename T>
+template <typename T, Device D>
 struct Standardized {
-    Tensor<T> values;
-    Tensor<T> mean;   //< Before the change. Not part of the graph.
-    Tensor<T> stddev; //< The same, and includes eps
+    Tensor<T, D> values;
+    Tensor<T, D> mean;   //< Before the change. Not part of the graph.
+    Tensor<T, D> stddev; //< The same, and includes eps
 };
 
 /**
@@ -1018,8 +1055,8 @@ struct Standardized {
  * @param logits One row for each prediction, with a score for each class. Softmax turns them into probabilities.
  * @param labels The index of the right class for each row
  */
-template <std::floating_point T>
-Tensor<T> cross_entropy(const Tensor<T> &logits, const Tensor<size_t> &labels) {
+template <std::floating_point T, Device D>
+Tensor<T, D> cross_entropy(const Tensor<T, D> &logits, const Tensor<size_t, D> &labels) {
     if (logits.rank() != 2 || labels.extents() != extent_type{logits.extents(0)}) {
         std::stringstream ss;
         ss << "cross_entropy: needs logits with extents [n,classes] and labels with extents [n], got `"

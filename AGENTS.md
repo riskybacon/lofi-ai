@@ -74,6 +74,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
+| `lofi/device.hpp` | `Device`, and how to get memory on it |
 | `lofi/loops.hpp` | All loops over elements. New operations should use these. |
 | `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read |
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
@@ -108,7 +109,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
 - **Nodes have no element type.** A graph can contain several types, for example weights in `float` and
   math with 16 bits. `Buffer` is memory that knows how to free itself, but not what is in it. Only
-  `Tensor<T>` knows that. `to()` converts, and nothing else mixes types.
+  `Tensor<T, D>` knows that. `to()` converts, and nothing else mixes types.
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
   name. A captured result would own itself and never be freed.
 - **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
