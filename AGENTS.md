@@ -106,6 +106,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   of dimensions are known at compile time. A `Layout` is for the code around them.
 - **Views share their gradient** with the tensor that they are a view of, so they need no backward
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
+- **Nodes have no element type.** A graph can contain several types, for example weights in `float` and
+  math with 16 bits. `Buffer` is memory that knows how to free itself, but not what is in it. Only
+  `Tensor<T>` knows that. `to()` converts, and nothing else mixes types.
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
   name. A captured result would own itself and never be freed.
 - **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
@@ -172,7 +175,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `fused`: GELU, and matmul with an addition, as one operation each
 - [x] Switch: everything uses `Tensor`, and `Matrix` is gone
 - [x] Train a small GPT on the names. Its test loss is 1.99 on average, and the one of `mlp` is 2.05.
-- [ ] `Node` doesn't depend on the element type or the device, so that a graph can contain several of
+- [x] `Node` doesn't depend on the element type or the device, so that a graph can contain several of
       them. Conversions like `x.to<std::bfloat16_t>()`. Only on the CPU, and all losses stay the same.
 - [ ] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
 - [ ] Kernels for element-wise operations, sums and indexing. `matmul` with cuBLAS, and then with

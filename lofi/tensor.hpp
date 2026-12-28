@@ -75,14 +75,18 @@ template <typename T>
 class Tensor {
   public:
     using value_type = T;
-    using node_type = Node<T>;
-    using node_ptr_type = std::shared_ptr<node_type>;
 
   private:
-    node_ptr_type node_;
+    // Tensors with other element types, for to()
+    template <typename>
+    friend class Tensor;
 
-    Tensor(std::shared_ptr<Buffer<T>> data, const Layout &layout)
-        : node_(std::make_shared<node_type>(std::move(data), layout)) {}
+    std::shared_ptr<Node> node_;
+
+    Tensor(std::shared_ptr<Buffer> data, const Layout &layout)
+        : node_(std::make_shared<Node>(std::move(data), layout)) {}
+
+    T *values() const { return node_->data->values<T>(); }
 
     /**
      * @brief Another view of the elements of this tensor
@@ -111,11 +115,11 @@ class Tensor {
      * @brief What a backward function can access of its result or of one of its inputs
      */
     class Operand {
-        node_type &node_;
+        Node &node_;
         size_t version_;
 
       public:
-        Operand(node_type &node, const size_t version) : node_(node), version_(version) {}
+        Operand(Node &node, const size_t version) : node_(node), version_(version) {}
 
         /**
          * @brief The values that the operation used. Throws if they were changed since then.
@@ -164,6 +168,7 @@ class Tensor {
      * @param backward Called as backward(out, inputs...) with an Operand for each, to add to the
      *                 gradients of the inputs. It must not capture out, because out owns it, so
      *                 neither of them would ever be freed.
+     * @param inputs Tensors, which can have other element types than out
      * @return out
      */
     template <typename Backward, typename... Inputs>
@@ -173,9 +178,9 @@ class Tensor {
             out.node_->op = op;
             out.node_->prev = {inputs.node_...};
             out.node_->data->mark_result();
-            out.node_->backward = [backward, versions](node_type &out) {
+            out.node_->backward = [backward, versions](Node &out) {
                 [&]<size_t... I>(std::index_sequence<I...>) {
-                    backward(Operand(out, versions[0]), Operand(*out.prev[I], versions[I + 1])...);
+                    backward(Operand(out, versions[0]), typename Inputs::Operand(*out.prev[I], versions[I + 1])...);
                 }(std::index_sequence_for<Inputs...>{});
             };
         }
@@ -196,7 +201,7 @@ class Tensor {
         }
 
         // If y is another view of the same elements, some of them could change before they are used
-        const bool same_data = node_->data->values() == y.node_->data->values() && layout() != y.layout();
+        const bool same_data = values() == y.values() && layout() != y.layout();
         const Tensor from = same_data ? elementwise(std::identity{}, y) : y;
 
         for_each_element([func](T &x, const T &y) { x = func(x, y); }, elements(),
@@ -250,7 +255,7 @@ class Tensor {
      * @brief A new tensor, filled with zeros
      */
     explicit Tensor(const extent_type &extents)
-        : Tensor(std::make_shared<Buffer<T>>(num_elements(extents)), or_throw(Layout::create(extents))) {}
+        : Tensor(std::make_shared<Buffer>(num_elements(extents), sizeof(T)), or_throw(Layout::create(extents))) {}
 
     /**
      * @brief A new tensor with these elements, row by row
@@ -261,7 +266,7 @@ class Tensor {
             ss << "extents `" << extents << "` need " << size() << " elements, got " << values.size();
             throw std::invalid_argument(ss.str());
         }
-        std::ranges::copy(values, node_->data->values());
+        std::ranges::copy(values, this->values());
     }
 
     /**
@@ -270,7 +275,7 @@ class Tensor {
      * @param data_size The number of elements in data. Must be enough for all indexes of layout.
      */
     Tensor(const Layout &layout, std::shared_ptr<T[]> data, const size_t data_size)
-        : Tensor(std::make_shared<Buffer<T>>(std::move(data), data_size), layout) {
+        : Tensor(std::make_shared<Buffer>(std::move(data), data_size), layout) {
         if (layout.required_size() > data_size) {
             std::stringstream ss;
             ss << "layout " << layout << " needs " << layout.required_size() << " elements, but there are only "
@@ -335,7 +340,7 @@ class Tensor {
         return out;
     }
 
-    const node_ptr_type &node() const { return node_; }
+    const std::shared_ptr<Node> &node() const { return node_; }
     std::string &label() { return node_->label; }
     const std::string &label() const { return node_->label; }
     const std::string &op() const { return node_->op; }
@@ -356,7 +361,7 @@ class Tensor {
     }
 
     // For for_each_element()
-    Elements<T> elements() const { return {node_->data->values(), layout()}; }
+    Elements<T> elements() const { return {values(), layout()}; }
 
     /**
      * @brief Set every element of this view, and no other elements of the data
@@ -465,15 +470,15 @@ class Tensor {
 
         const Layout in_parent = node_->grad_layout;
         if (in_parent.has_repeats()) {
-            node_->grad = std::make_shared<Buffer<T>>(size());
+            node_->grad = std::make_shared<Buffer>(size(), sizeof(T));
             node_->grad_layout = layout().compact();
         } else {
             // Keep the layout, so that the same views of this view are possible as before
-            node_->grad = std::make_shared<Buffer<T>>(node_->grad->size());
+            node_->grad = std::make_shared<Buffer>(node_->grad->size(), sizeof(T));
         }
         node_->shares_grad = false;
-        node_->backward = [in_parent](node_type &out) {
-            out.prev[0]->grad->add(in_parent, {out.grad->values(), out.grad_layout});
+        node_->backward = [in_parent](Node &out) {
+            out.prev[0]->grad->add(in_parent, Elements<T>{out.grad->values<T>(), out.grad_layout});
         };
     }
 
@@ -542,7 +547,7 @@ class Tensor {
     // Elements
 
     class Iterator {
-        node_ptr_type node; // Keeps the layout alive, which offsets refers to
+        std::shared_ptr<Node> node; // Keeps the layout alive, which offsets refers to
         T *data = nullptr;
         Layout::Iterator offsets;
 
@@ -552,8 +557,8 @@ class Tensor {
 
         Iterator() = default;
 
-        Iterator(const node_ptr_type &node, Layout::Iterator offsets)
-            : node(node), data(node->data->values()), offsets(offsets) {}
+        Iterator(const std::shared_ptr<Node> &node, Layout::Iterator offsets)
+            : node(node), data(node->data->values<T>()), offsets(offsets) {}
 
         bool operator==(Iterator const &other) const { return offsets == other.offsets; }
 
@@ -588,17 +593,17 @@ class Tensor {
      */
     template <std::integral... Idx>
     const T &at(const Idx... idx) const {
-        return node_->data->values()[or_throw(layout().at(idx...))];
+        return values()[or_throw(layout().at(idx...))];
     }
     template <std::integral... Idx>
     T &at(const Idx... idx) {
-        return node_->data->values()[or_throw(layout().at(idx...))];
+        return values()[or_throw(layout().at(idx...))];
     }
 
     /**
      * @brief The value of a tensor with one element
      */
-    T item() const { return node_->data->values()[or_throw(layout().item())]; }
+    T item() const { return values()[or_throw(layout().item())]; }
 
     /**
      * @brief A new tensor with the same elements, stored row by row and without gaps
@@ -609,6 +614,28 @@ class Tensor {
     Tensor copy() const {
         return record(
             "copy", elementwise(std::identity{}, *this), [](auto out, auto x) { x.add_grad(out.grad()); }, *this);
+    }
+
+    /**
+     * @brief The elements as another type, for example x.to<std::float16_t>()
+     *
+     * This tensor itself if it already has the type, like in PyTorch. Otherwise a copy, whose gradient
+     * is converted back. There is no gradient if one of the types is an integer.
+     */
+    template <typename To>
+    Tensor<To> to() const {
+        if constexpr (std::same_as<To, T>) {
+            return *this;
+        } else {
+            const auto out = Tensor<To>::empty(extents());
+            for_each_element([](To &out, const T &x) { out = static_cast<To>(x); }, out.elements(), elements());
+            if constexpr (std::floating_point<To> && std::floating_point<T>) {
+                return Tensor<To>::record(
+                    "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<T>()); }, *this);
+            } else {
+                return out;
+            }
+        }
     }
 
     /**
@@ -702,7 +729,7 @@ class Tensor {
                     }
                 }
             },
-            out.elements(), Elements<T>{node_->data->values(), firsts});
+            out.elements(), Elements<T>{values(), firsts});
         return keepdim == KeepDim::True ? out : out.squeeze({axis});
     }
 

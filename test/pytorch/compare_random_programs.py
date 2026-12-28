@@ -216,6 +216,16 @@ class Program:
     def gelu(self, x):
         return F.gelu(x), ""
 
+    # Conversions to another element type and back
+    def through_float(self, x):
+        return x.to(torch.float32).to(torch.float64), ""
+
+    def through_float16(self, x):
+        return x.to(torch.float16).to(torch.float64), ""
+
+    def through_bfloat16(self, x):
+        return x.to(torch.float32).to(torch.bfloat16).to(torch.float32).to(torch.float64), ""
+
     def copy(self, x):
         return x.clone(), ""
 
@@ -351,6 +361,7 @@ OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "ta
 OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtract", "number_divide"]
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]
+OPERATIONS += ["through_float", "through_float16", "through_bfloat16"]
 
 
 def with_number(x, func):

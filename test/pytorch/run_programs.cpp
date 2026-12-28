@@ -10,6 +10,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdfloat>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -151,6 +152,13 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"tanh", with_tensor([](const auto &x, auto &) { return x.tanh(); })},
     {"erf", with_tensor([](const auto &x, auto &) { return x.erf(); })},
     {"gelu", with_tensor([](const auto &x, auto &) { return gelu(x); })},
+    {"through_float", with_tensor([](const auto &x, auto &) { return x.template to<float>().template to<double>(); })},
+    {"through_float16",
+     with_tensor([](const auto &x, auto &) { return x.template to<std::float16_t>().template to<double>(); })},
+    // PyTorch always converts to bfloat16 through float, see PYTORCH.md
+    {"through_bfloat16", with_tensor([](const auto &x, auto &) {
+         return x.template to<float>().template to<std::bfloat16_t>().template to<float>().template to<double>();
+     })},
     {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
     {"sum_all", with_tensor([](const auto &x, auto &) { return x.sum(); })},
     {"mean_all", with_tensor([](const auto &x, auto &) { return x.mean(); })},

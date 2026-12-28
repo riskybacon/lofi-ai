@@ -32,6 +32,9 @@ The result of math always has the element type of the tensor. If `a` contains th
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
 `log`, `tanh`, `erf`, `gelu`, `pow` and `backward` don't compile for integers.
 
+`double` is rounded to `std::bfloat16_t` in one step. PyTorch rounds it to `float` first, so the last bit can
+be different.
+
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.
 
@@ -87,6 +90,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.fill_(7)` | `a = 7` |
 | `a.view(2, 6)` | `a.view({2, 6})` |
 | `a.squeeze(1)` | `a.squeeze({1})` |
+| `a.to(torch.float16)` | `a.to<std::float16_t>()` |
 | `a.clone()` or `a.contiguous()` | `a.copy()`, which always copies |
 | `a.sum(1, keepdim=True)`, also `mean`, `max` and `argmax` | `a.sum(1, KeepDim::True)` |
 | `F.gelu(a)` | `gelu(a)` |
@@ -124,6 +128,6 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
 * `cross_entropy` with more than two dimensions, or without the mean
 * Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `gelu` and `pow` with a number
 * `matmul` with a tensor that has only one dimension
-* Two tensors with different element types in one operation
+* Two tensors with different element types in one operation. Convert one of them with `to()`.
 * Gradients of gradients, like with `create_graph=True`
 * Optimizers other than `Adam`, and its options other than `betas` and `eps`

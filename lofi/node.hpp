@@ -4,11 +4,14 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,38 +20,48 @@
 
 /**
  * @brief Memory for the values of a tensor and all of its views, or for their gradients
+ *
+ * It doesn't know the type of its elements, so that nodes with different types can be in one graph.
+ * Tensor<T> knows it, and only Tensor should use values<T>().
  */
-template <typename T>
 class Buffer {
-    std::shared_ptr<T[]> values_;
-    size_t size_ = 0;
+    std::shared_ptr<void> values_; // Also knows how to free the memory
+    size_t size_;
+    size_t element_size_;
     size_t version_ = 0;
     bool is_result_ = false;
 
   public:
-    explicit Buffer(const size_t size) : size_(size) {}
-    Buffer(std::shared_ptr<T[]> values, const size_t size) : values_(std::move(values)), size_(size) {}
+    Buffer(const size_t size, const size_t element_size) : size_(size), element_size_(element_size) {}
+
+    template <typename T>
+    Buffer(std::shared_ptr<T[]> values, const size_t size)
+        : values_(std::move(values)), size_(size), element_size_(sizeof(T)) {}
 
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
 
-    size_t size() const { return size_; }
+    size_t size() const { return size_; } //< The number of elements
+    size_t element_size() const { return element_size_; }
 
     /**
      * @brief The values. They are allocated, and set to 0, when they are first used. Tensors that
      *        never get a gradient therefore don't need memory for one. Call mark_changed() after
      *        changing them.
      */
+    template <typename T>
     T *values() {
+        static_assert(std::is_arithmetic_v<T>, "the elements must be numbers, because set_zero() sets all bytes to 0");
+        assert(sizeof(T) == element_size_);
         if (!values_) {
             values_ = std::make_shared<T[]>(size_);
         }
-        return values_.get();
+        return static_cast<T *>(values_.get());
     }
 
     void set_zero() {
         if (values_) {
-            std::fill_n(values_.get(), size_, T{});
+            std::memset(values_.get(), 0, size_ * element_size_);
             mark_changed();
         }
     }
@@ -56,8 +69,9 @@ class Buffer {
     /**
      * @brief Add x to the elements that layout contains. If it repeats an element, this adds the sum of its copies.
      */
+    template <typename T>
     void add(const Layout &layout, const Elements<T> &x) {
-        for_each_element([](T &to, const T &from) { to += from; }, Elements<T>{values(), layout}, x);
+        for_each_element([](T &to, const T &from) { to += from; }, Elements<T>{values<T>(), layout}, x);
         mark_changed();
     }
 
@@ -89,11 +103,12 @@ class Buffer {
  *
  * The graph owns its nodes through prev, from the results to the inputs. Nothing points the other
  * way, so a graph is freed together with its last result.
+ *
+ * A node has no element type, because the inputs of an operation can have other types than its result.
  */
-template <typename T>
 struct Node {
-    std::shared_ptr<Buffer<T>> data;
-    std::shared_ptr<Buffer<T>> grad;
+    std::shared_ptr<Buffer> data;
+    std::shared_ptr<Buffer> grad;
     Layout layout;      //< Where the elements are in data
     Layout grad_layout; //< Where their gradients are in grad. Has the same extents as layout.
 
@@ -110,8 +125,8 @@ struct Node {
     /**
      * @brief A node with a gradient of its own
      */
-    Node(std::shared_ptr<Buffer<T>> data, const Layout &layout)
-        : data(std::move(data)), grad(std::make_shared<Buffer<T>>(layout.size())), layout(layout),
+    Node(std::shared_ptr<Buffer> values, const Layout &layout)
+        : data(std::move(values)), grad(std::make_shared<Buffer>(layout.size(), data->element_size())), layout(layout),
           grad_layout(layout.compact()) {}
 
     Node(const Node &) = delete;

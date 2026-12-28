@@ -6,6 +6,7 @@
 #include <limits>
 #include <random>
 #include <source_location>
+#include <stdfloat>
 #include <vector>
 
 #include <lofi/tensor.hpp>
@@ -210,7 +211,7 @@ void test_backward_arguments() {
 }
 
 void test_lifetime() {
-    std::weak_ptr<Ten::node_type> parent;
+    std::weak_ptr<Node> parent;
     Ten view;
     {
         auto x = arange({4});
@@ -221,7 +222,7 @@ void test_lifetime() {
     // The graph keeps x alive as long as the view exists, and no longer
     is_equal(parent.expired(), false);
     view.backward(Ten::ones({2}));
-    is_equal(parent.lock()->grad->values()[2], 1.0);
+    is_equal(parent.lock()->grad->values<value_type>()[2], 1.0);
     view = Ten();
     is_equal(parent.expired(), true);
 
@@ -557,7 +558,7 @@ void test_graph() {
     is_equal(b.grad().item(), 0.0);
 
     // Everything is freed with the last result
-    std::vector<std::weak_ptr<Ten::node_type>> nodes;
+    std::vector<std::weak_ptr<Node>> nodes;
     {
         auto c = x.exp();
         auto d = c * y + c.slice({{0, 1}});
@@ -630,6 +631,82 @@ void test_changed_values() {
     }
 }
 
+/**
+ * @brief A graph can contain tensors with different element types
+ */
+void test_conversions() {
+    // Each input gets a gradient of its own type. These numbers have no rounding errors.
+    const Ten x({2, 2}, {1.5, -2, 0.25, 4});
+    const Tensor<float> w({2}, {3, -0.5});
+    const auto weights = Ten({2, 2}, {1, 2, 3, 4});
+    const auto out = view_of(x.transpose(0, 1)).to<float>() * w;
+    const auto y = out.to<value_type>();
+    y.backward(weights);
+    is_equal(y, Ten({2, 2}, {4.5, -0.125, -6, -2}));
+    is_equal(x.grad(), Ten({2, 2}, {3, 9, -1, -2}));
+    is_equal(w.grad(), Tensor<float>({2}, {-4.5, 16.5}));
+    y.zero_grad();
+    is_equal(x.grad(), Ten::zeros({2, 2}));
+    is_equal(w.grad(), Tensor<float>::zeros({2}));
+
+    // The same type is the same tensor, and inside of no_grad there is no graph
+    is_equal(x.to<value_type>().node() == x.node(), true);
+    {
+        no_grad ng_;
+        is_equal(x.to<float>().node()->prev.size(), 0);
+    }
+
+    // Integers are rounded towards 0, and have no gradient
+    is_equal(x.to<int>(), Tensor<int>({2, 2}, {1, -2, 0, 4}));
+    const auto from_integers = x.to<int>().to<value_type>() * 2;
+    from_integers.backward(weights);
+    is_equal(x.grad(), Ten::zeros({2, 2}));
+
+    // Values that a backward function needs are also checked if they have another type
+    auto h = x.to<float>();
+    const auto squares = (h * h).to<value_type>();
+    {
+        no_grad ng_;
+        h += 1;
+    }
+    throws_exception(std::runtime_error, squares.backward(weights));
+
+    // A long graph with changing types is freed without a stack overflow
+    std::weak_ptr<Node> first;
+    {
+        auto z = Ten::ones({1}) * 2;
+        first = z.node();
+        for (size_t i = 0; i < 100000; ++i) {
+            z = z.to<float>().to<value_type>();
+        }
+        z.backward();
+        is_equal(first.lock()->grad->values<value_type>()[0], 1.0);
+    }
+    is_equal(first.expired(), true);
+}
+
+/**
+ * @brief Weights that stay float are trained with math in a type with 16 bits
+ */
+template <std::floating_point T>
+void test_training_with_16_bits() {
+    const auto x = Tensor<float>({4, 1}, {-1, 0, 1, 2}).to<T>();
+    const auto expected = Tensor<float>({4, 1}, {-2.5, 0.5, 3.5, 6.5}).to<T>(); // 3 * x + 0.5
+    Tensor<float> weight({1});
+    Tensor<float> bias({1});
+    for (size_t i = 0; i < 200; ++i) {
+        const auto error = x * weight.to<T>() + bias.to<T>() - expected;
+        const auto loss = (error * error).mean();
+        loss.zero_grad();
+        loss.backward();
+        no_grad ng_;
+        weight -= 0.1f * weight.grad();
+        bias -= 0.1f * bias.grad();
+    }
+    is_equal(std::abs(weight.item() - 3) < 0.02f, true);
+    is_equal(std::abs(bias.item() - 0.5f) < 0.02f, true);
+}
+
 int main(int argc, char **argv) {
     test_views();
     test_view_gradients();
@@ -650,6 +727,13 @@ int main(int argc, char **argv) {
     test_math_with_views();
     test_graph();
     test_changed_values();
+    test_conversions();
+#ifdef __STDCPP_FLOAT16_T__
+    test_training_with_16_bits<std::float16_t>();
+#endif
+#ifdef __STDCPP_BFLOAT16_T__
+    test_training_with_16_bits<std::bfloat16_t>();
+#endif
 
     return report_results(argv[0]);
 }

@@ -23,7 +23,7 @@
 template <typename T>
 std::string to_dot(const Tensor<T> &root, const std::string &rankdir = "LR") {
     const auto nodes = topological_order(root.node());
-    std::unordered_map<const Node<T> *, size_t> ids;
+    std::unordered_map<const Node *, size_t> ids;
     for (const auto *node : nodes) {
         ids.emplace(node, ids.size());
     }
