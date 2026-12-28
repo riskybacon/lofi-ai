@@ -63,6 +63,7 @@ class Dims {
 
     T &operator[](const size_t i) { return values_[i]; }
     const T &operator[](const size_t i) const { return values_[i]; }
+    T &back() { return values_[size_ - 1]; }
 
     const T &at(const size_t i) const {
         if (i >= size_) {

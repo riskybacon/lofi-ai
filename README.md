@@ -27,9 +27,9 @@ and elementwise transformations.
 *Broadcasting*: Row and column vectors can be broadcast to match the dimensions of
 other matrices.
 
-*N-dimensional tensors*: Slice, broadcast, transpose and reshape like in PyTorch,
-without copying. [PYTORCH.md](PYTORCH.md) lists the differences. Autograd doesn't
-use these tensors yet.
+*N-dimensional tensors*: `slice`, `broadcast`, `transpose` and `view` work like in
+PyTorch, without copying. [PYTORCH.md](PYTORCH.md) lists the differences. These
+tensors have gradients for element-wise math. The layers still use matrices.
 
 *Autograd*: Backward pass differentiation is performed automatically, with the
 computational graph being traversed in a single call.
@@ -69,7 +69,11 @@ cd examples
 ctest -LE pytorch --output-on-failure
 ```
 
-If you have PyTorch installed, also check for exact equivalence with
+The `format` test checks that the code is formatted. It is disabled if
+clang-format isn't installed.
+
+If you have PyTorch installed, also check that the matrices and layers give the
+same results as in PyTorch, with
 
 ```bash
 ctest -L pytorch --output-on-failure

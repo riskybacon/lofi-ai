@@ -1,0 +1,442 @@
+/**
+ * @brief Tests of the graph that tensors form, and of the gradients of all operations on tensors
+ */
+#include <functional>
+#include <random>
+#include <source_location>
+#include <vector>
+
+#include <lofi/tensor.hpp>
+#include <lofi/test_helper.hpp>
+
+// Central differences are too noisy in single precision
+using value_type = double;
+using Ten = Tensor<value_type>;
+
+static std::mt19937 gen(42);
+
+Ten uniform(const extent_type &extents, value_type low, value_type high) {
+    Ten out(extents);
+    std::uniform_real_distribution<value_type> dist(low, high);
+    for (auto &x : out) {
+        x = dist(gen);
+    }
+    return out;
+}
+
+// Positive and away from zero, so that the values also work for log() and as divisors
+Ten input(const extent_type &extents) { return uniform(extents, 0.5, 2.0); }
+
+// 0, 1, 2, ...
+Ten arange(const extent_type &extents) {
+    Ten out(extents);
+    value_type value = 0;
+    for (auto &x : out) {
+        x = value++;
+    }
+    return out;
+}
+
+static bool retain_views = false;
+
+/**
+ * @brief Marks the views in a test. check_gradient() runs each test with views that share their
+ *        gradients, and again with views that have their own. Both must give the same result.
+ */
+Ten view_of(Ten view) {
+    if (retain_views) {
+        view.retain_grad();
+    }
+    return view;
+}
+
+/**
+ * @brief Check the gradients of loss = sum(weights * func()) with respect to params
+ *
+ * The weights are random, so that an operation which ignores the gradient of its output fails.
+ * The gradients of params don't start at zero, so that an operation which overwrites a gradient
+ * instead of adding to it also fails.
+ */
+void check_gradient(const std::vector<Ten> &params, const std::function<Ten()> &func,
+                    const std::source_location loc = std::source_location::current()) {
+    const value_type initial_grad = 0.5;
+    const value_type step = 1e-5;
+
+    const auto weights = uniform(func().extents(), -1.0, 1.0);
+
+    const auto loss = [&]() {
+        no_grad ng_;
+        const auto y = func();
+        value_type sum = 0;
+        for (const auto [y_i, w_i] : zip(y, weights)) {
+            sum += y_i * w_i;
+        }
+        return sum;
+    };
+
+    for (const bool retain : {false, true}) {
+        retain_views = retain;
+        for (const auto &param : params) {
+            param.grad().fill_value(initial_grad);
+        }
+        func().backward(weights);
+        retain_views = false;
+
+        for (const auto &param : params) {
+            Ten expected(param.extents());
+            for (auto [x, expected_i] : zip(param, expected)) {
+                const value_type saved = x;
+                x = saved + step;
+                const value_type loss_hi = loss();
+                x = saved - step;
+                const value_type loss_lo = loss();
+                x = saved;
+                expected_i = initial_grad + (loss_hi - loss_lo) / (2 * step);
+            }
+            is_close_helper(param.grad(), expected, loc.file_name(), loc.line());
+        }
+    }
+}
+
+void test_views() {
+    auto a = input({4, 3});
+    auto b = input({2, 3, 4});
+
+    check_gradient({a}, [&]() { return a; });
+    check_gradient({a}, [&]() { return view_of(a.slice({{1, 3}, {0, 2}})); });
+    check_gradient({a}, [&]() { return view_of(a.select(0, 2)); });
+    check_gradient({a}, [&]() { return view_of(a.select(1, 2)); });
+    check_gradient({a}, [&]() { return view_of(a.view({2, 6})); });
+    check_gradient({a}, [&]() { return view_of(a.transpose(0, 1)); });
+    check_gradient({a}, [&]() { return view_of(a.view({4, 1, 3}).squeeze()); });
+
+    // The gradient of a repeated element is the sum over all of its copies
+    check_gradient({a}, [&]() { return view_of(a.broadcast({5, 4, 3})); });
+    check_gradient({a}, [&]() { return view_of(a.view({4, 1, 3}).broadcast({4, 2, 3})); });
+
+    // Views of views
+    check_gradient({b}, [&]() {
+        auto part = view_of(b.slice({{0, 2}, {1, 3}}));
+        auto swapped = view_of(part.transpose(1, 2));
+        auto split = view_of(swapped.view({2, 2, 2, 2}));
+        return view_of(split.select(2, 1));
+    });
+    check_gradient({b}, [&]() {
+        auto row = view_of(b.slice({{1, 2}, {2, 3}}));
+        auto repeated = view_of(row.broadcast({3, 2, 4}));
+        return view_of(repeated.transpose(0, 2));
+    });
+}
+
+void test_view_gradients() {
+    auto x = arange({4});
+
+    // The gradient of a view that shares it is an error, and not the gradient of x
+    auto shared = x.slice({{1, 3}});
+    throws_exception(std::logic_error, shared.grad());
+
+    auto retained = x.slice({{1, 3}});
+    retained.retain_grad();
+    retained.backward(Ten::ones({2}));
+    is_close(retained.grad(), Ten::ones({2}));
+    is_equal(x.grad(), std::vector<value_type>({0, 1, 1, 0}));
+
+    // Views of a view use its gradient, so it can't be replaced anymore
+    auto parent = x.slice({{0, 3}});
+    auto child = parent.slice({{0, 1}});
+    throws_exception(std::logic_error, parent.retain_grad());
+
+    // Doesn't change which views are possible
+    check_gradient({x}, [&]() { return view_of(view_of(x.view({2, 2}).transpose(0, 1)).transpose(0, 1)).view({4}); });
+
+    // Each copy of a repeated element has its own gradient
+    auto repeated = x.slice({{0, 1}}).broadcast({3});
+    repeated.retain_grad();
+    repeated.backward(arange({3}));
+    is_equal(repeated.grad(), std::vector<value_type>({0, 1, 2}));
+
+    // Printing also makes views, but not in the graph
+    auto printed = x.view({2, 2});
+    std::stringstream ss;
+    ss << printed;
+    printed.retain_grad();
+    is_equal(printed.grad().size(), 4);
+
+    // Not needed for other tensors, and then without effect
+    x.zero_grad();
+    x.retain_grad();
+    is_close(x.grad(), Ten::zeros({4}));
+}
+
+void test_no_grad() {
+    auto x = arange({4});
+    Ten view;
+    {
+        no_grad ng_;
+        view = x.slice({{0, 2}});
+    }
+
+    // Has the elements of x, but isn't connected to it in the graph
+    is_equal(view, std::vector<value_type>({0, 1}));
+    is_equal(view.node()->prev.size(), 0);
+    view.backward(Ten::ones({2}));
+    is_close(view.grad(), Ten::ones({2}));
+    is_close(x.grad(), Ten::zeros({4}));
+}
+
+void test_backward_arguments() {
+    auto x = arange({4});
+    throws_exception(std::invalid_argument, x.backward());
+    throws_exception(std::invalid_argument, x.backward(Ten::ones({2, 2})));
+
+    // One element, with any number of dimensions
+    x.slice({{1, 2}}).backward();
+    x.select(0, 3).backward();
+    is_equal(x.grad(), std::vector<value_type>({0, 1, 0, 1}));
+
+    // The argument can be a gradient that backward() changes
+    x.grad() = 1;
+    x.slice({{1, 4}}).backward(x.grad().slice({{0, 3}}));
+    is_equal(x.grad(), std::vector<value_type>({1, 2, 2, 2}));
+
+    auto view = x.slice({{0, 2}});
+    view.retain_grad();
+    x.zero_grad();
+    view.backward(Ten::ones({2}));
+    view.backward(view.grad());
+    is_equal(x.grad(), std::vector<value_type>({2, 2, 0, 0}));
+}
+
+void test_lifetime() {
+    std::weak_ptr<Ten::node_type> parent;
+    Ten view;
+    {
+        auto x = arange({4});
+        parent = x.node();
+        view = x.slice({{1, 3}}).transpose(0, 0);
+    }
+
+    // The graph keeps x alive as long as the view exists, and no longer
+    is_equal(parent.expired(), false);
+    view.backward(Ten::ones({2}));
+    is_equal(parent.lock()->grad->values()[2], 1.0);
+    view = Ten();
+    is_equal(parent.expired(), true);
+
+    // A very long graph must not overflow the stack when it is freed
+    auto x = Ten::ones({1});
+    for (size_t i = 0; i < 200000; ++i) {
+        x = x.view({1});
+    }
+    x = Ten();
+}
+
+void test_functions() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a.exp(); });
+    check_gradient({a}, [&]() { return a.log(); });
+    check_gradient({a}, [&]() { return a.tanh(); });
+    check_gradient({a}, [&]() { return a.pow(3); });
+    check_gradient({a}, [&]() { return a.pow(-1); });
+    check_gradient({a}, [&]() { return -a; });
+
+    // The result is always 1, also for x = 0
+    auto x = arange({3});
+    x.pow(0).backward(Ten::ones({3}));
+    is_equal(x.grad(), std::vector<value_type>({0, 0, 0}));
+}
+
+void test_scalars() {
+    auto a = input({4, 3});
+
+    check_gradient({a}, [&]() { return a + 3; });
+    check_gradient({a}, [&]() { return a - 3; });
+    check_gradient({a}, [&]() { return a * 3; });
+    check_gradient({a}, [&]() { return a / 3; });
+    check_gradient({a}, [&]() { return 3 + a; });
+    check_gradient({a}, [&]() { return 3 - a; });
+    check_gradient({a}, [&]() { return 3 * a; });
+    check_gradient({a}, [&]() { return 3 / a; });
+}
+
+void test_binary() {
+    auto a = input({3, 4, 5});
+
+    // The same extents, and all kinds of broadcasting
+    for (const extent_type &extents :
+         std::vector<extent_type>{{3, 4, 5}, {5}, {4, 1}, {3, 1, 1}, {3, 1, 5}, {1}, {2, 1, 1, 1}, {}}) {
+        auto b = input(extents);
+        check_gradient({a, b}, [&]() { return a + b; });
+        check_gradient({a, b}, [&]() { return a - b; });
+        check_gradient({a, b}, [&]() { return a * b; });
+        check_gradient({a, b}, [&]() { return a / b; });
+        check_gradient({a, b}, [&]() { return b - a; });
+        check_gradient({a, b}, [&]() { return b / a; });
+    }
+
+    // Both sides are broadcast
+    auto row = input({1, 5});
+    auto col = input({4, 1});
+    check_gradient({row, col}, [&]() { return row * col; });
+
+    // The same tensor on both sides
+    check_gradient({a}, [&]() { return a + a; });
+    check_gradient({a}, [&]() { return a * a; });
+    check_gradient({a}, [&]() { return a / a; });
+
+    // The square of these divisors is 0 or infinite
+    for (const value_type value : {1e-200, 1e200}) {
+        auto x = Ten::ones({1}) * value;
+        auto y = Ten::ones({1}) * value;
+        (x / y).backward();
+        is_equal(y.grad().item() * value, -1.0);
+    }
+}
+
+void test_math_with_views() {
+    auto a = input({4, 6});
+    auto b = input({3, 4});
+
+    check_gradient({a, b}, [&]() { return view_of(a.slice({{0, 4}, {1, 4}})) * view_of(b.transpose(0, 1)); });
+    check_gradient({a}, [&]() { return view_of(a.select(0, 1)) * view_of(a.select(0, 3)); });
+
+    // Overlapping views
+    check_gradient({a}, [&]() { return view_of(a.slice({{0, 3}})) * view_of(a.slice({{1, 4}})); });
+
+    // A view of a result, and a result of that view
+    check_gradient({a, b}, [&]() {
+        auto x = view_of(a.view({2, 3, 4})) * b;
+        auto y = view_of(x.transpose(0, 2)).tanh();
+        return view_of(y.select(1, 1)) + view_of(x.slice({{0, 1}, {0, 1}, {0, 2}}).view({2}));
+    });
+
+    // Views of the same tensor in two operations. The middle element is in both.
+    auto x = arange({3}) + 1;
+    auto v = x.slice({{0, 2}});
+    auto w = x.slice({{1, 3}});
+    v.retain_grad();
+    w.retain_grad();
+    (v * v + w * 5).backward(Ten::ones({2}));
+    is_equal(v.grad(), std::vector<value_type>({2, 4}));
+    is_equal(w.grad(), std::vector<value_type>({5, 5}));
+    is_equal(x.grad(), std::vector<value_type>({2, 9, 5}));
+}
+
+void test_graph() {
+    auto x = input({2, 3});
+    auto y = input({2, 3});
+
+    // Paths of different lengths, like a residual connection
+    check_gradient({x, y}, [&]() {
+        auto h = x * y;
+        return h + (h * 2).tanh() * h;
+    });
+
+    // A result that isn't used
+    check_gradient({x}, [&]() {
+        auto h = x * x;
+        auto unused = h * 5;
+        return h * 2;
+    });
+
+    // Tensors that weren't computed add up their gradients, and results start again
+    auto b = Ten::ones({1});
+    auto h = b * 3;
+    auto out = h * 2;
+    out.backward();
+    out.backward();
+    is_equal(b.grad().item(), 12.0);
+    is_equal(h.grad().item(), 2.0);
+    out.zero_grad();
+    is_equal(b.grad().item(), 0.0);
+
+    // Everything is freed with the last result
+    std::vector<std::weak_ptr<Ten::node_type>> nodes;
+    {
+        auto c = x.exp();
+        auto d = c * y + c.slice({{0, 1}});
+        auto e = d.transpose(0, 1) / 2;
+        nodes = {c.node(), d.node(), e.node()};
+        e.backward(Ten::ones({3, 2}));
+    }
+    for (const auto &node : nodes) {
+        is_equal(node.expired(), true);
+    }
+}
+
+void test_changed_values() {
+    auto x = input({3});
+    auto y = input({3});
+
+    const auto backward_after_change = [&](const auto &func) {
+        auto h = x * 1;
+        auto out = func(h);
+        {
+            no_grad ng_;
+            h += 1;
+        }
+        out.backward(Ten::ones(out.extents()));
+    };
+
+    // The gradient would be computed with the wrong values
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return h * y; }));
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return h.log(); }));
+    throws_exception(std::runtime_error, backward_after_change([&](auto &h) { return y / h.slice({{0, 1}}); }));
+
+    // These don't need the values
+    x.zero_grad();
+    backward_after_change([&](auto &h) { return h + y; });
+    backward_after_change([&](auto &h) { return h.exp() * 0 + h * 2; });
+    is_equal(x.grad(), std::vector<value_type>({3, 3, 3}));
+
+    // exp() uses its result, so that can't change
+    auto e = x.exp();
+    {
+        no_grad ng_;
+        e = 1;
+    }
+    throws_exception(std::runtime_error, e.backward(Ten::ones({3})));
+
+    // The gradient of x would be wrong, because the graph doesn't know that e was filled
+    throws_exception(std::logic_error, e = 1);
+    throws_exception(std::logic_error, e.slice({{0, 1}}) = 1);
+
+    // Gradients can also be used as values, and then backward() and zero_grad() change them
+    x.grad() = 3;
+    auto z = x * x.grad();
+    z.backward(Ten::ones({3}));
+    is_equal(x.grad(), std::vector<value_type>({6, 6, 6}));
+    throws_exception(std::runtime_error, z.backward(Ten::ones({3})));
+    z = y * x.grad();
+    x.zero_grad();
+    throws_exception(std::runtime_error, z.backward(Ten::ones({3})));
+
+    // Typical for training: change the weights after backward()
+    auto w = input({3});
+    for (size_t i = 0; i < 2; ++i) {
+        auto loss = (w * x).slice({{0, 1}});
+        loss.zero_grad();
+        loss.backward();
+        no_grad ng_;
+        const auto expected = w - 0.1 * w.grad();
+        w -= 0.1 * w.grad();
+        is_equal(w, expected);
+    }
+}
+
+int main(int argc, char **argv) {
+    test_views();
+    test_view_gradients();
+    test_no_grad();
+    test_backward_arguments();
+    test_lifetime();
+    test_functions();
+    test_scalars();
+    test_binary();
+    test_math_with_views();
+    test_graph();
+    test_changed_values();
+
+    return report_results(argv[0]);
+}

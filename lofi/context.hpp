@@ -6,22 +6,13 @@
 #include <functional>
 #include <iostream>
 #include <memory>
-#include <queue>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
+#include <lofi/graph.hpp>
 #include <lofi/storage.hpp>
 
 static size_t ref_count = 0;
-static bool no_grad_ = false;
-
-struct no_grad {
-    bool prev_no_grad;
-    no_grad() : prev_no_grad(no_grad_) { no_grad_ = true; }
-    ~no_grad() { no_grad_ = prev_no_grad; }
-};
 
 /**
  * @brief A node in a graph
@@ -499,78 +490,21 @@ void cross_entropy_loss(std::shared_ptr<Context<T>> &out, std::shared_ptr<Contex
     };
 }
 
-/**
- * @brief Call func once for each node that root depends on, including root
- */
-template <typename T, typename Func>
-void bfs(std::shared_ptr<Context<T>> &root, Func func) {
-    using ptr_t = std::shared_ptr<Context<T>>;
-    std::unordered_set<ptr_t> visited;
-    std::queue<ptr_t> q;
-
-    q.push(root);
-    visited.insert(root);
-
-    while (q.size() > 0) {
-        auto ctx = q.front();
-        q.pop();
-        func(ctx);
-
-        for (auto &child : ctx->prev) {
-            if (!visited.contains(child)) {
-                q.push(child);
-                visited.insert(child);
-            }
-        }
-    }
-}
-
-/**
- * @brief Call func once for each node that root depends on, including root. A node is visited only
- *        after every node that uses it, so that its gradient is complete.
- *
- * Uses are counted here, starting from root, and not when an operation is created. A node can also
- * be used by operations that root doesn't depend on. Those are never visited, so waiting for them
- * would mean that the node is never visited either.
- */
-template <typename T, typename Func>
-void topo(std::shared_ptr<Context<T>> &root, Func func) {
-    using ptr_t = std::shared_ptr<Context<T>>;
-    std::unordered_map<ptr_t, size_t> uses;
-    std::queue<ptr_t> q;
-
-    bfs(root, [&uses](const auto &ctx) {
-        for (const auto &child : ctx->prev) {
-            uses[child]++;
-        }
-    });
-
-    q.push(root);
-
-    while (q.size() > 0) {
-        auto ctx = q.front();
-        q.pop();
-        func(ctx);
-
-        for (const auto &child : ctx->prev) {
-            if (--uses[child] == 0) {
-                q.push(child);
-            }
-        }
-    }
-}
-
 template <typename T>
 void backward(std::shared_ptr<Context<T>> &root, bool first_grad_to_one = true) {
     if (first_grad_to_one) {
         root->grad = static_cast<T>(1);
     }
-    topo(root, [](auto &ctx) { ctx->backward(); });
+    for (auto *ctx : topological_order(root)) {
+        ctx->backward();
+    }
 }
 
 template <typename T>
 void zero_grad(std::shared_ptr<Context<T>> &root) {
-    bfs(root, [](auto &ctx) { ctx->grad = static_cast<T>(0); });
+    for (auto *ctx : topological_order(root)) {
+        ctx->grad = static_cast<T>(0);
+    }
 }
 
 template <typename T>

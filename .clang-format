@@ -41,4 +41,5 @@ AlignConsecutiveDeclarations: false
 # Other optional rules
 AllowShortFunctionsOnASingleLine: All  # Set to All if preferred
 
-BreakTemplateDeclarations: Yes
+# Newer versions call this BreakTemplateDeclarations, but they still accept the old name
+AlwaysBreakTemplateDeclarations: Yes

@@ -1,3 +1,15 @@
+# Checks that all code is formatted. To format it, run `clang-format -i` on the files that this lists.
+find_program(CLANG_FORMAT clang-format)
+file(GLOB_RECURSE FORMATTED_FILES CONFIGURE_DEPENDS
+    ${PROJECT_SOURCE_DIR}/lofi/*.hpp
+    ${PROJECT_SOURCE_DIR}/examples/*.cpp
+    ${PROJECT_SOURCE_DIR}/test/*.cpp
+)
+add_test(NAME format COMMAND ${CLANG_FORMAT} --dry-run -Werror ${FORMATTED_FILES})
+if(NOT CLANG_FORMAT)
+    set_tests_properties(format PROPERTIES DISABLED TRUE)
+endif()
+
 add_executable(test_storage test_storage.cpp)
 target_include_directories(test_storage PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_storage PRIVATE ${OpenBLAS_LIBRARIES})
@@ -18,7 +30,7 @@ target_include_directories(test_layout PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_layout PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_layout COMMAND test_layout)
 
-add_executable(test_tensor test_tensor.cpp)
+add_executable(test_tensor test_tensor.cpp other_file.cpp)
 target_include_directories(test_tensor PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_tensor PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_tensor COMMAND test_tensor)
@@ -27,5 +39,10 @@ add_executable(test_gradients test_gradients.cpp)
 target_include_directories(test_gradients PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_gradients PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_gradients COMMAND test_gradients)
+
+add_executable(test_tensor_gradients test_tensor_gradients.cpp)
+target_include_directories(test_tensor_gradients PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_tensor_gradients PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_tensor_gradients COMMAND test_tensor_gradients)
 
 add_subdirectory(pytorch)

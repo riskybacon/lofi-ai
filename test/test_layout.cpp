@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <lofi/layout.hpp>
+#include <lofi/loops.hpp>
 #include <lofi/test_helper.hpp>
 
 using std::views::iota;
@@ -420,6 +421,20 @@ void test_slices() {
     }
 
     throws_exception(std::invalid_argument, c.slices(3));
+
+    // One of the slices
+    is_equal(b.select(1, 2), std::vector<size_t>({2, 5}));
+    is_equal(b.select(0, 1).extents(), std::vector<size_t>({3}));
+    is_equal(b.select(0, 1, KeepDim::True).extents(), std::vector<size_t>({1, 3}));
+    throws_exception(std::invalid_argument, b.select(0, 2));
+    throws_exception(std::invalid_argument, b.select(2, 0));
+}
+
+void test_has_repeats() {
+    is_equal(Layout({2, 3}).has_repeats(), false);
+    is_equal(Layout({1, 3}).has_repeats(), false);
+    is_equal(Layout({1, 3}).broadcast({2, 3}).has_repeats(), true);
+    is_equal(Layout({3, 0}).has_repeats(), false);
 }
 
 void test_broadcast() {
@@ -610,6 +625,69 @@ void test_at() {
     throws_exception(std::invalid_argument, a.at(1, 1, 1));
 }
 
+void test_for_each_row() {
+    const Layout a({3, 4, 5});
+
+    // Must visit the same indexes as the iterators, in the same order
+    const std::vector<Layout> views = {
+        a,
+        a.transpose(0, 2),
+        a.transpose(0, 1),
+        a.slice({{1, 3}, {0, 4}, {1, 4}}),
+        a.slice({{0, 3}, {2, 3}}),
+        a.slice({{2, 3}, {3, 4}, {4, 5}}),
+        a.slice({{1, 1}}),
+        a.view({60}),
+        a.view({12, 5, 1}),
+        a.slice({{1, 2}}).broadcast({6, 4, 5}),
+        Layout({3, 1}).broadcast({2, 3, 4}),
+        Layout({3, 2, 4}, {-8, 4, -1}, 19),
+        Layout({3, 3, 3, 3, 3}).slice({{0, 2}, {0, 2}, {0, 2}, {0, 2}, {0, 2}}),
+        Layout(extent_type()),
+    };
+    for (const auto &view : views) {
+        std::vector<size_t> view_idxs;
+        std::vector<size_t> row_major_idxs;
+        for_each_row({view, Layout(view.extents())}, [&](const auto &offsets, const auto &strides, const size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                view_idxs.push_back(offsets[0] + i * strides[0]);
+                row_major_idxs.push_back(offsets[1] + i * strides[1]);
+            }
+        });
+        is_equal(view_idxs, view);
+        is_equal(row_major_idxs, iota(size_t(0), view.size()));
+    }
+
+    // Everything without gaps is one row, and so are repeated dimensions next to each other
+    const auto count_rows = [](const Layout &layout) {
+        size_t rows = 0;
+        for_each_row({layout}, [&rows](const auto &, const auto &, size_t) { ++rows; });
+        return rows;
+    };
+    is_equal(count_rows(a), 1);
+    is_equal(count_rows(Layout({64, 1})), 1);
+    is_equal(count_rows(Layout({1}).broadcast({4, 5})), 1);
+    is_equal(count_rows(a.slice({{0, 3}, {0, 4}, {0, 4}})), 12);
+
+    throws_exception(std::invalid_argument, for_each_row({a, Layout({60})}, [](auto &, auto &, size_t) {}));
+}
+
+void test_for_each_element() {
+    // Without gaps, and with other strides
+    std::vector<int> x(6);
+    const std::vector<int> y = {1, 2, 3, 4, 5, 6};
+    const auto add = [](int &x, const int &y) { x += y; };
+    for_each_element(add, Elements{x.data(), Layout({2, 3})}, Elements{y.data(), Layout({2, 3})});
+    is_equal(x, y);
+    for_each_element(add, Elements{x.data(), Layout({3, 2}).transpose(0, 1)}, Elements{y.data(), Layout({2, 3})});
+    is_equal(x, std::vector<int>({2, 6, 5, 9, 8, 12}));
+
+    // The sum, because all elements of the broadcast layout are the same one
+    int sum = 0;
+    for_each_element(add, Elements{&sum, Layout({1}).broadcast({2, 3})}, Elements{y.data(), Layout({2, 3})});
+    is_equal(sum, 21);
+}
+
 int main(int argc, char **argv) {
     test_dims();
     test_copy();
@@ -623,9 +701,12 @@ int main(int argc, char **argv) {
     test_slice_bounds();
     test_lambda_slices();
     test_slices();
+    test_has_repeats();
     test_broadcast();
     test_squeeze();
     test_transpose();
     test_at();
+    test_for_each_row();
+    test_for_each_element();
     return report_results(argv[0]);
 }

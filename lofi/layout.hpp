@@ -27,7 +27,7 @@ using stride_type = Dims<ssize_t>;
 enum class KeepDim { True, False };
 
 // Broadcast two shapes
-extent_type broadcast_extents(const extent_type &extent_a, const extent_type &extent_b) {
+inline extent_type broadcast_extents(const extent_type &extent_a, const extent_type &extent_b) {
     size_t n = std::max(extent_a.size(), extent_b.size());
     extent_type bcast_exts(n);
 
@@ -46,13 +46,15 @@ extent_type broadcast_extents(const extent_type &extent_a, const extent_type &ex
     return bcast_exts;
 }
 
-void throw_unequal_extents(const extent_type &actual, const extent_type &expected, const char *file, const int line) {
+inline void throw_unequal_extents(const extent_type &actual, const extent_type &expected, const char *file,
+                                  const int line) {
     std::stringstream ss;
     ss << "[" << file << ":" << line << "]: Expected extents=" << expected << ", got " << actual;
     throw std::invalid_argument(ss.str());
 }
 
-void _assert_equal_extents(const extent_type &actual, const extent_type &expected, const char *file, const int line) {
+inline void _assert_equal_extents(const extent_type &actual, const extent_type &expected, const char *file,
+                                  const int line) {
     if (actual != expected) {
         throw_unequal_extents(actual, expected, file, line);
     }
@@ -60,7 +62,7 @@ void _assert_equal_extents(const extent_type &actual, const extent_type &expecte
 
 #define assert_equal_extents(a, b) _assert_equal_extents(a, b, __FILE__, __LINE__)
 
-extent_type unravel_index(size_t flat_idx, const extent_type &extents) {
+inline extent_type unravel_index(size_t flat_idx, const extent_type &extents) {
     extent_type idx(extents.size());
     for (size_t i = 0; i < extents.size(); ++i) {
         size_t stride = 1;
@@ -72,7 +74,7 @@ extent_type unravel_index(size_t flat_idx, const extent_type &extents) {
     return idx;
 }
 
-stride_type make_strides_row_major(const extent_type &extents) {
+inline stride_type make_strides_row_major(const extent_type &extents) {
     const size_t n = extents.size();
     stride_type strides(n);
     size_t next_stride = 1;
@@ -89,7 +91,7 @@ stride_type make_strides_row_major(const extent_type &extents) {
     return strides;
 }
 
-size_t num_elements(const extent_type &extents) {
+inline size_t num_elements(const extent_type &extents) {
     return std::accumulate(std::cbegin(extents), std::cend(extents), size_t{1}, std::multiplies<>());
 }
 
@@ -105,7 +107,7 @@ class Layout {
     extent_type extents_;
     stride_type strides_;
     ssize_t offset_ = 0;
-    size_t size_ = 0;
+    size_t size_ = 1; // Without dimensions, there is one element
 
     /**
      * @brief The strides that visit the elements in the same order with other extents, if there are any
@@ -197,6 +199,21 @@ class Layout {
         return static_cast<size_t>(last) + 1;
     }
 
+    /**
+     * @brief Whether an element is repeated, because of a broadcast
+     */
+    bool has_repeats() const {
+        if (size() == 0) {
+            return false; // The strides of an empty layout can also be 0 without a broadcast
+        }
+        for (size_t i = 0; i < rank(); ++i) {
+            if (strides_[i] == 0 && extents_[i] > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const extent_type &extents() const { return extents_; }
     const stride_type &strides() const { return strides_; }
 
@@ -280,6 +297,26 @@ class Layout {
     }
 
     /**
+     * @brief One index of an axis, for example one row (axis 0) or column (axis 1)
+     */
+    Layout select(const size_t axis, const size_t index, KeepDim keepdim = KeepDim::False) const {
+        if (axis >= rank()) {
+            std::stringstream ss;
+            ss << "axis `" << axis << "` out of bounds, rank=" << rank();
+            throw std::invalid_argument(ss.str());
+        }
+
+        Dims<std::tuple<size_t, size_t>> params;
+        for (size_t i = 0; i < axis; ++i) {
+            params.push_back({0, extents(i)});
+        }
+        params.push_back({index, index + 1});
+
+        const Layout out = slice(params);
+        return keepdim == KeepDim::True ? out : out.squeeze({axis});
+    }
+
+    /**
      * @brief A layout for each index of an axis, for example each row (axis 0) or column (axis 1)
      */
     auto slices(const size_t axis, KeepDim keepdim = KeepDim::False) const {
@@ -291,19 +328,8 @@ class Layout {
 
         Layout layout(*this);
 
-        return iota(static_cast<size_t>(0), extents(axis)) | transform([axis, layout, keepdim](size_t i) {
-                   Dims<std::tuple<size_t, size_t>> params;
-                   for (size_t j = 0; j < axis; ++j) {
-                       params.push_back({0, layout.extents(j)});
-                   }
-                   params.push_back({i, i + 1});
-
-                   auto new_layout = layout.slice(params);
-                   if (keepdim == KeepDim::False) {
-                       return new_layout.squeeze({axis});
-                   }
-                   return new_layout;
-               });
+        return iota(static_cast<size_t>(0), extents(axis)) |
+               transform([axis, layout, keepdim](size_t i) { return layout.select(axis, i, keepdim); });
     }
 
     /**
@@ -500,7 +526,7 @@ class Layout {
 // Layouts are passed around by value, also to threads and later to CUDA kernels
 static_assert(std::is_trivially_copyable_v<Layout>);
 
-void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
+inline void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const size_t width) {
     const size_t n = t.extents(0);
 
     os << "[";
@@ -524,7 +550,7 @@ void print_indexes(std::ostream &os, const Layout &t, const size_t indent, const
     }
 }
 
-void print_indexes(std::ostream &os, const Layout &t) {
+inline void print_indexes(std::ostream &os, const Layout &t) {
     size_t size = t.size();
     size_t width = 0;
     while (size > 0) {
@@ -536,7 +562,7 @@ void print_indexes(std::ostream &os, const Layout &t) {
     os << "\n";
 }
 
-std::ostream &operator<<(std::ostream &os, const Layout &t) {
+inline std::ostream &operator<<(std::ostream &os, const Layout &t) {
     os << "(extents=" << t.extents() << ", strides=" << t.strides() << ", offset=" << t.offset() << ")";
     return os;
 }

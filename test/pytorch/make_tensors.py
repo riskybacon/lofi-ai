@@ -57,7 +57,7 @@ def main():
     W1 = torch.randn((3 * 2, hidden_size), generator=g, requires_grad=True)
     b1 = torch.randn((1, hidden_size), generator=g, requires_grad=True)
     W2 = torch.randn((hidden_size, 27), generator=g, requires_grad=True)
-    b2 = torch.randn((1, 27), requires_grad=True)
+    b2 = torch.randn((1, 27), generator=g, requires_grad=True)
     bngain = torch.ones((1, hidden_size), requires_grad=True)
     bnbias = torch.zeros((1, hidden_size), requires_grad=True)
 

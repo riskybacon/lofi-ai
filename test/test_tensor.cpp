@@ -1,3 +1,5 @@
+#include <concepts>
+#include <functional>
 #include <iostream>
 #include <memory>
 
@@ -15,6 +17,22 @@ void fill_tensor(Tensor<T> &tensor, const T offset = static_cast<T>(0)) {
     }
 }
 
+// `a.select(0, 1) = 5` changes a, but `a.select(0, 1) = b` would only change the temporary view
+static_assert(std::is_assignable_v<Tensor<float>, float>);
+static_assert(!std::is_assignable_v<Tensor<float>, Tensor<float>>);
+static_assert(std::copyable<Tensor<float>>);
+
+// These would lose everything after the decimal point
+template <typename T>
+concept has_functions = requires(Tensor<T> a) {
+    a.exp();
+    a.log();
+    a.tanh();
+    a.pow(2);
+};
+static_assert(has_functions<float>);
+static_assert(!has_functions<size_t>);
+
 template <typename T>
 void test_iterator_traits() {
     using elements_t = Tensor<T>;
@@ -23,145 +41,129 @@ void test_iterator_traits() {
     static_assert(std::ranges::input_range<elements_t>);
 }
 
-template <typename T>
-void test_add_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{93.456};
-
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i + scalar;
+/**
+ * @brief Check each element of out against func(a, b), with a and b broadcast by hand
+ */
+template <typename T, typename Func>
+void check_binary(const Tensor<T> &out, const Tensor<T> &a, const Tensor<T> &b, Func func) {
+    Tensor<T> expected(broadcast_extents(a.extents(), b.extents()));
+    for (auto [expected_i, a_i, b_i] :
+         zip(expected, a.broadcast(expected.extents()), b.broadcast(expected.extents()))) {
+        expected_i = func(a_i, b_i);
     }
-
-    add(c, a, scalar);
-    is_close(c, expected_c);
+    is_close(out, expected);
 }
 
 template <typename T>
-void test_subtract_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{7.432};
+void test_math() {
+    Tensor<T> a({3, 4, 5});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
+    const std::vector<extent_type> others = {{3, 4, 5}, {5}, {4, 1}, {3, 1, 1}, {1}, {1, 4, 5}, {2, 1, 1, 1}, {}};
+    for (const auto &extents : others) {
+        Tensor<T> b(extents);
+        fill_tensor(b, static_cast<T>(2));
 
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i - scalar;
+        check_binary(a + b, a, b, std::plus{});
+        check_binary(a - b, a, b, std::minus{});
+        check_binary(a * b, a, b, std::multiplies{});
+        check_binary(a / b, a, b, std::divides{});
+        check_binary(b - a, b, a, std::minus{});
+        check_binary(b / a, b, a, std::divides{});
     }
 
-    subtract(c, a, scalar);
-    is_close(c, expected_c);
+    // Views with gaps, and in another order
+    const auto part = a.slice({{0, 3}, {1, 3}, {1, 4}});
+    const auto swapped = a.view({3, 5, 4}).slice({{0, 3}, {0, 3}, {0, 2}}).transpose(1, 2);
+    check_binary(part * swapped, part, swapped, std::multiplies{});
+    check_binary(a.transpose(0, 2) + a.view({5, 4, 3}), a.transpose(0, 2), a.view({5, 4, 3}), std::plus{});
+
+    throws_exception(std::invalid_argument, a + Tensor<T>({4}));
+    is_equal((a.slice({{1, 1}}) * a.slice({{1, 1}})).size(), 0);
 }
 
 template <typename T>
-void test_multiply_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{2.3};
+void test_scalar_math() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i * scalar;
-    }
-
-    multiply(c, a, scalar);
-    is_close(c, expected_c);
+    is_equal(a + 2, std::vector<T>({3, 4, 5, 6, 7, 8}));
+    is_equal(2 + a, std::vector<T>({3, 4, 5, 6, 7, 8}));
+    is_equal(a - 1, std::vector<T>({0, 1, 2, 3, 4, 5}));
+    is_equal(1 - a, std::vector<T>({0, -1, -2, -3, -4, -5}));
+    is_equal(a * 2, std::vector<T>({2, 4, 6, 8, 10, 12}));
+    is_equal(2 * a, std::vector<T>({2, 4, 6, 8, 10, 12}));
+    is_equal(a / 2, std::vector<T>({0.5, 1, 1.5, 2, 2.5, 3}));
+    is_equal(6 / a.slice({{0, 1}}), std::vector<T>({6, 3, 2}));
+    is_equal(-a, std::vector<T>({-1, -2, -3, -4, -5, -6}));
 }
 
 template <typename T>
-void test_divide_scalar() {
-    Tensor<T> a({2, 4, 4});
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
-    const T scalar{3.14159};
+void test_functions() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
 
-    fill_tensor(a);
-
-    for (auto [c_i, a_i] : zip(expected_c, a)) {
-        c_i = a_i / scalar;
+    for (auto [exp_i, log_i, tanh_i, pow_i, a_i] : zip(a.exp(), a.log(), a.tanh(), a.pow(-2), a)) {
+        is_close(exp_i, std::exp(a_i));
+        is_close(log_i, std::log(a_i));
+        is_close(tanh_i, std::tanh(a_i));
+        is_close(pow_i, 1 / (a_i * a_i));
     }
-
-    divide(c, a, scalar);
-    is_close(c, expected_c);
 }
 
 template <typename T>
-void test_add_tensor() {
-    Tensor<T> a({10, 4, 30});
-    auto b = Tensor<T>::empty_like(a);
-    auto c = Tensor<T>::empty_like(a);
-    auto expected_c = Tensor<T>::empty_like(a);
+void test_in_place() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a, static_cast<T>(1));
+    Tensor<T> row({3});
+    fill_tensor(row, static_cast<T>(1));
 
-    fill_tensor(a);
+    // Not tracked by the graph, so not allowed while there is one
+    throws_exception(std::logic_error, a += row);
+
+    no_grad ng_;
+    const auto view = a.transpose(0, 1);
+    a += row;
+    is_equal(a, std::vector<T>({2, 4, 6, 5, 7, 9}));
+    is_equal(view, std::vector<T>({2, 5, 4, 7, 6, 9}));
+    a -= row;
+    a *= row;
+    is_equal(a, std::vector<T>({1, 4, 9, 4, 10, 18}));
+    a /= row;
+    a += 1;
+    a -= 2;
+    a *= 4;
+    a /= 2;
+    is_equal(a, std::vector<T>({0, 2, 4, 6, 8, 10}));
+
+    // Only part of the elements
+    a.select(1, 0) += 100;
+    is_equal(a, std::vector<T>({100, 2, 4, 106, 8, 10}));
+
+    // Must use the values from before the change
+    Tensor<T> b({3, 3});
     fill_tensor(b);
+    b += b.transpose(0, 1);
+    is_equal(b, std::vector<T>({0, 4, 8, 4, 8, 12, 8, 12, 16}));
+    row.slice({{1, 3}}) += row.slice({{0, 2}});
+    is_equal(row, std::vector<T>({1, 3, 5}));
+    row += row;
+    is_equal(row, std::vector<T>({2, 6, 10}));
 
-    for (auto [c_i, a_i, b_i] : zip(expected_c, a, b)) {
-        c_i = a_i + b_i;
-    }
-    add(c, a, b);
-    is_close(c, expected_c);
+    // Can't become larger, and repeated elements would change more than once
+    throws_exception(std::invalid_argument, row += b);
+    throws_exception(std::invalid_argument, row.broadcast({2, 3}) += 1);
 
-    // f = d + e
-    Tensor<T> d({3, 4, 5});
-    fill_tensor(d);
+    // Nothing to do, and nothing is repeated
+    Tensor<T> empty({3, 0});
+    empty += 1;
+    is_equal(empty.size(), 0);
 
-    auto e = Tensor<T>::ones({d.extents(2)});
-    fill_tensor(e);
-
-    auto f_extents = broadcast_extents(d.extents(), e.extents());
-    Tensor<T> f(f_extents);
-    auto f_expected = Tensor<T>::empty_like(f);
-
-    for (auto [f_outer, d_outer] : zip(f_expected.slices(), d.slices())) {
-        for (auto [f_inner, d_inner] : zip(f_outer.slices(), d_outer.slices())) {
-            for (auto [f_i, d_i, e_i] : zip(f_inner, d_inner, e)) {
-                f_i = d_i + e_i;
-            }
-        }
-    }
-
-    add(f, d, e);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f, e, d);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f.view({12, 5}), d.view({12, 5}), e);
-    is_close(f, f_expected);
-
-    f.fill_value(static_cast<T>(0));
-    add(f.view({12, 5}), e, d.view({12, 5}));
-    is_close(f, f_expected);
-
-    f = 0.f;
-    f_expected = 0.f;
-
-    Tensor<T> g({d.extents(0), 1, 1});
-    fill_tensor(g);
-
-    for (auto [f_outer, d_outer, g_outer] : zip(f_expected.slices(), d.slices(), g.slices())) {
-        auto g_inner = g_outer.slice({{0, 1}}).squeeze({0});
-        for (auto [f_inner, d_inner] : zip(f_outer.slices(), d_outer.slices())) {
-            const T g_i = g_inner.item();
-            for (auto [f_i, d_i] : zip(f_inner, d_inner)) {
-                f_i = d_i + g_i;
-            }
-        }
-    }
-
-    add(f, d, g);
-    is_close(f, f_expected);
-
-    // TODO: does this belong here?
-    throws_exception(std::invalid_argument, add(f.view({60}), d.view({60}), e));
+    // Two tensors can also use the same data without being views of each other
+    auto data = std::make_shared<T[]>(4, static_cast<T>(1));
+    Tensor<T> c(Layout({4}), data, 4);
+    c.slice({{1, 4}}) += Tensor<T>(Layout({3}), data, 4);
+    is_equal(c, std::vector<T>({1, 2, 2, 2}));
 }
 
 template <typename T>
@@ -209,16 +211,51 @@ void test_at() {
     throws_exception(std::out_of_range, a.at(2, 0));
 }
 
+template <typename T>
+void test_empty() {
+    const Tensor<T> a;
+    is_equal(a.size(), 0);
+    is_equal(a.squeeze().size(), 0);
+    throws_exception(std::invalid_argument, a.item());
+
+    // There is no element that could be repeated
+    throws_exception(std::invalid_argument, a.broadcast({3}));
+    is_equal((a + 1).size(), 0);
+
+    const Tensor<T> b({0, 3});
+    is_equal(b.extents(), std::vector<size_t>({0, 3}));
+}
+
+template <typename T>
+void test_temporaries() {
+    // The tensor is gone before the results are used
+    const auto &extents = Tensor<T>({2, 3}).transpose(0, 1).extents();
+    is_equal(extents, std::vector<size_t>({3, 2}));
+    const auto &value = Tensor<T>::ones({1}).item();
+    is_equal(value, static_cast<T>(1));
+}
+
+Tensor<double> first_row(const Tensor<double> &x); // In other_file.cpp
+
+void test_no_grad_in_other_file() {
+    const auto x = Tensor<double>::ones({2, 3});
+    is_equal(first_row(x).node()->prev.size(), 1);
+    no_grad ng_;
+    is_equal(first_row(x).node()->prev.size(), 0);
+}
+
 int main(int argc, char **argv) {
     test_iterator_traits<float>();
-    test_add_scalar<float>();
-    test_subtract_scalar<float>();
-    test_multiply_scalar<float>();
-    test_divide_scalar<float>();
-    test_add_tensor<float>();
+    test_math<float>();
+    test_scalar_math<float>();
+    test_functions<float>();
+    test_in_place<float>();
     test_data_size<float>();
     test_fill_view<float>();
     test_at<float>();
+    test_empty<float>();
+    test_temporaries<float>();
+    test_no_grad_in_other_file();
 
     return report_results(argv[0]);
 }
