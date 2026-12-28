@@ -6,6 +6,7 @@ file(GLOB_RECURSE FORMATTED_FILES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/examples/*.cpp
     ${PROJECT_SOURCE_DIR}/examples/*.hpp
     ${PROJECT_SOURCE_DIR}/test/*.cpp
+    ${PROJECT_SOURCE_DIR}/test/*.hpp
 )
 add_test(NAME format COMMAND ${CLANG_FORMAT} --dry-run -Werror ${FORMATTED_FILES})
 if(NOT CLANG_FORMAT)
@@ -31,6 +32,11 @@ add_executable(test_layout test_layout.cpp)
 target_include_directories(test_layout PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_layout PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_layout COMMAND test_layout)
+
+add_executable(test_tiles test_tiles.cpp)
+target_include_directories(test_tiles PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_tiles PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_tiles COMMAND test_tiles)
 
 add_executable(test_tensor test_tensor.cpp other_file.cpp)
 target_include_directories(test_tensor PRIVATE ${INCLUDE_DIRS})
@@ -58,3 +64,4 @@ target_link_libraries(test_gpt PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_gpt COMMAND test_gpt)
 
 add_subdirectory(pytorch)
+add_subdirectory(shared)

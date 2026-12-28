@@ -3,12 +3,12 @@
 #include <array>
 #include <cmath>
 #include <concepts>
+#include <format>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <numbers>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,7 +36,7 @@ struct Standardized;
 template <typename Func, typename T, typename... Others>
 Tensor<T> elementwise(Func func, const Tensor<T> &x, const Others &...others) {
     extent_type extents = x.extents();
-    ((extents = broadcast_extents(extents, others.extents())), ...);
+    ((extents = or_throw(broadcast_extents(extents, others.extents()))), ...);
 
     const auto out = Tensor<T>::empty(extents);
     for_each_element([func](T &out, const auto &...x) { out = func(x...); }, out.elements(),
@@ -84,14 +84,14 @@ class Tensor {
      * Whatever is added to the gradient of the view is then already in the right place, so views
      * don't need a backward function.
      *
-     * @param change Makes the layout of the view from the layout of this tensor
+     * @param change Makes the layout of the view from the layout of this tensor, or an error
      */
     template <typename Func>
     Tensor make_view(Func change) const {
-        Tensor view(node_->data, change(node_->layout));
+        Tensor view(node_->data, or_throw(change(node_->layout)));
         if (!no_grad_) {
             view.node_->grad = node_->grad;
-            view.node_->grad_layout = change(node_->grad_layout);
+            view.node_->grad_layout = or_throw(change(node_->grad_layout));
             view.node_->shares_grad = true;
             view.node_->op = "view";
             view.node_->prev = {node_};
@@ -124,7 +124,7 @@ class Tensor {
          * @brief Add g to the gradient. If this operand was broadcast, the copies of each element are added up.
          */
         void add_grad(const Tensor &g) const {
-            node_.grad->add(node_.grad_layout.broadcast(g.extents()), g.elements());
+            node_.grad->add(or_throw(node_.grad_layout.broadcast(g.extents())), g.elements());
         }
 
         /**
@@ -226,7 +226,7 @@ class Tensor {
     Tensor sum_to(const extent_type &kept, const extent_type &out_extents) const {
         Tensor out(out_extents);
         // Broadcast to the extents of this tensor, out contains each sum once for each of its elements
-        out.node_->data->add(Layout(kept).broadcast(extents()), elements());
+        out.node_->data->add(or_throw(or_throw(Layout::create(kept)).broadcast(extents())), elements());
         return record(
             "sum", out,
             [kept, extents = extents()](auto out, auto x) { x.add_grad(out.grad().view(kept).broadcast(extents)); },
@@ -243,7 +243,7 @@ class Tensor {
      * @brief A new tensor, filled with zeros
      */
     explicit Tensor(const extent_type &extents)
-        : Tensor(std::make_shared<Buffer<T>>(num_elements(extents)), Layout(extents)) {}
+        : Tensor(std::make_shared<Buffer<T>>(num_elements(extents)), or_throw(Layout::create(extents))) {}
 
     /**
      * @brief A new tensor with these elements, row by row
@@ -293,8 +293,8 @@ class Tensor {
      * @brief A new tensor with undefined values, for when all of them will be set anyway
      */
     static Tensor empty(const extent_type &extents) {
-        const size_t size = num_elements(extents);
-        return Tensor(Layout(extents), std::make_shared_for_overwrite<T[]>(size), size);
+        const Layout layout = or_throw(Layout::create(extents));
+        return Tensor(layout, std::make_shared_for_overwrite<T[]>(layout.size()), layout.size());
     }
 
     static Tensor empty_like(const Tensor &other) { return empty(other.extents()); }
@@ -312,7 +312,12 @@ class Tensor {
     stride_type strides() const { return layout().strides(); }
     const Layout &layout() const { return node_->layout; }
 
-    size_t extents(size_t axis) const { return layout().extents(axis); }
+    size_t extents(const size_t axis) const {
+        if (axis >= rank()) {
+            throw std::out_of_range(std::format("axis {} is out of range for {} dimensions", axis, rank()));
+        }
+        return layout().extents(axis);
+    }
 
     // For for_each_element()
     Elements<T> elements() const { return {node_->data->values(), layout()}; }
@@ -347,8 +352,8 @@ class Tensor {
         return make_view([&](const Layout &layout) { return layout.broadcast(extents); });
     }
 
-    Tensor slice(const Dims<std::tuple<size_t, size_t>> &params) const {
-        return make_view([&](const Layout &layout) { return layout.slice(params); });
+    Tensor slice(const Dims<Range> &ranges) const {
+        return make_view([&](const Layout &layout) { return layout.slice(ranges); });
     }
 
     /**
@@ -385,10 +390,10 @@ class Tensor {
     }
 
     Tensor squeeze() const {
-        return make_view([](const Layout &layout) { return layout.squeeze(); });
+        return make_view([](const Layout &layout) -> lofi::Result<Layout> { return layout.squeeze(); });
     }
 
-    Tensor squeeze(const std::unordered_set<size_t> &axes) const {
+    Tensor squeeze(const Dims<size_t> &axes) const {
         return make_view([&](const Layout &layout) { return layout.squeeze(axes); });
     }
 
@@ -425,7 +430,7 @@ class Tensor {
         const Layout in_parent = node_->grad_layout;
         if (in_parent.has_repeats()) {
             node_->grad = std::make_shared<Buffer<T>>(size());
-            node_->grad_layout = Layout(extents());
+            node_->grad_layout = layout().compact();
         } else {
             // Keep the layout, so that the same views of this view are possible as before
             node_->grad = std::make_shared<Buffer<T>>(node_->grad->size());
@@ -547,17 +552,17 @@ class Tensor {
      */
     template <std::integral... Idx>
     const T &at(const Idx... idx) const {
-        return node_->data->values()[layout().at(idx...)];
+        return node_->data->values()[or_throw(layout().at(idx...))];
     }
     template <std::integral... Idx>
     T &at(const Idx... idx) {
-        return node_->data->values()[layout().at(idx...)];
+        return node_->data->values()[or_throw(layout().at(idx...))];
     }
 
     /**
      * @brief The value of a tensor with one element
      */
-    T item() const { return node_->data->values()[layout().item()]; }
+    T item() const { return node_->data->values()[or_throw(layout().item())]; }
 
     /**
      * @brief A new tensor with the same elements, stored row by row and without gaps
@@ -646,8 +651,11 @@ class Tensor {
      */
     Tensor<size_t> argmax(const size_t axis, const KeepDim keepdim = KeepDim::False) const {
         const Tensor<size_t> out(reduced_extents(axis, KeepDim::True));
-        const Layout firsts = layout().select(axis, 0, KeepDim::True); // Throws if there are no elements
         const size_t n = extents(axis);
+        if (n == 0) {
+            throw std::invalid_argument(std::format("max: axis {} has no elements", axis));
+        }
+        const Layout firsts = or_throw(layout().select(axis, 0, KeepDim::True));
         const ssize_t stride = layout().strides(axis);
         for_each_element(
             [n, stride](size_t &max, const T &first) {

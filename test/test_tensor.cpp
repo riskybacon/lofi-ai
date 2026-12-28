@@ -50,7 +50,7 @@ void test_iterator_traits() {
  */
 template <typename T, typename Func>
 void check_binary(const Tensor<T> &out, const Tensor<T> &a, const Tensor<T> &b, Func func) {
-    Tensor<T> expected(broadcast_extents(a.extents(), b.extents()));
+    Tensor<T> expected(or_throw(broadcast_extents(a.extents(), b.extents())));
     for (auto [expected_i, a_i, b_i] :
          zip(expected, a.broadcast(expected.extents()), b.broadcast(expected.extents()))) {
         expected_i = func(a_i, b_i);
@@ -125,7 +125,7 @@ void test_copy() {
     const auto swapped = a.transpose(0, 1);
     const auto copy = swapped.copy();
     is_equal(copy, std::vector<T>({0, 3, 1, 4, 2, 5}));
-    is_equal(copy.layout(), Layout({3, 2}));
+    is_equal(copy.layout(), Layout::create({3, 2}).value());
     throws_exception(std::invalid_argument, swapped.view({6}));
     is_equal(copy.view({6}), std::vector<T>({0, 3, 1, 4, 2, 5}));
 
@@ -206,7 +206,7 @@ void test_max() {
     const T nan = std::numeric_limits<T>::quiet_NaN();
     is_equal(Tensor<T>({3, 3}, {nan, 2, 3, 1, nan, 3, 1, nan, nan}).argmax(1), std::vector<size_t>({0, 1, 1}));
 
-    throws_exception(std::invalid_argument, a.max(2));
+    throws_exception(std::out_of_range, a.max(2));
     throws_exception(std::invalid_argument, Tensor<T>({2, 0}).max(1));
 }
 
@@ -290,6 +290,8 @@ void test_add_matmul() {
     std::iota(a_data.begin(), a_data.end(), T{1});
     std::iota(b_data.begin(), b_data.end(), T{-5});
 
+    const auto create = [](const extent_type &extents) { return Layout::create(extents).value(); };
+    const Layout out = create({2, 3}).broadcast({2, 2, 3}).value();
     const auto check = [&](const Layout &a, const Layout &b) {
         std::vector<T> actual(6, 1);
         std::vector<T> expected(6, 1);
@@ -297,24 +299,24 @@ void test_add_matmul() {
             for (size_t i = 0; i < 2; ++i) {
                 for (size_t j = 0; j < 3; ++j) {
                     for (size_t k = 0; k < 2; ++k) {
-                        expected[i * 3 + j] += a_data[a.at(batch, i, k)] * b_data[b.at(batch, k, j)];
+                        expected[i * 3 + j] += a_data[*a.at(batch, i, k)] * b_data[*b.at(batch, k, j)];
                     }
                 }
             }
         }
-        add_matmul<T>({actual.data(), Layout({2, 3}).broadcast({2, 2, 3})}, {a_data.data(), a}, {b_data.data(), b});
+        add_matmul<T>({actual.data(), out}, {a_data.data(), a}, {b_data.data(), b});
         is_equal(actual, expected);
     };
     // Without gaps, and with gaps between the matrices
-    const Layout a = Layout({2, 2, 2}).transpose(1, 2);
-    const Layout a_gaps = Layout({2, 3, 2}).slice({{0, 2}, {0, 2}, {0, 2}}).transpose(1, 2);
-    const Layout b({2, 2, 3});
-    const Layout b_gaps = Layout({2, 4, 3}).slice({{0, 2}, {0, 2}, {0, 3}});
+    const Layout a = create({2, 2, 2}).transpose(1, 2).value();
+    const Layout a_gaps = create({2, 3, 2}).slice({{0, 2}, {0, 2}}).value().transpose(1, 2).value();
+    const Layout b = create({2, 2, 3});
+    const Layout b_gaps = create({2, 4, 3}).slice({{0, 2}, {0, 2}}).value();
     check(a, b);
     check(a_gaps, b);
     check(a, b_gaps);
     check(a_gaps, b_gaps);
-    check(Layout({2, 2, 2}), b);
+    check(create({2, 2, 2}), b);
 }
 
 template <typename T>
@@ -399,8 +401,8 @@ void test_in_place() {
 
     // Two tensors can also use the same data without being views of each other
     auto data = std::make_shared<T[]>(4, static_cast<T>(1));
-    Tensor<T> c(Layout({4}), data, 4);
-    c.slice({{1, 4}}) += Tensor<T>(Layout({3}), data, 4);
+    Tensor<T> c(or_throw(Layout::create({4})), data, 4);
+    c.slice({{1, 4}}) += Tensor<T>(or_throw(Layout::create({3})), data, 4);
     is_equal(c, std::vector<T>({1, 2, 2, 2}));
 }
 
@@ -411,7 +413,7 @@ void test_data_size() {
         data[i] = static_cast<T>(i);
     }
 
-    const Tensor<T> a(Layout({2, 3}), data, 6);
+    const Tensor<T> a(or_throw(Layout::create({2, 3})), data, 6);
     is_equal(a.slice({{1, 2}}), std::vector<T>({3, 4, 5}));
 
     // A copy of the elements
@@ -419,8 +421,12 @@ void test_data_size() {
     throws_exception(std::invalid_argument, Tensor<T>({2, 2}, {1, 2, 3}));
 
     // Would read past the end of data
-    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 4}), data, 6));
-    throws_exception(std::invalid_argument, Tensor<T>(Layout({2, 3}, {3, 1}, 1), data, 6));
+    throws_exception(std::invalid_argument, Tensor<T>(or_throw(Layout::create({2, 4})), data, 6));
+    throws_exception(std::invalid_argument, Tensor<T>(or_throw(Layout::create({2, 3}, {3, 1}, 1)), data, 6));
+
+    // The number of elements would overflow and look small
+    const size_t large = size_t{1} << 32;
+    throws_exception(std::invalid_argument, Tensor<T>({large, large}));
 }
 
 template <typename T>
@@ -469,6 +475,33 @@ void test_empty() {
 }
 
 template <typename T>
+void test_slices() {
+    Tensor<T> a({2, 3});
+    fill_tensor(a);
+
+    std::vector<T> rows;
+    for (const auto row : a.slices(0)) {
+        is_equal(row.extents(), std::vector<size_t>({3}));
+        rows.insert(rows.end(), row.begin(), row.end());
+    }
+    is_equal(rows, a);
+
+    T i = 0;
+    for (const auto column : a.slices(1, KeepDim::True)) {
+        is_equal(column.extents(), std::vector<size_t>({2, 1}));
+        is_equal(column, std::vector<T>({i, i + 3}));
+        ++i;
+    }
+    is_equal(i, T{3});
+
+    // The slices keep a temporary tensor alive
+    const auto slices = (a + 1).slices(0);
+    is_equal(slices[1], std::vector<T>({4, 5, 6}));
+
+    throws_exception(std::out_of_range, a.slices(2));
+}
+
+template <typename T>
 void test_temporaries() {
     // The tensor is gone before the results are used
     const auto &extents = Tensor<T>({2, 3}).transpose(0, 1).extents();
@@ -506,6 +539,7 @@ int main(int argc, char **argv) {
     test_fill_view<float>();
     test_at<float>();
     test_empty<float>();
+    test_slices<float>();
     test_temporaries<float>();
     test_no_grad_in_other_file();
 

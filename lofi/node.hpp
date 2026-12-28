@@ -112,7 +112,7 @@ struct Node {
      */
     Node(std::shared_ptr<Buffer<T>> data, const Layout &layout)
         : data(std::move(data)), grad(std::make_shared<Buffer<T>>(layout.size())), layout(layout),
-          grad_layout(layout.extents()) {}
+          grad_layout(layout.compact()) {}
 
     Node(const Node &) = delete;
     Node &operator=(const Node &) = delete;

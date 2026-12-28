@@ -48,8 +48,8 @@ class Arguments {
         return out;
     }
 
-    Dims<std::tuple<size_t, size_t>> ranges() {
-        Dims<std::tuple<size_t, size_t>> out(integer());
+    Dims<Range> ranges() {
+        Dims<Range> out(integer());
         for (auto &[start, stop] : out) {
             start = integer();
             stop = integer();

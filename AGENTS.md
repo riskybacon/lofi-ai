@@ -46,7 +46,12 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
     test/test_tensor_gradients.cpp -lopenblas -o /tmp/test && /tmp/test
   ```
 
-- `build/benchmark/training_step` compares the speed of `Tensor` and `Matrix`.
+- `compile_kernels` compiles code of `lofi/shared` for the GPU, and `compare_overhead` checks that tiles
+  need about as few instructions as code by hand. They are disabled without `nvcc`, or if the compiler
+  isn't g++ 14 or newer, because `nvcc` only supports C++23 with those. They need no GPU:
+  `pip install "cuda-toolkit[nvcc,cudart,cccl]"` is enough, with `-DNVCC=...` for its path.
+- `build/benchmark/training_step` compares the speed of `Tensor` and `Matrix`, and
+  `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   about 2.045 and 2.064. Changes to the code must not make it worse.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
@@ -56,7 +61,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 
 | File | Contents |
 | --- | --- |
-| `lofi/dims.hpp`, `lofi/layout.hpp` | Extents, strides and offset. Views and broadcasting, without any data. |
+| `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
+| `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
+| `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
 | `lofi/loops.hpp` | All loops over elements. New operations should use these. |
 | `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read |
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
@@ -66,6 +73,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/storage.hpp`, `context.hpp`, `engine.hpp` | `MatrixStorage`, `Context` and `Matrix`. Old, don't add to them. |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `lofi/nn.hpp`, `lofi/graphviz.hpp`, other `examples/` | Still use `Matrix` |
+| `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
@@ -77,6 +85,13 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - **Nothing copies elements silently.** `slice`, `view`, `transpose`, `broadcast` and so on only
   change the layout. If a `view` or a `matmul` would need a copy, it is an error, and the user calls
   `copy()`.
+- **`lofi/shared/` works on the CPU and the GPU.** Its functions are `constexpr`, and don't throw or
+  allocate, because kernels can't. A function that can fail returns a `Result`, which is a value or a
+  `LayoutError`. The rest of the library calls `or_throw()`, so that users get exceptions like in
+  PyTorch. `lofi/shared/tiles/` uses nothing outside of its folder, so that it can move to its own
+  repository, `lofi-tiles`.
+- **Tiles cost almost nothing.** Loops and kernels that have to be fast use `Tiles`, whose shape and number
+  of dimensions are known at compile time. A `Layout` is for the code around them.
 - **Views share their gradient** with the tensor that they are a view of, so they need no backward
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
@@ -88,7 +103,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   or an iterator.
 - **`sum`, `mean` and `max` remove the dimension**, unless `KeepDim::True` is given.
 - **An index is never out of range.** Layouts are checked when they are created, and indexes from
-  outside before they are used.
+  outside before they are used. Extents that are so large that a number would overflow are an error.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
 ## Adding an operation
@@ -127,10 +142,12 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] `gpt`: layer norm, attention, Adam, and a GPT that writes Shakespeare. Finished, waits for my
       review. Based on `tensor-ops`.
 - [ ] `gelu`: `erf`, and the exact GELU, which is faster. Finished, waits for my review. Based on `gpt`.
+- [ ] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul. Finished, waits for
+      my review. Based on `gelu`.
 - [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
       `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
       step must not be slower than with `Matrix`. Start after both reviews, because it can't be done
       halfway. The layers in `examples/gpt.hpp` then move to `lofi/nn.hpp`.
 - [ ] Train a small GPT on the names. It should get a better test loss than the 2.045 of `mlp`.
-- [ ] Move the layout code to its own library, `lofi-layout`
+- [ ] Move the layouts and tiles to their own library, `lofi-tiles`
 - [ ] CUDA. The design isn't decided yet, so discuss it with me first.

@@ -137,18 +137,18 @@ struct Elements {
     T *data;
     Layout layout;
 
-    Elements broadcast(const extent_type &extents) const { return {data, layout.broadcast(extents)}; }
+    Elements broadcast(const extent_type &extents) const { return {data, or_throw(layout.broadcast(extents))}; }
 
     /**
      * @brief Part i of n parts, divided along an axis
      */
     Elements part(const size_t axis, const size_t i, const size_t n) const {
-        Dims<std::tuple<size_t, size_t>> range;
+        Dims<Range> range;
         for (size_t before = 0; before < axis; ++before) {
             range.push_back({0, layout.extents(before)});
         }
         range.push_back({layout.extents(axis) * i / n, layout.extents(axis) * (i + 1) / n});
-        return {data, layout.slice(range)};
+        return {data, or_throw(layout.slice(range))};
     }
 };
 
@@ -210,11 +210,11 @@ void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, co
     }
 
     // For each element of y, the element of x that index 0 selects. The others follow at a fixed distance.
-    Dims<std::tuple<size_t, size_t>> firsts;
+    Dims<Range> firsts;
     for (size_t i = 0; i < extents.size(); ++i) {
         firsts.push_back({0, i == axis ? 1 : extents[i]});
     }
-    const Layout x_firsts = x.layout.slice(firsts).broadcast(extents);
+    const Layout x_firsts = or_throw(or_throw(x.layout.slice(firsts)).broadcast(extents));
     const ssize_t stride = x.layout.strides(axis);
     const size_t size = x.layout.extents(axis);
 

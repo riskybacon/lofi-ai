@@ -100,7 +100,7 @@ inline extent_type matmul_extents(const extent_type &a, const extent_type &b) {
         ss << "matmul: extents `" << a << "` and `" << b << "` don't fit together";
         throw std::invalid_argument(ss.str());
     }
-    extent_type out = broadcast_extents(batch_extents(a), batch_extents(b));
+    extent_type out = or_throw(broadcast_extents(batch_extents(a), batch_extents(b)));
     out.push_back(a[a.size() - 2]);
     out.push_back(b[b.size() - 1]);
     return out;
@@ -118,7 +118,7 @@ inline extent_type matmul_extents(const extent_type &a, const extent_type &b) {
 template <typename T>
 void add_matmul(const Elements<T> &out, const Elements<T> &a, const Elements<T> &b) {
     const extent_type product = matmul_extents(a.layout.extents(), b.layout.extents());
-    const extent_type batch = broadcast_extents(batch_extents(out.layout.extents()), batch_extents(product));
+    const extent_type batch = or_throw(broadcast_extents(batch_extents(out.layout.extents()), batch_extents(product)));
     const size_t m = product[product.size() - 2];
     const size_t n = product[product.size() - 1];
     const size_t k = a.layout.extents(a.layout.rank() - 1);
@@ -135,7 +135,7 @@ void add_matmul(const Elements<T> &out, const Elements<T> &a, const Elements<T> 
         extent_type extents = batch;
         extents.push_back(rows);
         extents.push_back(cols);
-        const Layout matrices = layout.broadcast(extents);
+        const Layout matrices = or_throw(layout.broadcast(extents));
         const auto as = blas_matrix(matrices);
         if (!as) {
             std::stringstream ss;
@@ -144,7 +144,7 @@ void add_matmul(const Elements<T> &out, const Elements<T> &a, const Elements<T> 
                << "first";
             throw std::invalid_argument(ss.str());
         }
-        return Matrices{*as, matrices.select(rank + 1, 0).select(rank, 0)};
+        return Matrices{*as, or_throw(or_throw(matrices.select(rank + 1, 0)).select(rank, 0))};
     };
     const auto outs = get_matrices(out.layout, m, n);
     const auto lhs = get_matrices(a.layout, m, k);
