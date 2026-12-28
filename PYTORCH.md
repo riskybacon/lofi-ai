@@ -40,6 +40,7 @@ one operation doesn't compile. In PyTorch it is an error when the program runs.
 
 A kernel can't throw. If an index in a GPU tensor is out of range, the next copy to the CPU throws, for example
 in `item()`. No memory outside of the tensor is used, and the program can go on after the exception.
+In PyTorch, every later operation on the GPU fails as well.
 
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.

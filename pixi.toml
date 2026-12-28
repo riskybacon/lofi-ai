@@ -18,4 +18,7 @@ cuda-cudart-dev = ">=13.3,<14"
 cuda-nvcc-tools = ">=13.3,<14"
 numpy = "*"
 python = "3.12.*"
-pytorch-cpu = "*"
+
+# From PyTorch itself, for the CUDA version of the driver. Its kernels also run on the Orin.
+[pypi-dependencies]
+torch = { version = ">=2.16", index = "https://download.pytorch.org/whl/cu132" }
