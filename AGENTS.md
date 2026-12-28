@@ -59,7 +59,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
 - `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
   views. Run it before and after a change to their formulas or to `compute_rows()`.
-- `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS.
+- `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
+  compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   2.056 and 2.070. Changes to the code must not make it worse. It depends on the random numbers: with
   other seeds, both get between 2.03 and 2.07, and 2.05 on average. If a change draws other random
@@ -194,6 +195,10 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Start all loads from GPU memory before using the first result, because a thread waits at the first use. Reading
   the next tile while the tensor cores work on this one, see `TileCopy` in `lofi/cuda/kernels.cu`, made a matmul up
   to 2 times faster. If a kernel is slow, look at the generated code with `cuobjdump -sass`.
+- Registers decide how many threads a matmul with tensor cores should have: every GPU so far has 65,536 of them per
+  core. A block with 128 threads that fill them was up to 1.5 times faster for large matrices than one with 512.
+- Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
+  tiles have to be known when the kernels are compiled, so compile several and choose one when the program runs.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
   `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
   separate gradients.
@@ -224,7 +229,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `matmul` on the GPU with cuBLAS
 - [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` rounds `float` to BF16 while it copies tiles to
       shared memory. For the sizes of the GPT, it takes 0.2 to 0.9 of the time of cuBLAS with `float`, and 0.7 to 1.4
-      of cuBLAS with BF16. For large matrices, cuBLAS with BF16 is 3 times faster. No operation of `Tensor` uses it yet.
+      of cuBLAS with BF16. For large matrices, cuBLAS with BF16 is 2 times faster. No operation of `Tensor` uses it yet.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

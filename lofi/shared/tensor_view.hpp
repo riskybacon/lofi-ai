@@ -78,6 +78,9 @@ inline constexpr unsigned THREADS_PER_BLOCK = 256;
 
 /**
  * @brief How a matmul with tensor cores is divided
+ *
+ * The kernels are compiled for these shapes, and matmul_bf16() chooses one of them. No formula tells which shapes are
+ * fast on a GPU, so benchmark/matmul_tiles.cpp compares them.
  */
 struct MatmulTiles {
     size_t block;     //< The rows and columns of the result that each block of threads computes
@@ -89,12 +92,12 @@ struct MatmulTiles {
 inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 256, 32, 16};
 
 /**
- * @brief Read each element only half as often as the small ones, which made large products 5 to 28% faster
+ * @brief For large results, because each element is read only half as often
  *
- * With fewer blocks than this, parts of the GPU are often idle, and the small ones are faster.
+ * There are few threads, but each has so many sums in its registers that two blocks fill all registers of a core.
+ * With few blocks, a part of the GPU is idle, and the small ones are faster.
  */
-inline constexpr MatmulTiles LARGE_MATMUL_TILES{128, 512, 32, 32};
-inline constexpr size_t MIN_LARGE_MATMUL_BLOCKS = 64;
+inline constexpr MatmulTiles LARGE_MATMUL_TILES{128, 128, 64, 64};
 
 /**
  * @brief Where kernels report an index that is out of range, because they can't throw

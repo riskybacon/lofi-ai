@@ -226,6 +226,20 @@ void launch_blocks(const size_t kernel, const size_t blocks, const unsigned thre
 }
 
 /**
+ * @brief How many blocks of a kernel can run on the GPU at once. The others wait.
+ *
+ * This depends on the number of cores, and on the registers and the shared memory that the kernel needs.
+ */
+inline size_t max_active_blocks(const size_t kernel, const unsigned threads) {
+    int cores = 0;
+    check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
+    int blocks_per_core = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_core, static_cast<const void *>(get_kernel(kernel)), static_cast<int>(threads), 0));
+    return static_cast<size_t>(cores) * static_cast<size_t>(blocks_per_core);
+}
+
+/**
  * @brief Start a kernel with one thread for each element, or a few more to fill the last block
  */
 template <typename... Args>
@@ -504,10 +518,20 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device:
     };
     if (!aligned) {
         start(find_kernel<T>("matmul_bf16"), lofi::SMALL_MATMUL_TILES);
-    } else if (num_blocks(lofi::LARGE_MATMUL_TILES) < lofi::MIN_LARGE_MATMUL_BLOCKS) {
-        start(find_kernel<T>("aligned_matmul_bf16"), lofi::SMALL_MATMUL_TILES);
+        return;
+    }
+    constexpr size_t small = find_kernel<T>("aligned_matmul_bf16");
+    constexpr size_t large = find_kernel<T>("large_matmul_bf16");
+    static const size_t active_small = max_active_blocks(small, lofi::SMALL_MATMUL_TILES.threads);
+    static const size_t active_large = max_active_blocks(large, lofi::LARGE_MATMUL_TILES.threads);
+    // The GPU computes the blocks in rounds. One with large tiles takes up to twice as long. For 160 random sizes on an
+    // Orin, this choice was 1.3% slower than the best one on average.
+    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
+    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
+    if (small_rounds < 2 * large_rounds) {
+        start(small, lofi::SMALL_MATMUL_TILES);
     } else {
-        start(find_kernel<T>("large_matmul_bf16"), lofi::LARGE_MATMUL_TILES);
+        start(large, lofi::LARGE_MATMUL_TILES);
     }
 }
 

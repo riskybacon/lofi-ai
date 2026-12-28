@@ -1,0 +1,153 @@
+/**
+ * @brief Compares tiles of different shapes for a matmul with tensor cores
+ *
+ * Usage: matmul_tiles
+ *
+ * Which one is the fastest depends on the GPU. Run this on a new one, to choose SMALL_MATMUL_TILES and
+ * LARGE_MATMUL_TILES in lofi/shared/tensor_view.hpp. The times are medians in microseconds.
+ */
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <format>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <lofi/cuda.hpp>
+#include <lofi/tensor.hpp>
+
+#include "matmul_tiles.hpp"
+
+using CudaTensor = Tensor<float, Device::CUDA>;
+
+struct Shape {
+    lofi::MatmulTiles tiles;
+    std::string kernel_name;
+    cudaKernel_t kernel = nullptr;
+
+    size_t num_blocks(const size_t rows, const size_t columns) const {
+        return ((rows + tiles.block - 1) / tiles.block) * ((columns + tiles.block - 1) / tiles.block);
+    }
+
+    void start(const CudaTensor &out, const CudaTensor &a, const CudaTensor &b) const {
+        const extent_type batch = batch_extents(out.extents());
+        const auto view = [&](const CudaTensor &x) {
+            return matrix_view(Elements<const float, Device::CUDA>{x.elements().data, x.elements().layout}, batch);
+        };
+        auto out_view = matrix_view(out.elements(), batch);
+        auto a_view = view(a);
+        auto b_view = view(b);
+        std::array<void *, 3> args = {&out_view, &a_view, &b_view};
+        const auto blocks = static_cast<unsigned>(num_blocks(out.extents(0), out.extents(1)));
+        check_cuda(cudaLaunchKernel(static_cast<const void *>(kernel), dim3(blocks), dim3(tiles.threads), args.data(),
+                                    0, cuda_stream()));
+    }
+};
+
+std::vector<Shape> load_shapes() {
+#define SHAPE(BLOCK, THREADS, ROWS, COLUMNS)                                                                           \
+    Shape { {BLOCK, THREADS, ROWS, COLUMNS}, "tiles_" #BLOCK "_" #THREADS "_" #ROWS "_" #COLUMNS }                     \
+    ,
+    std::vector<Shape> shapes = {TILE_SHAPES(SHAPE)};
+#undef SHAPE
+    cudaLibrary_t library = nullptr;
+    check_cuda(cudaLibraryLoadFromFile(&library, TILE_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
+    for (Shape &shape : shapes) {
+        check_cuda(cudaLibraryGetKernel(&shape.kernel, library, shape.kernel_name.c_str()));
+    }
+    return shapes;
+}
+
+/**
+ * @brief The time of each shape. They take turns, so that a change of the clock affects all of them.
+ */
+std::vector<double> median_times(const std::vector<Shape> &shapes, const CudaTensor &out, const CudaTensor &a,
+                                 const CudaTensor &b) {
+    using clock = std::chrono::steady_clock;
+    const size_t calls = out.size() * b.extents(0) > (1 << 28) ? 5 : 50;
+    std::vector<std::vector<double>> times(shapes.size());
+    for (size_t round = 0; round < 12; ++round) {
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            const auto start = clock::now();
+            for (size_t call = 0; call < calls; ++call) {
+                shapes[i].start(out, a, b);
+            }
+            check_cuda(cudaStreamSynchronize(cuda_stream()));
+            const std::chrono::duration<double, std::micro> duration = clock::now() - start;
+            if (round > 0) { // The GPU may have been idle before the first one
+                times[i].push_back(duration.count() / static_cast<double>(calls));
+            }
+        }
+    }
+    std::vector<double> medians;
+    for (auto &x : times) {
+        std::ranges::nth_element(x, x.begin() + x.size() / 2);
+        medians.push_back(x[x.size() / 2]);
+    }
+    return medians;
+}
+
+int main() {
+    std::mt19937 gen(42);
+    no_grad ng_;
+    const std::vector<Shape> shapes = load_shapes();
+
+    int cores = 0;
+    check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
+    std::cout << std::format("The GPU has {} cores\n\n{:<12}{:>9}{:>12}{:>24}{:>16}\n", cores, "block", "threads",
+                             "warp", "registers per thread", "blocks per core");
+    for (const Shape &shape : shapes) {
+        const auto *const kernel = static_cast<const void *>(shape.kernel);
+        cudaFuncAttributes attributes{};
+        check_cuda(cudaFuncGetAttributes(&attributes, kernel));
+        int blocks = 0;
+        check_cuda(
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, static_cast<int>(shape.tiles.threads), 0));
+        const auto &[block, threads, rows, columns] = shape.tiles;
+        std::cout << std::format("{:<12}{:>9}{:>12}{:>24}{:>16}\n", std::format("{0} x {0}", block), threads,
+                                 std::format("{} x {}", rows, columns), attributes.numRegs, blocks);
+    }
+
+    struct Case {
+        size_t m, k, n;
+    };
+    const std::vector<Case> cases = {
+        // From the GPT in examples/gpt.hpp
+        {768, 128, 512},
+        {768, 512, 128},
+        {128, 768, 512},
+        {1, 128, 512},
+        {1, 512, 128},
+        // From 16 to 256 blocks with 128 x 128 results
+        {512, 512, 512},
+        {768, 512, 512},
+        {768, 128, 640},
+        {768, 512, 640},
+        {1024, 128, 512},
+        {1024, 512, 512},
+        {768, 128, 768},
+        {768, 768, 768},
+        {1024, 768, 768},
+        {1024, 1024, 1024},
+        {2048, 2048, 2048},
+    };
+    std::cout << std::format("\n{:<22}", "sizes");
+    for (const Shape &shape : shapes) {
+        std::cout << std::format("{:>10}", std::format("{}/{}", shape.tiles.block, shape.tiles.threads));
+    }
+    std::cout << "\n";
+    for (const auto &[m, k, n] : cases) {
+        const auto a = Tensor<float>::randn({m, k}, gen).to<Device::CUDA>();
+        const auto b = Tensor<float>::randn({k, n}, gen).to<Device::CUDA>();
+        const auto out = CudaTensor::empty({m, n});
+        std::cout << std::format("{:<22}", std::format("{} x {} x {}", m, k, n));
+        for (const double time : median_times(shapes, out, a, b)) {
+            std::cout << std::format("{:>10.1f}", time);
+        }
+        std::cout << std::endl;
+    }
+    return 0;
+}

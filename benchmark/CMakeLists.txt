@@ -14,4 +14,13 @@ if(TARGET lofi_cuda)
     add_executable(tensor_cores tensor_cores.cpp)
     target_include_directories(tensor_cores PRIVATE ${INCLUDE_DIRS})
     target_link_libraries(tensor_cores PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+
+    set(TILE_KERNELS ${CMAKE_CURRENT_BINARY_DIR}/matmul_tiles.fatbin)
+    add_kernels(tile_kernels ${CMAKE_CURRENT_SOURCE_DIR}/matmul_tiles.cu ${TILE_KERNELS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/matmul_tiles.hpp)
+    add_executable(matmul_tiles matmul_tiles.cpp)
+    add_dependencies(matmul_tiles tile_kernels)
+    target_compile_definitions(matmul_tiles PRIVATE TILE_KERNELS="${TILE_KERNELS}")
+    target_include_directories(matmul_tiles PRIVATE ${INCLUDE_DIRS})
+    target_link_libraries(matmul_tiles PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
 endif()

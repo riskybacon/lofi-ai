@@ -28,16 +28,21 @@ if(CUDAToolkit_FOUND AND TARGET CUDA::cublas)
     endif()
     set(LOFI_GPU ${LOFI_GPU} CACHE STRING "The GPU to compile kernels for, like sm_87 or native")
 
+    # Compiles the kernels in SOURCE to the file OUTPUT, with a target called NAME
+    file(GLOB_RECURSE KERNEL_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/lofi/shared/*.hpp ${PROJECT_SOURCE_DIR}/lofi/cuda/*.cu)
+    function(add_kernels NAME SOURCE OUTPUT)
+        add_custom_command(OUTPUT ${OUTPUT}
+            COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -std=c++23 -arch=${LOFI_GPU} -ccbin ${CMAKE_CXX_COMPILER}
+                --expt-relaxed-constexpr -Werror all-warnings -I${LOFI_INCLUDE_DIR}
+                -fatbin ${SOURCE} -o ${OUTPUT}
+            DEPENDS ${SOURCE} ${KERNEL_SOURCES} ${ARGN}
+            VERBATIM
+        )
+        add_custom_target(${NAME} DEPENDS ${OUTPUT})
+    endfunction()
+
     set(KERNELS ${PROJECT_BINARY_DIR}/kernels.fatbin)
-    file(GLOB_RECURSE KERNEL_HEADERS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/lofi/shared/*.hpp)
-    add_custom_command(OUTPUT ${KERNELS}
-        COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -std=c++23 -arch=${LOFI_GPU} -ccbin ${CMAKE_CXX_COMPILER}
-            --expt-relaxed-constexpr -Werror all-warnings -I${LOFI_INCLUDE_DIR}
-            -fatbin ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu -o ${KERNELS}
-        DEPENDS ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu ${KERNEL_HEADERS}
-        VERBATIM
-    )
-    add_custom_target(kernels DEPENDS ${KERNELS})
+    add_kernels(kernels ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu ${KERNELS})
     add_library(lofi_cuda INTERFACE)
     add_dependencies(lofi_cuda kernels)
     target_compile_definitions(lofi_cuda INTERFACE LOFI_KERNELS="${KERNELS}")

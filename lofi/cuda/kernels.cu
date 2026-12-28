@@ -576,8 +576,10 @@ __device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const T *a, c
  * Tensor cores multiply matrices with 16 x 16 elements. The threads of a warp do this together. The work is divided
  * into tiles, and each smaller tile is in faster memory. With SMALL_MATMUL_TILES:
  *
- *     tile of a block: 64 x 64 results. Its inputs are copied to shared memory, 32 columns of a and 32 rows of b at
- * once. tile of a warp:  32 x 16 results, which it adds up in registers tensor cores:    16 x 16 results
+ * - The tile of a block has 64 x 64 results. Its inputs are copied to shared memory, 32 columns of a and 32 rows of b
+ *   at once.
+ * - The tile of a warp has 32 x 16 results, which it adds up in registers.
+ * - The tensor cores compute 16 x 16 results at once.
  */
 template <MatmulTiles Sizes, bool Aligned, typename T>
 __device__ void matmul(const MatrixView<T> &out, const MatrixView<const T> &a, const MatrixView<const T> &b) {
