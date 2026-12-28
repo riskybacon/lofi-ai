@@ -197,6 +197,9 @@ class Program:
     def tanh(self, x):
         return x.tanh(), ""
 
+    def erf(self, x):
+        return x.erf(), ""
+
     def copy(self, x):
         return x.clone(), ""
 
@@ -328,7 +331,7 @@ class Program:
 # The names are also the names of the instructions. Views and matmul are more likely, because they are the hardest.
 VIEWS = ["slice", "view", "broadcast", "squeeze", "select", "transpose"]
 OPERATIONS = VIEWS * 3 + ["matmul"] * 5
-OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "copy"]
+OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "copy"]
 OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtract", "number_divide"]
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]

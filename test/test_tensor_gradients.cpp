@@ -385,6 +385,8 @@ void test_functions() {
     check_gradient({a}, [&]() { return a.exp(); });
     check_gradient({a}, [&]() { return a.log(); });
     check_gradient({a}, [&]() { return a.tanh(); });
+    check_gradient({a}, [&]() { return a.erf(); });
+    check_gradient({a}, [&]() { return view_of((a - 1).mT()).erf(); });
     check_gradient({a}, [&]() { return a.pow(3); });
     check_gradient({a}, [&]() { return a.pow(-1); });
     check_gradient({a}, [&]() { return -a; });

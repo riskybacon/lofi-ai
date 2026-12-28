@@ -43,7 +43,7 @@ def gpt_loss(parameters, tokens, next_tokens):
         q, k, v = [split_heads(x) for x in linear(norm(h)).split(CHANNELS, dim=2)]
         collected = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         h = h + linear(collected.transpose(1, 2).reshape(h.shape))
-        h = h + linear(F.gelu(linear(norm(h)), approximate="tanh"))
+        h = h + linear(F.gelu(linear(norm(h))))
     return F.cross_entropy(linear(norm(h)).flatten(0, 1), next_tokens.flatten())
 
 

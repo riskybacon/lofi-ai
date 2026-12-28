@@ -28,7 +28,7 @@ are next to each other in memory.
 
 The result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
-`log`, `tanh`, `pow` and `backward` don't compile for integers.
+`log`, `tanh`, `erf`, `pow` and `backward` don't compile for integers.
 
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.
@@ -115,7 +115,7 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
   `a` becomes another name for `b`.
 * `sum` and `mean` over several dimensions at once, but not all of them. `max` over all elements.
 * `cross_entropy` with more than two dimensions, or without the mean
-* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh` and `pow` with a number
+* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf` and `pow` with a number
 * `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation
 * Gradients of gradients, like with `create_graph=True`

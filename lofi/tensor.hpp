@@ -6,6 +6,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -858,6 +859,18 @@ class Tensor {
         return record(
             "tanh", elementwise_parallel([](T x) { return std::tanh(x); }, *this),
             [](auto out, auto x) { x.add_grad(out.grad() * (1 - out.data() * out.data())); }, *this);
+    }
+
+    Tensor erf() const
+        requires std::floating_point<T>
+    {
+        return record(
+            "erf", elementwise_parallel([](T x) { return std::erf(x); }, *this),
+            [](auto out, auto x) {
+                const T scale = 2 * std::numbers::inv_sqrtpi_v<T>;
+                x.add_grad(out.grad() * (-x.data() * x.data()).exp() * scale);
+            },
+            *this);
     }
 
     Tensor pow(const T &p) const

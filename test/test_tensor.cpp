@@ -31,6 +31,7 @@ concept has_functions = requires(Tensor<T> a) {
     a.exp();
     a.log();
     a.tanh();
+    a.erf();
     a.pow(2);
 };
 static_assert(has_functions<float>);
@@ -106,10 +107,11 @@ void test_functions() {
     Tensor<T> a({2, 3});
     fill_tensor(a, static_cast<T>(1));
 
-    for (auto [exp_i, log_i, tanh_i, pow_i, a_i] : zip(a.exp(), a.log(), a.tanh(), a.pow(-2), a)) {
+    for (auto [exp_i, log_i, tanh_i, erf_i, pow_i, a_i] : zip(a.exp(), a.log(), a.tanh(), a.erf(), a.pow(-2), a)) {
         is_close(exp_i, std::exp(a_i));
         is_close(log_i, std::log(a_i));
         is_close(tanh_i, std::tanh(a_i));
+        is_close(erf_i, std::erf(a_i));
         is_close(pow_i, 1 / (a_i * a_i));
     }
 }

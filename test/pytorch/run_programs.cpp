@@ -143,6 +143,7 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"exp", with_tensor([](const auto &x, auto &) { return x.exp(); })},
     {"log", with_tensor([](const auto &x, auto &) { return x.log(); })},
     {"tanh", with_tensor([](const auto &x, auto &) { return x.tanh(); })},
+    {"erf", with_tensor([](const auto &x, auto &) { return x.erf(); })},
     {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
     {"sum_all", with_tensor([](const auto &x, auto &) { return x.sum(); })},
     {"mean_all", with_tensor([](const auto &x, auto &) { return x.mean(); })},

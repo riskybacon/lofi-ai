@@ -40,12 +40,14 @@ std::vector<Tensor<T>> join_parameters(const Layers &...layers) {
 }
 
 /**
- * @brief Like max(x, 0), but smooth. Like F.gelu(x, approximate="tanh") in PyTorch.
+ * @brief x, times the probability that a normally distributed number is smaller than x. Like F.gelu(x).
+ *
+ * This is similar to max(x, 0), but smooth.
  */
 template <std::floating_point T>
 Tensor<T> gelu(const Tensor<T> &x) {
-    const T scale = std::sqrt(2 / std::numbers::pi_v<T>);
-    return 0.5 * x * (1 + (scale * (x + 0.044715 * (x * x * x))).tanh());
+    const auto probability = 0.5 * (1 + (x / std::numbers::sqrt2_v<T>) .erf());
+    return x * probability;
 }
 
 template <std::floating_point T>

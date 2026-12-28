@@ -50,7 +50,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   about 2.045 and 2.064. Changes to the code must not make it worse.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
-  after all steps is about 1.555.
+  after all steps is about 1.56.
 
 ## Where things are
 
@@ -126,6 +126,7 @@ CPU first, then CUDA. Update this list when a step is done.
       Finished, waits for my review. Based on `tensor-graph`, so that one is merged first.
 - [ ] `gpt`: layer norm, attention, Adam, and a GPT that writes Shakespeare. Finished, waits for my
       review. Based on `tensor-ops`.
+- [ ] `gelu`: `erf`, and the exact GELU, which is faster. Finished, waits for my review. Based on `gpt`.
 - [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
       `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
       step must not be slower than with `Matrix`. Start after both reviews, because it can't be done

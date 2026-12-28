@@ -72,7 +72,7 @@ curl -LO https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinysha
 ./gpt input.txt
 ```
 
-This takes about 25 minutes on 2 CPU cores, and prints a sample every 2 minutes.
+This takes about 20 minutes on 2 CPU cores, and prints a sample every 2 minutes.
 `./gpt input.txt 2000` trains for 2,000 steps instead of 10,000. It also works with
 any other text.
 
