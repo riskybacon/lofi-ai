@@ -79,7 +79,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
 | `lofi/shared/row_functions.hpp` | Formulas for a row, like softmax, that need a sum over it |
-| `lofi/simd.hpp` | `Simd`: several numbers that the CPU computes at once, for formulas along columns |
+| `lofi/simd.hpp` | `Simd`: several numbers that the CPU computes at once, for formulas of rows. `fast_exp()` for them. |
 | `lofi/shared/tensor_view.hpp` | `TensorView`: what a kernel gets instead of a `Tensor` |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
@@ -239,6 +239,8 @@ CPU first, then CUDA. Update this list when a step is done.
       floats yet, and the `eps` of `Adam` is 0 in FP16.
 - [x] Fused kernels for softmax, layer norm and `Adam`. A training step with Shakespeare takes 7.6 instead of
       11.9 ms on the GPU, and 119 instead of 192 ms on 2 CPU cores.
+- [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for
+      `float`, because it was slower than `std::exp` for `double`. `Tensor::exp()` still uses `std::exp`.
 - [ ] A cache for the keys and values of attention, if a measurement shows that it helps. It only works
       until the context is full, because the GPT adds the position to each token.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.

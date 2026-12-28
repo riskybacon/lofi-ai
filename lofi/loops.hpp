@@ -310,13 +310,13 @@ struct RowLoop {
     }
 
     /**
-     * @brief Adds up 8 sums at the same time, so that the compiler can use vector instructions. A Simd has several
-     *        numbers already.
+     * @brief Adds up 8 sums at the same time, so that the compiler can use vector instructions, unless a Simd has
+     *        several numbers already.
      */
     template <typename Func>
     auto sum(const Func &func) const {
         using T = std::remove_cvref_t<decltype(func(0))>;
-        constexpr size_t num_sums = std::is_arithmetic_v<T> ? 8 : 1;
+        constexpr size_t num_sums = T::size == 1 ? 8 : 1;
         std::array<T, num_sums> sums{};
         size_t i = 0;
         for (; i + num_sums <= n; i += num_sums) {
@@ -337,7 +337,7 @@ struct RowLoop {
     template <typename Func>
     auto mean(const Func &func) const {
         const auto total = sum(func);
-        return total / static_cast<std::remove_const_t<decltype(total)>>(n);
+        return total / static_cast<decltype(total)::value_type>(n);
     }
 
     template <typename Func>
@@ -418,6 +418,8 @@ size_t compute_neighboring_rows(const Func &func, const size_t n, size_t row, co
  * columns of a matrix, it computes several rows at once. One after the other would go through the whole memory for
  * each row, and could not use vector instructions. This was up to 5 times slower.
  *
+ * A single row uses a Simd with one number, so that exp() and the others are the same functions for all rows.
+ *
  * @param arrays The arguments of the formula. They have the same extents, but can have only one element along
  *               the axis, for values that belong to the whole row.
  */
@@ -440,9 +442,9 @@ void compute_rows(const Func &func, const size_t axis, const Elements<T> &out, c
                          }
                          for (; row < num_rows; ++row) {
                              if (has_gaps) {
-                                 func(RowLoop{n}, Row<T>{arrays[K].first(row), arrays[K].stride}...);
+                                 func(RowLoop{n}, SimdRow<T, 1>{arrays[K].first(row), arrays[K].stride}...);
                              } else {
-                                 func(RowLoop{n}, arrays[K].first(row)...);
+                                 func(RowLoop{n}, &Simd<T, 1>::at(arrays[K].first(row))...);
                              }
                          }
                      });

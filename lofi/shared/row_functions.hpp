@@ -14,7 +14,7 @@
  *
  * The first num_results arguments are results, and the others are only read.
  *
- * On the CPU, a number can also be a Simd, with the numbers of several neighboring rows. Formulas therefore use auto,
+ * On the CPU, a number is a Simd, with the numbers of one or several neighboring rows. Formulas therefore use auto,
  * and exp(x) after `using std::exp` instead of std::exp(x).
  */
 #pragma once

@@ -1,4 +1,8 @@
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <concepts>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -336,6 +340,50 @@ void test_gelu() {
              Tensor<T>({5}, {-0.00404969409489031, -0.15865525393145702, 0, 0.34573123063700656, 1.9544997361036416}));
 }
 
+/**
+ * @brief exp() of a Simd against std::exp() with double, for floats of all sizes, infinity and NaN
+ */
+void test_fast_exp() {
+    const auto exp_of_one = [](const float x) { return exp(Simd<float, 1>(x)).values[0]; };
+    const float inf = std::numeric_limits<float>::infinity();
+    is_equal(exp_of_one(0), 1.0f);
+    is_equal(exp_of_one(-0.0f), 1.0f);
+    is_equal(exp_of_one(inf), inf);
+    is_equal(exp_of_one(-inf), 0.0f);
+    is_equal(exp_of_one(88.7228394f), std::numeric_limits<float>::infinity());
+    is_equal(exp_of_one(-103.9f), std::numeric_limits<float>::denorm_min());
+    is_equal(exp_of_one(-104), 0.0f);
+
+    // Every 10007th float. The largest error of all floats is 0.94, and 1.23 if x * y + z is rounded twice.
+    double max_error = 0;
+    size_t num_wrong = 0;
+    for (uint64_t first = 0; first < (uint64_t{1} << 32); first += 16 * 10007) {
+        Simd<float, 16> x;
+        for (size_t i = 0; i < 16; ++i) {
+            x.values[i] = std::bit_cast<float>(static_cast<uint32_t>(first + i * 10007));
+        }
+        const auto y = exp(x);
+        for (size_t i = 0; i < 16; ++i) {
+            const double exact = std::exp(static_cast<double>(x.values[i]));
+            const float rounded = static_cast<float>(exact);
+            const float actual = y.values[i];
+            if (std::isnan(rounded)) {
+                num_wrong += !std::isnan(actual);
+                continue;
+            }
+            num_wrong += actual != exp_of_one(x.values[i]);
+            if (std::isinf(rounded) || std::isinf(actual)) {
+                num_wrong += actual != rounded;
+            } else {
+                const double distance = std::nextafter(rounded, inf) - static_cast<double>(rounded);
+                max_error = std::max(max_error, std::abs(actual - exact) / distance);
+            }
+        }
+    }
+    is_equal(num_wrong, size_t{0});
+    is_equal(max_error < 1.25, true);
+}
+
 template <typename T>
 void test_softmax() {
     const Tensor<T> a({2, 3}, {0, std::log(T{2}), std::log(T{5}), 1, 1, 1});
@@ -649,7 +697,9 @@ int main(int argc, char **argv) {
     test_add_matmul<double>();
     test_gelu<float>();
     test_gelu<double>();
+    test_fast_exp();
     test_softmax<float>();
+    test_softmax<double>();
     test_standardize<float>();
     test_in_place<float>();
     test_data_size<float>();
