@@ -52,7 +52,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   ```
 
 - `compile_kernels` compiles code of `lofi/shared` for the GPU, and `compare_overhead` checks that tiles
-  need about as few instructions as code by hand. They are disabled without `nvcc`, or if the compiler
+  need about as few instructions as code by hand. They are disabled without `nvcc` 13.3, or if the compiler
   isn't g++ 14 or newer, because `nvcc` only supports C++23 with those. They need no GPU:
   `pip install "cuda-toolkit[nvcc,cudart,cccl]"` is enough, with `-DNVCC=...` for its path.
 - `build/benchmark/training_step` measures a training step of `mlp` and its parts, and
