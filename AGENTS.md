@@ -198,5 +198,10 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] A cache for the keys and values of attention, and fused kernels, where measurements show that
       they help. The cache only works until the context is full, because the GPT adds the position to
       each token.
+- [ ] CUDA graphs, which start small kernels faster. With 20 of them for each token, a graph took 52 µs,
+      and starting each one took 140 to 150 µs.
+- [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
+      tokens. This took 25 µs in the same test. It needs the cache with a fixed size, and tensors that stay
+      at the same address. Kernels that start kernels (dynamic parallelism) were slower than a graph.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to
       change while they are here.
