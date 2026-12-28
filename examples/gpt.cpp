@@ -9,14 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <numbers>
 #include <random>
 #include <span>
 #include <string>
@@ -140,18 +138,6 @@ std::string write_text(const Gpt<float> &model, const Vocabulary &vocabulary, co
     return out;
 }
 
-/**
- * @brief Increases at first, and then decreases like a cosine
- */
-float learning_rate(const size_t step, const size_t num_steps) {
-    if (step < warmup_steps) {
-        return max_learning_rate * static_cast<float>(step + 1) / warmup_steps;
-    }
-    const float progress = static_cast<float>(step - warmup_steps) / static_cast<float>(num_steps - warmup_steps);
-    const float cosine = std::cos(std::numbers::pi_v<float> * progress);
-    return min_learning_rate + (max_learning_rate - min_learning_rate) * 0.5f * (1 + cosine);
-}
-
 void run(const std::string &text, const size_t num_steps) {
     const Vocabulary vocabulary(text);
     const std::vector<size_t> all = vocabulary.encode(text);
@@ -185,7 +171,7 @@ void run(const std::string &text, const size_t num_steps) {
         const auto loss = model.loss(tokens, next_tokens);
         loss.zero_grad();
         loss.backward();
-        adam.step(learning_rate(step, num_steps));
+        adam.step(cosine_learning_rate(step, num_steps, warmup_steps, max_learning_rate, min_learning_rate));
 
         loss_sum += loss.item();
         if ((step + 1) % steps_per_report == 0) {

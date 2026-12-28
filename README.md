@@ -65,6 +65,9 @@ cd examples
 ./mlp
 ```
 
+This makes up new names. `./names_gpt` does the same with a small GPT, and makes
+more accurate predictions.
+
 To train a small GPT on the plays of Shakespeare, and see what it writes:
 
 ```bash

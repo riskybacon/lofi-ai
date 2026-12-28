@@ -5,10 +5,26 @@
 
 #include <cmath>
 #include <concepts>
+#include <numbers>
 #include <span>
 #include <vector>
 
 #include <lofi/tensor.hpp>
+
+/**
+ * @brief A learning rate that increases at first, and then decreases like a cosine
+ *
+ * The averages of Adam are not reliable in the first steps, so these should be small. Small steps at
+ * the end help to find the lowest point nearby.
+ */
+template <std::floating_point T>
+T cosine_learning_rate(const size_t step, const size_t num_steps, const size_t warmup_steps, const T max, const T min) {
+    if (step < warmup_steps) {
+        return max * static_cast<T>(step + 1) / static_cast<T>(warmup_steps);
+    }
+    const T progress = static_cast<T>(step - warmup_steps) / static_cast<T>(num_steps - warmup_steps);
+    return min + (max - min) * T(0.5) * (1 + std::cos(std::numbers::pi_v<T> * progress));
+}
 
 template <std::floating_point T>
 struct AdamOptions {

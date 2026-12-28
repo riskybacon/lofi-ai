@@ -10,6 +10,10 @@ add_executable(gpt gpt.cpp)
 target_include_directories(gpt PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(gpt PRIVATE ${OpenBLAS_LIBRARIES})
 
+add_executable(names_gpt names_gpt.cpp)
+target_include_directories(names_gpt PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(names_gpt PRIVATE ${OpenBLAS_LIBRARIES})
+
 add_executable(one_layer one_layer.cpp)
 target_include_directories(one_layer PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(one_layer PRIVATE ${OpenBLAS_LIBRARIES})

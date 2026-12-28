@@ -41,6 +41,26 @@ inline std::vector<std::string> read_names() {
     return names;
 }
 
+/**
+ * @brief Names to train with, to choose between models, and to test the final one
+ */
+struct SplitNames {
+    std::vector<std::string> training;
+    std::vector<std::string> validation;
+    std::vector<std::string> test;
+};
+
+/**
+ * @brief All names in a random order: 80% for training, and 10% each for validation and test
+ */
+inline SplitNames split_names(std::mt19937 &gen) {
+    auto names = read_names();
+    std::ranges::shuffle(names, gen);
+    const auto first = names.begin() + static_cast<std::ptrdiff_t>(0.8 * static_cast<double>(names.size()));
+    const auto second = names.begin() + static_cast<std::ptrdiff_t>(0.9 * static_cast<double>(names.size()));
+    return {{names.begin(), first}, {first, second}, {second, names.end()}};
+}
+
 struct Dataset {
     Tensor<size_t> contexts;    //< (examples, context_size), with the tokens before the next one
     Tensor<size_t> next_tokens; //< (examples)
@@ -87,20 +107,17 @@ float evaluate(Model &model, const Dataset &data) {
  */
 template <std::derived_from<Module> Model>
 void train(Model &model, const std::string &name, std::mt19937 &gen) {
-    auto names = read_names();
-    std::ranges::shuffle(names, gen);
-    const auto first = static_cast<size_t>(0.8 * static_cast<double>(names.size()));
-    const auto second = static_cast<size_t>(0.9 * static_cast<double>(names.size()));
-    const auto training = make_dataset(std::span(names).first(first), model.context_size);
-    const auto validation = make_dataset(std::span(names).subspan(first, second - first), model.context_size);
-    const auto test = make_dataset(std::span(names).subspan(second), model.context_size);
+    const auto names = split_names(gen);
+    const auto training = make_dataset(names.training, model.context_size);
+    const auto validation = make_dataset(names.validation, model.context_size);
+    const auto test = make_dataset(names.test, model.context_size);
 
     size_t num_parameters = 0;
     for (const auto &parameter : model.parameters()) {
         num_parameters += parameter.size();
     }
-    std::cout << std::format("{} names, {} examples for training, {} for validation, {} for the test, {} parameters",
-                             names.size(), training.size(), validation.size(), test.size(), num_parameters)
+    std::cout << std::format("{} examples for training, {} for validation, {} for the test, {} parameters",
+                             training.size(), validation.size(), test.size(), num_parameters)
               << std::endl;
 
     const size_t num_steps = 100000;

@@ -61,6 +61,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   2.056 and 2.070. Changes to the code must not make it worse. It depends on the random numbers: with
   other seeds, both get between 2.03 and 2.07, and 2.05 on average. If a change draws other random
   numbers, compare the averages of several seeds.
+- `build/examples/names_gpt` also trains on names. Its test loss is 1.983, and 1.99 on average over five
+  seeds. The arguments `6000 1` set the number of steps and the seed.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.56.
 
@@ -81,7 +83,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
-| `examples/names.hpp` | The data and the training for `mlp` and `mlp_bn`, which make up names |
+| `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
+| `examples/names_gpt.cpp` | A small GPT that does the same |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
@@ -157,8 +160,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul
 - [x] `fused`: GELU, and matmul with an addition, as one operation each
 - [x] Switch: everything uses `Tensor`, and `Matrix` is gone
-- [ ] Train a small GPT on the names. It should get a better test loss than `mlp`, which gets 2.05 on average.
-- [ ] Move the layouts and tiles to their own library, `lofi-tiles`
+- [x] Train a small GPT on the names. Its test loss is 1.99 on average, and the one of `mlp` is 2.05.
 - [ ] CUDA. The design isn't decided yet, so discuss it with me first. Part of it: 16-bit
       floats, which need a graph with several element types, because the weights stay `float`. `matmul`
       doesn't support them yet, and the `eps` of `Adam` is 0 in FP16.
+- [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to
+      change while they are here.

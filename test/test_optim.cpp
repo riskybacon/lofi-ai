@@ -39,7 +39,17 @@ void test_adam() {
     is_equal(x.at(1, 1), start[3]);
 }
 
+void test_cosine_learning_rate() {
+    const auto rate = [](const size_t step) { return cosine_learning_rate<double>(step, 110, 10, 3, 1); };
+    is_close(static_cast<float>(rate(0)), 0.3f);
+    is_close(static_cast<float>(rate(9)), 3.f);
+    is_close(static_cast<float>(rate(10)), 3.f);
+    is_close(static_cast<float>(rate(60)), 2.f);
+    is_close(static_cast<float>(rate(110)), 1.f);
+}
+
 int main(int, char **argv) {
+    test_cosine_learning_rate();
     test_adam<float>();
     test_adam<double>();
 
