@@ -82,11 +82,14 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/optim.hpp` | `Adam` |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
+| `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, and how to start kernels |
+| `lofi/cuda/kernels.cu` | The kernels, the only code that `nvcc` compiles |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
+| `test/test_cuda.cpp` | Tensors on the GPU. Only built if there is an `nvcc` with C++23. |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
@@ -130,15 +133,15 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   device has another type, so it is a new model that gets a copy of the parameters.
 - **`nvcc` only compiles kernels.** They are in `.cu` files that include `lofi/shared/` and nothing else
   of the library. g++ compiles everything else, and starts the kernels by name with the CUDA runtime
-  API (`cudaLibraryLoadData()`, `cudaLibraryGetKernel()`, `cudaLaunchKernel()`). A kernel therefore has to
-  exist for each formula and element type that is used on the GPU. One list in C++ has all of them, so
-  using another one doesn't compile, and a test looks up each name in the list. The library doesn't
-  have to stay header-only.
+  API (`cudaLibraryLoadFromFile()`, `cudaLibraryGetKernel()`, `cudaLaunchKernel()`). A kernel therefore has to
+  exist for each formula and element type that is used on the GPU. `kernel_names` has all of them, so
+  using another one doesn't compile. The first kernel that starts loads all of them, and throws if one
+  is missing. Everything else of the library is still in headers, but doesn't have to be.
 - **Kernels get layouts as arguments.** This was as fast as reading them from GPU memory, or faster,
   unless a CUDA graph is replayed with other layouts.
-- **GPU tensors are in device memory** (`cudaMalloc`), from a pool that reuses it, because the graph
-  creates many temporary tensors. Unified memory made a kernel almost 3 times slower on the Orin.
-  Pinned memory is for what the CPU and the GPU exchange, like tokens and predictions. Tensors on the
+- **GPU tensors are in device memory** from the pool of CUDA (`cudaMallocAsync`). The graph creates
+  many temporary tensors, and this takes 1.3 µs instead of 270 µs or more with `cudaMalloc`. Unified
+  memory made a kernel almost 3 times slower on the Orin. Pinned memory is for what the CPU and the GPU exchange, like tokens and predictions. Tensors on the
   CPU and the GPU never share memory, because one could change it while the other reads it.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
@@ -183,7 +186,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Train a small GPT on the names. Its test loss is 1.99 on average, and the one of `mlp` is 2.05.
 - [x] `Node` doesn't depend on the element type or the device, so that a graph can contain several of
       them. Conversions like `x.to<std::bfloat16_t>()`. Only on the CPU, and all losses stay the same.
-- [ ] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
+- [x] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
       `Elements` gets the device in its type, like `Vector` in the `gpu` branch, so that a loop on the CPU
       can't use GPU memory. CUDA errors become exceptions with the file and the line.
 - [ ] Kernels for element-wise operations, sums and indexing. `matmul` with cuBLAS, and then with

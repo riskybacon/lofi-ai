@@ -2,7 +2,7 @@
 
 ### 📚 Overview
 
-lofi-ai is a C++ header-only machine learning framework created for educational
+lofi-ai is a C++ machine learning framework created for educational
 purposes. Inspired by Andrej Karpathy's
 [micrograd](https://github.com/karpathy/micrograd), it builds upon my earlier
 project, [micrograd_cpp](https://github.com/riskybacon/micrograd_cpp).
@@ -18,6 +18,7 @@ machine learning frameworks. I'm specifically interested in CUDA support.
 * g++ 14 or newer, or another compiler with the same C++23 features
 * Openblas
 * CMake
+* To use an Nvidia GPU: `nvcc` 13.3 or newer. Without it, everything else still works.
 
 ### 🚀 Features
 

@@ -384,7 +384,7 @@ class Tensor {
             throw std::logic_error("filling the result of an operation is only possible inside of no_grad, because it "
                                    "isn't part of the graph");
         }
-        for_each_element([value](T &x) { x = value; }, elements());
+        fill_elements(elements(), value);
         node_->data->mark_changed();
     }
 
@@ -634,12 +634,15 @@ class Tensor {
     }
 
     /**
-     * @brief The value of a tensor with one element
+     * @brief The value of a tensor with one element. If it is on the GPU, this waits for it.
      */
-    T item() const
-        requires(D == Device::CPU)
-    {
-        return values()[or_throw(layout().item())];
+    T item() const {
+        if constexpr (D == Device::CPU) {
+            return values()[or_throw(layout().item())];
+        } else {
+            no_grad ng_;
+            return to<Device::CPU>().item();
+        }
     }
 
     /**
@@ -669,6 +672,27 @@ class Tensor {
             if constexpr (std::floating_point<To> && std::floating_point<T>) {
                 return Tensor<To, D>::record(
                     "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<T>()); }, *this);
+            } else {
+                return out;
+            }
+        }
+    }
+
+    /**
+     * @brief The elements on another device, for example x.to<Device::CUDA>()
+     *
+     * This tensor itself if it is already there. Otherwise a copy, whose gradient is copied back.
+     */
+    template <Device To>
+    Tensor<T, To> to() const {
+        if constexpr (To == D) {
+            return *this;
+        } else {
+            const auto out = Tensor<T, To>::empty(extents());
+            copy_elements(out.elements(), elements());
+            if constexpr (std::floating_point<T>) {
+                return Tensor<T, To>::record(
+                    "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<D>()); }, *this);
             } else {
                 return out;
             }
@@ -1102,10 +1126,10 @@ void print(std::ostream &os, const Tensor<T> &t, const size_t indent) {
     }
 }
 
-template <typename T>
-std::ostream &operator<<(std::ostream &os, const Tensor<T> &t) {
+template <typename T, Device D>
+std::ostream &operator<<(std::ostream &os, const Tensor<T, D> &t) {
     no_grad ng_; // Printing makes views, which must not become part of the graph
-    print(os, t, 0);
+    print(os, t.template to<Device::CPU>(), 0);
     return os;
 }
 

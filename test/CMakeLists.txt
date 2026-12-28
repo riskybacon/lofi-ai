@@ -2,6 +2,7 @@
 find_program(CLANG_FORMAT clang-format)
 file(GLOB_RECURSE FORMATTED_FILES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/lofi/*.hpp
+    ${PROJECT_SOURCE_DIR}/lofi/*.cu
     ${PROJECT_SOURCE_DIR}/benchmark/*.cpp
     ${PROJECT_SOURCE_DIR}/examples/*.cpp
     ${PROJECT_SOURCE_DIR}/examples/*.hpp
@@ -47,6 +48,14 @@ add_executable(test_gpt test_gpt.cpp)
 target_include_directories(test_gpt PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_gpt PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_gpt COMMAND test_gpt)
+
+if(TARGET lofi_cuda)
+    add_executable(test_cuda test_cuda.cpp)
+    target_include_directories(test_cuda PRIVATE ${INCLUDE_DIRS})
+    target_link_libraries(test_cuda PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+    add_test(NAME test_cuda COMMAND test_cuda)
+    set_tests_properties(test_cuda PROPERTIES SKIP_RETURN_CODE 77) # There is no GPU
+endif()
 
 add_subdirectory(pytorch)
 add_subdirectory(shared)

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.17)
 project(lofi-ai VERSION 0.1 LANGUAGES CXX)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
@@ -17,6 +17,34 @@ find_package(OpenBLAS REQUIRED)
 
 set(INCLUDE_DIRS ${LOFI_INCLUDE_DIR} ${OpenBLAS_INCLUDE_DIRS})
 add_definitions(-DPROJECT_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# Programs that use the GPU link to lofi_cuda. It only exists if there is an nvcc that supports C++23. The
+# kernels are compiled for one kind of GPU, for example 87 for an Orin, and by default for the one that is here.
+find_package(CUDAToolkit 13.3 QUIET)
+if(CUDAToolkit_FOUND)
+    set(LOFI_GPU native)
+    if(DEFINED ENV{CUDAARCHS})
+        set(LOFI_GPU sm_$ENV{CUDAARCHS})
+    endif()
+    set(LOFI_GPU ${LOFI_GPU} CACHE STRING "The GPU to compile kernels for, like sm_87 or native")
+
+    set(KERNELS ${PROJECT_BINARY_DIR}/kernels.fatbin)
+    file(GLOB_RECURSE KERNEL_HEADERS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/lofi/shared/*.hpp)
+    add_custom_command(OUTPUT ${KERNELS}
+        COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -std=c++23 -arch=${LOFI_GPU} -ccbin ${CMAKE_CXX_COMPILER}
+            --expt-relaxed-constexpr -Werror all-warnings -I${LOFI_INCLUDE_DIR}
+            -fatbin ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu -o ${KERNELS}
+        DEPENDS ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu ${KERNEL_HEADERS}
+        VERBATIM
+    )
+    add_custom_target(kernels DEPENDS ${KERNELS})
+    add_library(lofi_cuda INTERFACE)
+    add_dependencies(lofi_cuda kernels)
+    target_compile_definitions(lofi_cuda INTERFACE LOFI_KERNELS="${KERNELS}")
+    target_link_libraries(lofi_cuda INTERFACE CUDA::cudart)
+else()
+    message(STATUS "Building without the GPU, because there is no nvcc 13.3 or newer")
+endif()
 
 enable_testing()
 

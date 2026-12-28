@@ -178,6 +178,11 @@ void add_elements(const Elements<T> &y, const Elements<T> &x) {
     for_each_element([](T &y, const T &x) { y += x; }, y, x);
 }
 
+template <typename T>
+void fill_elements(const Elements<T> &y, const T &value) {
+    for_each_element([value](T &y) { y = value; }, y);
+}
+
 /**
  * @brief The same as for_each_element(), but on all cores if there are many elements
  *
