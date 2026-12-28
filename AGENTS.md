@@ -1,6 +1,6 @@
 # lofi-ai
 
-A header-only C++23 machine learning library that I write to learn how frameworks work. It should
+A C++23 machine learning library that I write to learn how frameworks work. It should
 read like [micrograd](https://github.com/karpathy/micrograd), behave like PyTorch, and later run on
 CUDA. A `Tensor` has up to five dimensions.
 
@@ -120,6 +120,17 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   outside before they are used. Extents that are so large that a number would overflow are an error.
 - **Layers have no virtual functions.** A `Module` lists its parts in `members()`, and `parameters()`,
   `train()` and `eval()` use that list. Layers can therefore have any inputs and element types.
+- **The element type and the device are known at compile time**, as in `Tensor<T, Device::CUDA>`. The
+  default is `Device::CPU`. Mixing devices, or reading elements of a GPU tensor with `at()` or an
+  iterator, doesn't compile. `item()` waits for the GPU and copies one value. A model on another
+  device has another type, so it is a new model that gets a copy of the parameters.
+- **`nvcc` only compiles kernels.** They are in `.cu` files that include `lofi/shared/` and nothing else
+  of the library. g++ compiles everything else, and starts the kernels by name with the CUDA runtime
+  API (`cudaLibraryLoadData()`, `cudaLibraryGetKernel()`, `cudaLaunchKernel()`). A kernel therefore has to
+  exist for each formula and element type that is used on the GPU. One list in C++ has all of them, so
+  using another one doesn't compile, and a test looks up each name in the list. The library doesn't
+  have to stay header-only.
+- **GPU memory comes from a pool** that reuses it, because the graph creates many temporary tensors.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
 ## Adding an operation
@@ -161,8 +172,16 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `fused`: GELU, and matmul with an addition, as one operation each
 - [x] Switch: everything uses `Tensor`, and `Matrix` is gone
 - [x] Train a small GPT on the names. Its test loss is 1.99 on average, and the one of `mlp` is 2.05.
-- [ ] CUDA. The design isn't decided yet, so discuss it with me first. Part of it: 16-bit
-      floats, which need a graph with several element types, because the weights stay `float`. `matmul`
-      doesn't support them yet, and the `eps` of `Adam` is 0 in FP16.
+- [ ] `Node` doesn't depend on the element type or the device, so that a graph can contain several of
+      them. Conversions like `x.to<std::bfloat16_t>()`. Only on the CPU, and all losses stay the same.
+- [ ] Devices: the pool, and copies like `x.to<Device::CUDA>()`, whose gradient is the copy back.
+- [ ] Kernels for element-wise operations, sums and indexing. `matmul` with cuBLAS, and then with
+      tiles, to compare the two.
+- [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit
+      floats. The weights stay `float` in training. `matmul` doesn't support 16-bit floats yet, and
+      the `eps` of `Adam` is 0 in FP16.
+- [ ] A cache for the keys and values of attention, and fused kernels, where measurements show that
+      they help. The cache only works until the context is full, because the GPT adds the position to
+      each token.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to
       change while they are here.
