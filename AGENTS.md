@@ -2,7 +2,7 @@
 
 A header-only C++23 machine learning library that I write to learn how frameworks work. It should
 read like [micrograd](https://github.com/karpathy/micrograd), behave like PyTorch, and later run on
-CUDA. The code moves from `Matrix`, which has two dimensions, to `Tensor`, which has up to five.
+CUDA. A `Tensor` has up to five dimensions.
 
 `README.md` describes the project. `PYTORCH.md` lists every difference from PyTorch.
 
@@ -25,7 +25,7 @@ and isn't committed, because this repository is public.
 ## Build and test
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 \
   -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas
 cmake --build build -j
 ctest --test-dir build -LE pytorch --output-on-failure  # Before every commit
@@ -33,12 +33,11 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 ```
 
 - On an Arm computer with Linux, like a Jetson Orin, `pixi.toml` adds what Ubuntu 24.04 doesn't have:
-  an `nvcc` with C++23, PyTorch and numpy. Start each command with `pixi run`, and add
-  `-DCMAKE_CXX_COMPILER=g++-14` to the first one. The compiler, OpenBLAS, CMake and clang-format still
+  an `nvcc` with C++23, PyTorch and numpy. Start each command with `pixi run`. The compiler, OpenBLAS, CMake and clang-format still
   come from Ubuntu: `sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format`.
 - If you call this `nvcc` yourself for code that runs on an Orin, add `-arch=sm_87`. Without it, the
   driver of JetPack 7.2 can't start the kernel, and only `cudaGetLastError()` tells you.
-- Needs g++ 13 or newer, and `libopenblas-openmp-dev` on Ubuntu. The default OpenBLAS of Ubuntu has
+- Needs g++ 14 or newer, and `libopenblas-openmp-dev` on Ubuntu. The default OpenBLAS of Ubuntu has
   its own threads, which compete with OpenMP and can make training several times slower.
 - The `format` test fails if clang-format would change a file. To fix it, run `clang-format -i` on
   the `.hpp` and `.cpp` files that you changed.
@@ -47,7 +46,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - For memory errors, compile one test with sanitizers:
 
   ```bash
-  g++ -std=c++23 -O1 -g -fsanitize=address,undefined -fopenmp -I. \
+  g++-14 -std=c++23 -O1 -g -fsanitize=address,undefined -fopenmp -I. \
     -I/usr/include/$(uname -m)-linux-gnu/openblas-openmp \
     test/test_tensor_gradients.cpp -lopenblas -o /tmp/test && /tmp/test
   ```
@@ -56,10 +55,12 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   need about as few instructions as code by hand. They are disabled without `nvcc`, or if the compiler
   isn't g++ 14 or newer, because `nvcc` only supports C++23 with those. They need no GPU:
   `pip install "cuda-toolkit[nvcc,cudart,cccl]"` is enough, with `-DNVCC=...` for its path.
-- `build/benchmark/training_step` compares the speed of `Tensor` and `Matrix`, and
+- `build/benchmark/training_step` measures a training step of `mlp` and its parts, and
   `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
-  about 2.045 and 2.064. Changes to the code must not make it worse.
+  2.056 and 2.070. Changes to the code must not make it worse. It depends on the random numbers: with
+  other seeds, both get between 2.03 and 2.07, and 2.05 on average. If a change draws other random
+  numbers, compare the averages of several seeds.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.56.
 
@@ -77,9 +78,10 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/optim.hpp` | `Adam` |
-| `lofi/storage.hpp`, `context.hpp`, `engine.hpp` | `MatrixStorage`, `Context` and `Matrix`. Old, don't add to them. |
+| `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
+| `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
-| `lofi/nn.hpp`, `lofi/graphviz.hpp`, other `examples/` | Still use `Matrix` |
+| `examples/names.hpp` | The data and the training for `mlp` and `mlp_bn`, which make up names |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
@@ -113,6 +115,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - **`sum`, `mean` and `max` remove the dimension**, unless `KeepDim::True` is given.
 - **An index is never out of range.** Layouts are checked when they are created, and indexes from
   outside before they are used. Extents that are so large that a number would overflow are an error.
+- **Layers have no virtual functions.** A `Module` lists its parts in `members()`, and `parameters()`,
+  `train()` and `eval()` use that list. Layers can therefore have any inputs and element types.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
 ## Adding an operation
@@ -152,10 +156,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `gelu`: `erf`, and the exact GELU, which is faster
 - [x] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul
 - [x] `fused`: GELU, and matmul with an addition, as one operation each
-- [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
-      `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
-      step must not be slower than with `Matrix`. It can't be done halfway. The
-      layers in `examples/gpt.hpp` then move to `lofi/nn.hpp`.
-- [ ] Train a small GPT on the names. It should get a better test loss than the 2.045 of `mlp`.
+- [x] Switch: everything uses `Tensor`, and `Matrix` is gone
+- [ ] Train a small GPT on the names. It should get a better test loss than `mlp`, which gets 2.05 on average.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`
-- [ ] CUDA. The design isn't decided yet, so discuss it with me first.
+- [ ] CUDA. The design isn't decided yet, so discuss it with me first. Part of it: 16-bit
+      floats, which need a graph with several element types, because the weights stay `float`. `matmul`
+      doesn't support them yet, and the `eps` of `Adam` is 0 in FP16.

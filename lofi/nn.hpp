@@ -1,174 +1,347 @@
+/**
+ * @brief Layers, the building blocks of a model
+ *
+ * A layer is called like a function, and parameters() returns the tensors that it learns. See Module.
+ */
 #pragma once
-#include <lofi/engine.hpp>
+
+#include <cmath>
+#include <concepts>
+#include <optional>
 #include <random>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-using std::begin;
-using std::end;
+#include <lofi/tensor.hpp>
 
+/**
+ * @brief Like F.one_hot(): a new last dimension with a 1 at the position that index gives, and 0 elsewhere
+ */
 template <typename T>
+Tensor<T> one_hot(const Tensor<size_t> &index, const size_t num_classes) {
+    extent_type extents = index.extents();
+    extents.push_back(1);
+    const auto positions = index.view(extents);
+    extents.back() = num_classes;
+
+    const Tensor<T> out(extents);
+    for_each_selected([](const size_t &, T &x) { x = 1; }, positions.elements(), out.elements(), index.rank(),
+                      positions.elements());
+    return out;
+}
+
+/**
+ * @brief The base of all layers and models, like torch.nn.Module
+ *
+ * It finds the parameters of a model, and switches all of its layers between training and evaluation.
+ * For that, each layer lists what it consists of: tensors that it learns, other layers, and a
+ * std::vector or std::optional of these. Whatever isn't in the list isn't trained.
+ *
+ *     template <std::floating_point T>
+ *     struct Model : Module {
+ *         Linear<T> first;
+ *         Linear<T> second;
+ *
+ *         auto members(this auto &self) { return std::tie(self.first, self.second); }
+ *         Tensor<T> operator()(const Tensor<T> &x) const { return second(first(x).tanh()); }
+ *     };
+ *
+ * There are no virtual functions, so layers can have any inputs, for example a mask.
+ */
 struct Module {
-    bool training_ = true;
+    bool training = true;
 
-    virtual Matrix<T> forward(Matrix<T> &input) { throw std::runtime_error("Not implemented"); };
-    virtual std::vector<Matrix<T>> parameters() { return {}; }
-    virtual void training(bool tr) { training_ = tr; }
-};
+    /**
+     * @brief Call func with each tensor that the model learns. They can have different element types.
+     */
+    template <typename Func>
+    void for_each_parameter(this const auto &self, const Func &func) {
+        for_each_member(self, [&func]<typename Member>(const Member &member) {
+            if constexpr (std::derived_from<Member, Module>) {
+                member.for_each_parameter(func);
+            } else {
+                func(member);
+            }
+        });
+    }
 
-template <typename T>
-struct Sequential : Module<T> {
-    using module_ptr_t = std::shared_ptr<Module<T>>;
-    std::vector<module_ptr_t> modules;
-
-    Sequential(std::vector<module_ptr_t> &modules) : modules(modules) {}
-
-    Matrix<T> forward(Matrix<T> &input) {
-        auto out = input;
-        for (auto &module : modules) {
-            out = module->forward(out);
-        }
+    /**
+     * @brief All tensors that the model learns, in the order of members()
+     */
+    template <typename Self>
+    auto parameters(this const Self &self) {
+        using T = decltype(element_type<Self>())::type;
+        static_assert(!std::is_void_v<T>, "This has no parameters");
+        std::vector<Tensor<T>> out;
+        self.for_each_parameter([&out](const Tensor<T> &parameter) { out.push_back(parameter); });
         return out;
     }
 
-    std::vector<Matrix<T>> parameters() {
-        std::vector<Matrix<T>> params;
-        for (auto &module : modules) {
-            auto module_params = module->parameters();
-            params.insert(end(params), begin(module_params), end(module_params));
-        }
-        return params;
+    /**
+     * @brief Some layers, like BatchNorm, do something else in training than afterwards. This changes all of them.
+     */
+    void train(this auto &self, const bool training = true) {
+        self.training = training;
+        for_each_member(self, [training]<typename Member>(Member &member) {
+            if constexpr (std::derived_from<Member, Module>) {
+                member.train(training);
+            }
+        });
     }
 
-    void training(bool tr) {
-        Module<T>::training(tr);
-        for (auto &module : modules) {
-            module->training(tr);
-        }
-    }
-};
+    void eval(this auto &self) { self.train(false); }
 
-template <typename T>
-struct Linear : Module<T> {
-    Matrix<T> weight;
-    Matrix<T> bias;
-    Matrix<T> out;
-    bool use_bias = true;
+  private:
+    template <typename>
+    static constexpr bool is_vector = false;
+    template <typename Member>
+    static constexpr bool is_vector<std::vector<Member>> = true;
+    template <typename>
+    static constexpr bool is_optional = false;
+    template <typename Member>
+    static constexpr bool is_optional<std::optional<Member>> = true;
 
-    Linear(size_t in_features, size_t out_features, bool use_bias, std::mt19937 g) : use_bias(use_bias) {
-        weight = Matrix<T>::randn({in_features, out_features}, g);
-        bias = Matrix<T>::randn({1, out_features}, g);
+    static void for_each_member(auto &module, const auto &func) {
+        std::apply([&func](auto &...members) { (visit(members, func), ...); }, module.members());
     }
 
-    Matrix<T> forward(Matrix<T> &input) {
-        if (use_bias) {
-            out = matmul(input, weight) + bias;
+    template <typename Member>
+    static void visit(Member &member, const auto &func) {
+        if constexpr (is_vector<std::remove_const_t<Member>>) {
+            for (auto &element : member) {
+                visit(element, func);
+            }
+        } else if constexpr (is_optional<std::remove_const_t<Member>>) {
+            if (member) {
+                visit(*member, func);
+            }
         } else {
-            out = matmul(input, weight);
+            func(member);
         }
-        return out;
     }
 
-    std::vector<Matrix<T>> parameters() {
-        if (use_bias) {
-            return {weight, bias};
-        }
-        return {weight};
-    }
-};
-
-template <typename T>
-struct Tanh : Module<T> {
-    Matrix<T> forward(Matrix<T> &input) { return input.tanh(); }
-    std::vector<Matrix<T>> parameters() { return {}; }
-};
-
-template <typename T>
-struct BatchNorm1D : Module<T> {
-    // Batchnorm paper: https://arxiv.org/abs/1502.03167
-    const T eps;
-    const T momentum;
-    const T one_minus_momentum;
-    Matrix<T> mean_running;
-    Matrix<T> std_running;
-    Matrix<T> gamma;
-    Matrix<T> beta;
-
-    BatchNorm1D(const size_t features, const T momentum = 0.1, const T eps = 1e-5)
-        : eps(eps), momentum(momentum), one_minus_momentum(static_cast<T>(1) - momentum) {
-        mean_running = Matrix<T>::zeros({1, features});
-        std_running = Matrix<T>::ones({1, features});
-        gamma = Matrix<T>::ones({1, features});
-        beta = Matrix<T>::zeros({1, features});
-    }
-
-    Matrix<T> forward(Matrix<T> &x) {
-        if (Module<T>::training_) {
-            Matrix<T> out(x.shape());
-            batchnorm_1d(out.ctx_, mean_running.ctx_, std_running.ctx_, x.ctx_, gamma.ctx_, beta.ctx_, momentum, eps);
-            return out;
+    /**
+     * @brief The element type of all parameters as a std::type_identity, with void if there are none
+     */
+    template <typename Member>
+    static consteval auto element_type() {
+        if constexpr (std::derived_from<Member, Module>) {
+            using Members = decltype(std::declval<const Member &>().members());
+            return []<typename... M>(std::type_identity<std::tuple<M...>>) {
+                return common_type(element_type<std::remove_cvref_t<M>>()...);
+            }(std::type_identity<Members>{});
+        } else if constexpr (is_vector<Member> || is_optional<Member>) {
+            return element_type<typename Member::value_type>();
         } else {
-            return forward_inference(x);
+            return std::type_identity<typename Member::value_type>{};
         }
     }
 
-    Matrix<T> forward_inference(Matrix<T> &x) {
-        auto std_running_inv = std_running.pow(-1.0f);
-        auto xhat = gamma * (x - mean_running) * std_running_inv + beta;
-        return xhat;
-    }
+    static consteval auto common_type() { return std::type_identity<void>{}; }
 
-    std::vector<Matrix<T>> parameters() { return {gamma, beta}; }
-};
-
-template <typename T>
-struct SoftMax : Module<T> {
-    auto forward(Matrix<T> &logits) const {
-        auto logit_maxes = logits.max(1);
-        auto norm_logits = logits - logit_maxes;
-        auto counts = norm_logits.exp();
-        auto counts_sum = counts.sum(1);
-        auto counts_sum_inv = counts_sum.pow(-1.0f);
-        auto probs = counts * counts_sum_inv;
-        return probs;
+    template <typename First, typename... Others>
+    static consteval auto common_type(std::type_identity<First> first, Others... others) {
+        const auto rest = common_type(others...);
+        using Rest = decltype(rest)::type;
+        if constexpr (std::is_void_v<First>) {
+            return rest;
+        } else {
+            static_assert(std::is_void_v<Rest> || std::same_as<First, Rest>,
+                          "The parameters have different element types, so use for_each_parameter()");
+            return first;
+        }
     }
 };
 
-template <typename T>
-struct NegativeLogLikelihood {
-    auto forward(Matrix<T> &probs, Matrix<size_t> &y) const {
-        auto selector = Matrix<size_t>(range(y.shape()[0]), y);
-        auto logprobs = probs.log();
-        auto loss = -logprobs[selector].mean(0);
-        return loss;
+/**
+ * @brief Layers that are called one after the other, each with the result of the one before
+ *
+ * Create it with braces, like `Sequential{Linear<float>(2, 3, gen), Tanh{}}`. Unlike with parentheses,
+ * C++ then creates the layers from left to right, so that they get their random numbers in this order.
+ */
+template <std::derived_from<Module>... Layers>
+struct Sequential : Module {
+    std::tuple<Layers...> layers;
+
+    explicit Sequential(Layers... layers) : layers(std::move(layers)...) {}
+
+    auto members(this auto &self) {
+        return std::apply([](auto &...layers) { return std::tie(layers...); }, self.layers);
+    }
+
+    auto operator()(this auto &self, const auto &x) { return call<0>(self.layers, x); }
+
+  private:
+    template <size_t I>
+    static auto call(auto &layers, const auto &x) {
+        if constexpr (I == sizeof...(Layers)) {
+            return x;
+        } else {
+            return call<I + 1>(layers, std::get<I>(layers)(x));
+        }
     }
 };
 
-template <typename T>
-struct CrossEntropyLoss {
-    template <typename U>
-    Matrix<T> forward(Matrix<T> &logits, Matrix<U> &labels) {
-        Matrix<T> out({1, 1});
-        cross_entropy_loss(out.ctx_, logits.ctx_, labels.ctx_, 1);
-        return out;
+struct Tanh : Module {
+    auto members(this auto &) { return std::tuple<>{}; }
+
+    template <std::floating_point T>
+    Tensor<T> operator()(const Tensor<T> &x) const {
+        return x.tanh();
     }
-    std::vector<Matrix<T>> parameters() { return {}; }
 };
 
-template <typename T>
-struct Embeddings {
-    Matrix<T> weight;
-    bool training_ = true;
+/**
+ * @brief A learned row of numbers for each token
+ */
+template <std::floating_point T>
+struct Embedding : Module {
+    Tensor<T> weight;
 
-    Embeddings(size_t num_embeddings, size_t embedding_dim, std::mt19937 g) {
-        weight = Matrix<T>::randn({num_embeddings, embedding_dim}, g);
+    Embedding(const size_t num_tokens, const size_t channels, std::mt19937 &gen, const T stddev = 1)
+        : weight(Tensor<T>::randn({num_tokens, channels}, gen, stddev)) {}
+
+    auto members(this auto &self) { return std::tie(self.weight); }
+
+    /**
+     * @brief The rows for tokens with any extents. The result has one more dimension.
+     */
+    Tensor<T> operator()(const Tensor<size_t> &tokens) const { return weight[tokens]; }
+};
+
+enum class Bias { True, False };
+
+/**
+ * @brief x @ weight + bias. The start values are small, like in GPT-2.
+ */
+template <std::floating_point T>
+struct Linear : Module {
+    Tensor<T> weight;
+    std::optional<Tensor<T>> bias;
+
+    Linear(const size_t in, const size_t out, std::mt19937 &gen, const T stddev = 0.02,
+           const Bias use_bias = Bias::True)
+        : weight(Tensor<T>::randn({in, out}, gen, stddev)) {
+        if (use_bias == Bias::True) {
+            bias = Tensor<T>::zeros({out});
+        }
     }
 
-    template <typename U>
-    Matrix<T> forward(Matrix<U> &input) {
-        return select_embeddings(weight, input);
+    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+
+    Tensor<T> operator()(const Tensor<T> &x) const { return bias ? matmul_add(x, weight, *bias) : matmul(x, weight); }
+};
+
+/**
+ * @brief Gives the channels of each token the mean 0 and the variance 1, then a learned mean and scale
+ */
+template <std::floating_point T>
+struct LayerNorm : Module {
+    Tensor<T> weight;
+    Tensor<T> bias;
+
+    explicit LayerNorm(const size_t channels)
+        : weight(Tensor<T>::ones({channels})), bias(Tensor<T>::zeros({channels})) {}
+
+    Tensor<T> operator()(const Tensor<T> &x) const { return weight * x.standardize(x.rank() - 1, 1e-5).values + bias; }
+
+    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+};
+
+/**
+ * @brief Gives each channel the mean 0 and the variance 1 over a batch, then a learned mean and scale
+ *
+ * Like torch.nn.BatchNorm1d, for x with extents (batch, channels). See https://arxiv.org/abs/1502.03167
+ *
+ * A prediction must not depend on what else is in the batch. After training, this therefore uses
+ * averages of the means and variances that it has seen. Call eval() for that.
+ */
+template <std::floating_point T>
+struct BatchNorm : Module {
+    Tensor<T> weight;
+    Tensor<T> bias;
+    Tensor<T> running_mean;     //< Not a parameter, because it isn't changed by its gradient
+    Tensor<T> running_variance; //< The same
+    T momentum;                 //< How much of the averages each batch replaces
+    T eps;                      //< Prevents a division by zero
+
+    explicit BatchNorm(const size_t channels, const T momentum = 0.1, const T eps = 1e-5)
+        : weight(Tensor<T>::ones({channels})), bias(Tensor<T>::zeros({channels})),
+          running_mean(Tensor<T>::zeros({channels})), running_variance(Tensor<T>::ones({channels})), momentum(momentum),
+          eps(eps) {}
+
+    Tensor<T> operator()(const Tensor<T> &x) {
+        if (x.rank() != 2 || x.extents(1) != weight.size()) {
+            throw std::invalid_argument("BatchNorm: needs extents (batch, channels)");
+        }
+        if (!training) {
+            return (x - running_mean) * (weight / (running_variance + eps).pow(0.5)) + bias;
+        }
+        if (x.extents(0) < 2) {
+            throw std::invalid_argument("BatchNorm: needs at least two rows for training");
+        }
+
+        const auto [values, mean, stddev] = x.standardize(0, eps);
+        update_averages(mean.squeeze({0}), stddev.squeeze({0}), static_cast<T>(x.extents(0)));
+        return weight * values + bias;
     }
 
-    std::vector<Matrix<T>> parameters() { return {weight}; }
+    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 
-    void training(bool tr) { training_ = tr; }
+  private:
+    void update_averages(const Tensor<T> &mean, const Tensor<T> &stddev, const T n) {
+        no_grad ng_;
+        // The variance of a few samples is too small on average, and n / (n - 1) corrects that. PyTorch
+        // also does this for the average, but not for the values.
+        const auto variance = (stddev * stddev - eps) * (n / (n - 1));
+        running_mean += momentum * (mean - running_mean);
+        running_variance += momentum * (variance - running_variance);
+    }
+};
+
+/**
+ * @brief Lets each token collect information from itself and the tokens before it
+ *
+ * Each token has a query (what it looks for), a key (what it offers) and a value (what it tells the
+ * others). A token gets the average of the values, weighted by how well its query fits to their keys.
+ * Each head does this with its own part of the channels.
+ */
+template <std::floating_point T>
+struct CausalSelfAttention : Module {
+    size_t heads;
+    Linear<T> queries_keys_values;
+    Linear<T> projection;
+
+    CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen)
+        : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen) {}
+
+    /**
+     * @param x (batch, tokens, channels)
+     * @param mask (tokens, tokens), with 0 where a row may use a column, and -infinity where not
+     */
+    Tensor<T> operator()(const Tensor<T> &x, const Tensor<T> &mask) const {
+        const size_t batch = x.extents(0);
+        const size_t tokens = x.extents(1);
+        const size_t channels = x.extents(2);
+        const size_t head_size = channels / heads;
+
+        const auto all = queries_keys_values(x);
+        const auto split_heads = [&](const size_t part) { // To (batch, heads, tokens, head_size)
+            return all.slice({{0, batch}, {0, tokens}, {part * channels, (part + 1) * channels}})
+                .view({batch, tokens, heads, head_size})
+                .transpose(1, 2);
+        };
+        const auto queries = split_heads(0);
+        const auto keys = split_heads(1);
+        const auto values = split_heads(2);
+
+        const auto scores = matmul(queries, keys.mT()) / std::sqrt(static_cast<T>(head_size));
+        const auto collected = matmul((scores + mask).softmax(3), values);
+        return projection(collected.transpose(1, 2).copy().view({batch, tokens, channels}));
+    }
+
+    auto members(this auto &self) { return std::tie(self.queries_keys_values, self.projection); }
 };

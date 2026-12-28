@@ -101,23 +101,14 @@ def main():
     print(logprobs.sum().item())
 
     with open(shapes_fn, "w") as f:
-        f.write("std::unordered_map<std::string, std::array<size_t, 2>> shapes = {\n")
+        f.write("std::unordered_map<std::string, std::vector<size_t>> shapes = {\n")
         for j, (p, n) in enumerate(zip(params, params_str)):
             if p.grad is not None:
                 p.grad.numpy().tofile(f"{data_dir}/{n}.grad.bin")
             p.detach().numpy().tofile(f"{data_dir}/{n}.bin")
 
             # Write shape to a header file
-            f.write(f"    {{\"{n}\", {{")
-
-            if len(p.shape) == 0:
-                f.write("1, 1")
-            else:
-                for i, s in enumerate(p.shape):
-                    f.write(f"{s}")
-                    if i < len(p.shape) - 1:
-                        f.write(", ")
-            f.write("}}")
+            f.write(f"    {{\"{n}\", {{{', '.join(map(str, p.shape))}}}}}")
             if j < len(params) - 1:
                 f.write(",")
             f.write("\n")

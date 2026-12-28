@@ -15,7 +15,7 @@ machine learning frameworks. I'm specifically interested in CUDA support.
 
 ### 📋 Requirements / Dependencies
 
-* C++23 capable compiler
+* g++ 14 or newer, or another compiler with the same C++23 features
 * Openblas
 * CMake
 
@@ -52,7 +52,7 @@ cd lofi-ai
 mkdir build
 cd build
 cmake \
-  -DCMAKE_CXX_COMPILER=$(which g++) \
+  -DCMAKE_CXX_COMPILER=g++-14 \
   -DCMAKE_BUILD_TYPE=Release \
   -DOpenBLAS_DIR=/path/to/openblas/cmake \
   ..
@@ -109,14 +109,13 @@ training several times slower. On Ubuntu:
 ```bash
 sudo apt install libopenblas-openmp-dev
 cmake \
-  -DCMAKE_CXX_COMPILER=$(which g++) \
+  -DCMAKE_CXX_COMPILER=g++-14 \
   -DCMAKE_BUILD_TYPE=Release \
   -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas \
   ..
 ```
 
-To compare the speed of `Tensor` and `Matrix` on your computer, for a training
-step and its parts:
+To measure a training step and its parts on your computer:
 
 ```bash
 ./benchmark/training_step
@@ -130,26 +129,25 @@ It also says so if the OpenBLAS that it uses has its own threads. Set
 Example training loop for a simple network:
 
 ```cpp
-auto W = Matrix<float>::randn({vocab_size, vocab_size}, g);
-auto xenc = Matrix<float>::one_hot(xs, vocab_size);
-auto selector = Matrix<size_t>(range(ys.size()), ys);
+auto W = Tensor<float>::randn({num_tokens, num_tokens}, gen);
+auto x = one_hot<float>(tokens, num_tokens);
 
-for (size_t k = 0; k < num_steps; k++) {
+for (size_t step = 0; step < num_steps; ++step) {
     // Forward
-    auto logits = matmul(xenc, W);
+    auto logits = matmul(x, W);
     auto counts = logits.exp();
-    auto probs = counts * counts.sum(1).pow(-1.0f);
+    auto probabilities = counts / counts.sum(1, KeepDim::True);
 
     // Loss
-    auto logprobs = probs.log();
-    auto loss = -logprobs[selector].mean(0);
+    auto loss = -probabilities.log().gather(1, next_tokens.view({n, 1})).mean();
 
     // Backward
     loss.zero_grad();
     loss.backward();
 
     // Weight update
-    W.data() += -lr * W.grad();
+    no_grad ng_;
+    W -= learning_rate * W.grad();
 }
 ```
 
@@ -159,11 +157,10 @@ for (size_t k = 0; k < num_steps; k++) {
 
 - [ ] Add features
   - [x] max()
-  - [ ] Transformer blocks
+  - [x] Transformer blocks
   - [ ] Forward pass graph capture / delayed execution
 - [ ] Increase test coverage
   - [ ] Carefully verify correctness
-- [ ] Break out MatrixStorage into two classes
 - [ ] Add Perfetto support
 - [ ] Optimize for CPU
   - [x] Faster matmul

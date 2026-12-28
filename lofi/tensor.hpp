@@ -8,7 +8,9 @@
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <random>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -303,6 +305,35 @@ class Tensor {
     }
 
     static Tensor empty_like(const Tensor &other) { return empty(other.extents()); }
+
+    /**
+     * @brief Random numbers with a normal distribution around 0
+     */
+    static Tensor randn(const extent_type &extents, std::mt19937 &gen, const T &stddev = 1)
+        requires std::floating_point<T>
+    {
+        // The standard library only supports float and larger types. With 16 bits, it can return NaN.
+        using Drawn = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
+        const Tensor out = empty(extents);
+        std::normal_distribution<Drawn> dist(0, static_cast<Drawn>(stddev));
+        std::ranges::generate(out, [&]() { return static_cast<T>(dist(gen)); });
+        return out;
+    }
+
+    /**
+     * @brief Random numbers from low up to high, without high
+     */
+    static Tensor randint(const T &low, const T &high, const extent_type &extents, std::mt19937 &gen)
+        requires std::integral<T>
+    {
+        if (low >= high) {
+            throw std::invalid_argument(std::format("randint: there are no numbers from {} up to {}", low, high));
+        }
+        const Tensor out = empty(extents);
+        std::uniform_int_distribution<T> dist(low, high - 1);
+        std::ranges::generate(out, [&]() { return dist(gen); });
+        return out;
+    }
 
     const node_ptr_type &node() const { return node_; }
     std::string &label() { return node_->label; }

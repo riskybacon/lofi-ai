@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.10)
 project(lofi-ai VERSION 0.1 LANGUAGES CXX)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
+    message(FATAL_ERROR "lofi-ai needs g++ 14 or newer. If it is installed, add -DCMAKE_CXX_COMPILER=g++-14")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp")

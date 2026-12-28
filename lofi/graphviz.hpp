@@ -1,104 +1,60 @@
+/**
+ * @brief Draws the graph of a tensor with Graphviz
+ */
 #pragma once
+
+#include <cstdlib>
+#include <format>
 #include <fstream>
-#include <functional>
-#include <iomanip>
 #include <iostream>
-#include <ostream>
-#include <set>
 #include <sstream>
-#include <tuple>
-#include <unordered_set>
+#include <string>
+#include <unordered_map>
 
-#include <lofi/engine.hpp>
+#include <lofi/tensor.hpp>
 
+/**
+ * @brief The graph of all tensors that root depends on, in the DOT language
+ *
+ * Tensors are boxes with their label and their extents. The operations between them are ellipses.
+ *
+ * @param rankdir "LR" to draw it from left to right, "TB" from top to bottom
+ */
 template <typename T>
-std::string context_to_graphviz(const std::shared_ptr<Context<T>> &ctx) {
-    std::stringstream node_label;
-    node_label << "{";
-    if (!ctx->label.empty()) {
-        node_label << ctx->label;
-    } else {
-        node_label << ctx->data.id();
+std::string to_dot(const Tensor<T> &root, const std::string &rankdir = "LR") {
+    const auto nodes = topological_order(root.node());
+    std::unordered_map<const Node<T> *, size_t> ids;
+    for (const auto *node : nodes) {
+        ids.emplace(node, ids.size());
     }
 
-    node_label << " | " << ctx->shape() << "}";
-    std::stringstream ss;
-    ss << "\"" << ctx.get() << "\" [label=\"" << node_label.str() << "\", shape=record];\n";
-
-    if (!ctx->op.empty()) {
-        ss << "\"" << ctx.get() << "_op\" [label=\"" << ctx->op << "\"];\n";
-        ss << "\"" << ctx.get() << "_op\" -> \"" << ctx.get() << "\";\n";
-    }
-
-    return ss.str();
-}
-
-template <typename T>
-auto trace(Matrix<T> &root) {
-    using ctx_ptr_t = std::shared_ptr<Context<T>>;
-
-    std::unordered_set<ctx_ptr_t> nodes;
-    std::vector<std::pair<ctx_ptr_t, ctx_ptr_t>> edges;
-
-    std::function<void(ctx_ptr_t &)> build = [&](ctx_ptr_t &node) {
-        if (!nodes.contains(node)) {
-            nodes.insert(node);
-            for (auto &child : node->prev) {
-                edges.push_back({child, node});
-                build(child);
-            }
+    std::ostringstream out;
+    out << "digraph G {\nrankdir=" << rankdir << ";\n";
+    for (const auto *node : nodes) {
+        const size_t id = ids.at(node);
+        out << "t" << id << " [label=\"{" << node->label << " | " << node->layout.extents() << "}\", shape=record];\n";
+        if (node->op.empty()) {
+            continue;
         }
-    };
-
-    build(root.ctx_);
-    return std::make_pair(nodes, edges);
+        out << "op" << id << " [label=\"" << node->op << "\"];\n"
+            << "op" << id << " -> t" << id << ";\n";
+        for (const auto &input : node->prev) {
+            out << "t" << ids.at(input.get()) << " -> op" << id << ";\n";
+        }
+    }
+    out << "}\n";
+    return out.str();
 }
 
+/**
+ * @brief Write the graph to NAME.dot, and also draw it as NAME.svg if Graphviz is installed
+ */
 template <typename T>
-void draw_dot(Matrix<T> &root, const std::string &filename, const std::string &rankdir = "LR") {
-    if (rankdir != "LR" && rankdir != "TB") {
-        std::cerr << "Invalid rankdir. Use 'LR' or 'TB'." << std::endl;
-        return;
-    }
-
-    auto [nodes, edges] = trace(root);
-
-    // Create the .dot file
-    std::ofstream file(filename);
-
-    file << "digraph G {\n";
-    file << "rankdir=" << rankdir << ";\n";
-
-    // Add nodes to the dot file
-    for (auto &n : nodes) {
-        file << context_to_graphviz(n);
-    }
-
-    // Add edges to the dot file
-    for (const auto &edge : edges) {
-        const auto &n1 = edge.first;
-        const auto &n2 = edge.second;
-        file << "\"" << n1.get() << "\" -> \"" << n2.get() << "_op\";\n";
-    }
-
-    file << "}\n";
-    file.close();
-
-    std::cout << "Graphviz .dot file generated: " << filename << std::endl;
-}
-
-void generate_svg_from_dot(const std::string &dot_filename, const std::string &out_filename) {
-    // Construct the command to convert .dot to .svg using Graphviz's dot tool
-    std::string command = "dot -Tsvg " + dot_filename + " -o " + out_filename;
-
-    // Execute the command
-    int result = system(command.c_str());
-
-    // Check if the command succeeded
-    if (result == 0) {
-        std::cout << "SVG image successfully created: " << out_filename << std::endl;
+void draw_graph(const Tensor<T> &root, const std::string &name, const std::string &rankdir = "LR") {
+    std::ofstream(name + ".dot") << to_dot(root, rankdir);
+    if (std::system(std::format("dot -Tsvg {0}.dot -o {0}.svg", name).c_str()) == 0) {
+        std::cout << std::format("The graph is in {}.svg", name) << std::endl;
     } else {
-        std::cerr << "Failed to create SVG image. Make sure Graphviz is installed and 'dot' is in your PATH."
-                  << std::endl;
+        std::cout << std::format("The graph is in {}.dot. Install Graphviz to draw it.", name) << std::endl;
     }
 }

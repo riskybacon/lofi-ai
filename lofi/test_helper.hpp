@@ -5,8 +5,6 @@
 #include <ranges>
 #include <string_view>
 
-#include <lofi/engine.hpp>
-#include <lofi/storage.hpp>
 #include <lofi/tensor.hpp>
 
 size_t num_tests = 0;
@@ -111,27 +109,6 @@ void is_close_helper(float a, float b, const char *file, const int line) {
 }
 
 template <typename T>
-void is_close_helper(const std::shared_ptr<Context<T>> &a, const std::shared_ptr<Context<T>> &b, const char *file,
-                     const int line) {
-    is_close_helper(a->data, b->data, file, line);
-    is_close_helper(a->grad, b->grad, file, line);
-    is_equal_helper(a->label, b->label, file, line);
-    is_equal_helper(a->op, b->op, file, line);
-}
-
-template <typename T>
-void is_close_helper(const MatrixStorage<T> &a, const MatrixStorage<T> &b, const char *file, const int line) {
-    const auto [condition, reason] = is_close(a, b);
-    if (!condition) {
-        std::cerr << "[FAIL] (" << file << ":" << line << "): " << reason << std::endl;
-        num_failed++;
-    } else {
-        num_passed++;
-    }
-    num_tests++;
-}
-
-template <typename T>
 void is_close_helper(const std::vector<T> &a, const std::vector<T> &b, const char *file, const int line) {
     bool pass = true;
     std::string reason;
@@ -198,15 +175,3 @@ void in_range_helper(T k, const T &v, const T &min_val, const T &max_val, const 
         num_passed++;                                                                                                  \
     }                                                                                                                  \
     num_tests++;
-
-// Fill a matrix with some values, must be deterministic between platforms
-template <typename T>
-void fill_mat(MatrixStorage<T> &mat, const T offset = static_cast<T>(0)) {
-    T val(offset);
-    for (size_t r = 0; r < mat.shape[0]; r++) {
-        for (size_t c = 0; c < mat.shape[1]; c++) {
-            mat[{r, c}] = val;
-            val += static_cast<T>(1);
-        }
-    }
-}

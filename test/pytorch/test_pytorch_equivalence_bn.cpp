@@ -1,97 +1,51 @@
-#include <fstream>
-#include <iostream>
-#include <ranges>
-#include <stdexcept>
+/**
+ * @brief Compares a small model with PyTorch, with the layer BatchNorm and with cross_entropy()
+ */
+#include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "data/shapes.hpp"
+#include "data_bn/shapes.hpp"
+#include "fixtures.hpp"
 
-#include <lofi/engine.hpp>
-#include <lofi/graphviz.hpp>
 #include <lofi/nn.hpp>
-#include <lofi/test_helper.hpp>
 
-template <typename T>
-void test_mlp_bn() {
-    auto Xtr = Matrix<size_t>::from_file("data_bn/Xtr.bin", shapes["Xtr"], "Xtr");
-    auto Ytr = Matrix<size_t>::from_file("data_bn/Ytr.bin", shapes["Ytr"], "Ytr");
-    auto C = Matrix<T>::from_file("data_bn/C.bin", shapes["C"], "C");
-    auto W1 = Matrix<T>::from_file("data_bn/W1.bin", shapes["W1"], "W1");
-    auto W2 = Matrix<T>::from_file("data_bn/W2.bin", shapes["W2"], "W2");
-    auto b2 = Matrix<T>::from_file("data_bn/b2.bin", shapes["b2"], "b2");
-    auto bn = BatchNorm1D<T>(W1.shape()[1], 0.001, 1e-5);
-    auto ce = CrossEntropyLoss<float>();
+int main(int, char **argv) {
+    const Fixtures fixtures("data_bn", shapes);
+    const auto Xtr = fixtures.load<size_t>("Xtr");
+    const auto Ytr = fixtures.load<size_t>("Ytr");
+    const auto C = fixtures.load<float>("C");
+    const auto W1 = fixtures.load<float>("W1");
+    const auto W2 = fixtures.load<float>("W2");
+    const auto b2 = fixtures.load<float>("b2");
+    BatchNorm<float> bn(W1.extents(1), 0.001);
 
-    auto emb = select_embeddings(C, Xtr);
-    auto hprebn = matmul(emb, W1);
-    auto hpreact = bn.forward(hprebn);
-    auto h = hpreact.tanh();
-    auto h_w2 = matmul(h, W2);
-    auto logits = h_w2 + b2;
-    auto loss = ce.forward(logits, Ytr);
-    // auto logit_maxes = logits.max(1);
-    // auto norm_logits = logits - logit_maxes;
-    // auto counts = norm_logits.exp();
-    // auto counts_sum = counts.sum(1);
-    // auto counts_sum_inv = counts_sum.pow(-1.0f);
-    // auto probs = counts * counts_sum_inv;
-    // auto logprobs = probs.log();
-    // auto selector = Matrix<size_t>(range(Ytr.shape()[0]), Ytr);
-    // auto loss = -logprobs[selector].mean(0);
+    auto emb = C[Xtr].view({Xtr.extents(0), W1.extents(0)});
+    emb.retain_grad();
+    const auto hprebn = matmul(emb, W1);
+    const auto hpreact = bn(hprebn);
+    const auto h = hpreact.tanh();
+    const auto h_w2 = matmul(h, W2);
+    const auto logits = h_w2 + b2;
+    const auto loss = cross_entropy(logits, Ytr.view({Ytr.size()}));
 
-    std::vector<std::tuple<Matrix<T>, std::string>> nodes = {
+    fixtures.check({
+        {C, "C"},
+        {W1, "W1"},
+        {W2, "W2"},
+        {b2, "b2"},
         {emb, "emb_view"},
         {hprebn, "hprebn"},
         {hpreact, "hpreact"},
         {h, "h"},
         {h_w2, "h_w2"},
         {logits, "logits"},
-        // {logit_maxes, "logit_maxes"},
-        // {norm_logits, "norm_logits"},
-        // {counts, "counts"},
-        // {counts_sum, "counts_sum"},
-        // {counts_sum_inv, "counts_sum_inv"},
-        // {probs, "probs"},
-        // {logprobs, "logprobs"},
         {loss, "loss"},
-    };
+    });
 
-    for (auto &[node, label] : nodes) {
-        node.label() = label;
-    }
-
-    draw_dot(loss, "test_bn.dot", "TB");
-    // Fails if graphviz is not installed, but won't stop execution
-    generate_svg_from_dot("test_bn.dot", "test_bn.svg");
-
-    // Check forward pass
-    for (const auto [node, label] : nodes) {
-        std::stringstream fn;
-        fn << "data_bn/" << label << ".bin";
-        auto expected = Matrix<float>::from_file(fn.str(), shapes[label]);
-        std::cout << "Checking " << label << ".data()" << std::endl;
-        is_close(node.data(), expected.data());
-    }
-
-    std::cout << "Running backward pass" << std::endl;
-    loss.backward();
-
-    // Check backward pass
-    for (const auto [node, label] : std::views::reverse(nodes)) {
-        std::stringstream fn;
-        fn << "data_bn/" << label << ".grad.bin";
-        auto expected = Matrix<float>::from_file(fn.str(), shapes[label]);
-        std::cout << "Checking " << label << ".grad()" << std::endl;
-        is_close(node.grad(), expected.data());
-    }
-}
-
-int main() {
-    test_mlp_bn<float>();
-    const size_t num_failed = num_tests - num_passed;
-    if (num_failed > 0) {
-        return 1;
-    }
-    return 0;
+    is_close(bn.running_mean, fixtures.load<float>("running_mean"));
+    is_close(bn.running_variance, fixtures.load<float>("running_var"));
+    bn.eval();
+    is_close(bn(hprebn), fixtures.load<float>("hpreact_after_training"));
+    return report_results(argv[0]);
 }

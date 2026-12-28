@@ -5,8 +5,10 @@ and `view` give the same elements in the same order. This page lists the excepti
 gives another result than in PyTorch and isn't listed here, treat it as a bug. Many functions of
 PyTorch don't exist here yet, so code that doesn't compile isn't a bug.
 
-`Tensor` doesn't have layers yet. They still need `Matrix`, which isn't covered here, because it
-always has two dimensions.
+The layers in `lofi/nn.hpp` also work like the ones with the same names in PyTorch, but have fewer
+options, and other start values. `BatchNorm` is `torch.nn.BatchNorm1d` for two dimensions. A `Module`
+doesn't notice its layers and parameters by itself. It has to list them in `members()`, and whatever is
+missing there isn't trained. `parameters()` needs all of them to have the same element type.
 
 ## Differences on purpose
 
@@ -74,6 +76,9 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.mT` | `a.mT()` |
 | `a[index]`, if `index` is a tensor | `a[index]`, where `index` is a `Tensor<size_t>` |
 | `a[range(n), index]` | `a.gather(1, index.view({n, 1}))` |
+| `torch.randn(2, 3)` | `Tensor<float>::randn({2, 3}, gen)`, with a `std::mt19937` |
+| `torch.randint(0, 9, (2, 3))` | `Tensor<size_t>::randint(0, 9, {2, 3}, gen)` |
+| `F.one_hot(index, 9)` | `one_hot<float>(index, 9)` |
 | `torch.tensor([[1., 2.], [3., 4.]])` | `Tensor<float>({2, 2}, {1, 2, 3, 4})` |
 | `a[1, 2]` | `a.at(1, 2)`, with a position for every dimension |
 | `for row in a` | `for (auto row : a.slices(0))`. `for (auto &x : a)` visits every element. |
