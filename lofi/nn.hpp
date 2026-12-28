@@ -50,6 +50,9 @@ Tensor<T> one_hot(const Tensor<size_t> &index, const size_t num_classes) {
  *     };
  *
  * There are no virtual functions, so layers can have any inputs, for example a mask.
+ *
+ * The layers below take the device as a second argument, as in Linear<float, Device::CUDA>. With the same seed,
+ * a model has the same start values on every device.
  */
 struct Module {
     bool training = true;
@@ -73,10 +76,10 @@ struct Module {
      */
     template <typename Self>
     auto parameters(this const Self &self) {
-        using T = decltype(element_type<Self>())::type;
-        static_assert(!std::is_void_v<T>, "This has no parameters");
-        std::vector<Tensor<T>> out;
-        self.for_each_parameter([&out](const Tensor<T> &parameter) { out.push_back(parameter); });
+        using Parameter = decltype(parameter_type<Self>())::type;
+        static_assert(!std::is_void_v<Parameter>, "This has no parameters");
+        std::vector<Parameter> out;
+        self.for_each_parameter([&out](const Parameter &parameter) { out.push_back(parameter); });
         return out;
     }
 
@@ -124,19 +127,19 @@ struct Module {
     }
 
     /**
-     * @brief The element type of all parameters as a std::type_identity, with void if there are none
+     * @brief The type of all parameters, like Tensor<float>, as a std::type_identity, with void if there are none
      */
     template <typename Member>
-    static consteval auto element_type() {
+    static consteval auto parameter_type() {
         if constexpr (std::derived_from<Member, Module>) {
             using Members = decltype(std::declval<const Member &>().members());
             return []<typename... M>(std::type_identity<std::tuple<M...>>) {
-                return common_type(element_type<std::remove_cvref_t<M>>()...);
+                return common_type(parameter_type<std::remove_cvref_t<M>>()...);
             }(std::type_identity<Members>{});
         } else if constexpr (is_vector<Member> || is_optional<Member>) {
-            return element_type<typename Member::value_type>();
+            return parameter_type<typename Member::value_type>();
         } else {
-            return std::type_identity<typename Member::value_type>{};
+            return std::type_identity<Member>{};
         }
     }
 
@@ -150,7 +153,7 @@ struct Module {
             return rest;
         } else {
             static_assert(std::is_void_v<Rest> || std::same_as<First, Rest>,
-                          "The parameters have different element types, so use for_each_parameter()");
+                          "The parameters have different element types or devices, so use for_each_parameter()");
             return first;
         }
     }
@@ -188,8 +191,8 @@ struct Sequential : Module {
 struct Tanh : Module {
     auto members(this auto &) { return std::tuple<>{}; }
 
-    template <std::floating_point T>
-    Tensor<T> operator()(const Tensor<T> &x) const {
+    template <std::floating_point T, Device D>
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
         return x.tanh();
     }
 };
@@ -197,19 +200,19 @@ struct Tanh : Module {
 /**
  * @brief A learned row of numbers for each token
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct Embedding : Module {
-    Tensor<T> weight;
+    Tensor<T, D> weight;
 
     Embedding(const size_t num_tokens, const size_t channels, std::mt19937 &gen, const T stddev = 1)
-        : weight(Tensor<T>::randn({num_tokens, channels}, gen, stddev)) {}
+        : weight(Tensor<T, D>::randn({num_tokens, channels}, gen, stddev)) {}
 
     auto members(this auto &self) { return std::tie(self.weight); }
 
     /**
      * @brief The rows for tokens with any extents. The result has one more dimension.
      */
-    Tensor<T> operator()(const Tensor<size_t> &tokens) const { return weight[tokens]; }
+    Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const { return weight[tokens]; }
 };
 
 enum class Bias { True, False };
@@ -217,36 +220,40 @@ enum class Bias { True, False };
 /**
  * @brief x @ weight + bias. The start values are small, like in GPT-2.
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct Linear : Module {
-    Tensor<T> weight;
-    std::optional<Tensor<T>> bias;
+    Tensor<T, D> weight;
+    std::optional<Tensor<T, D>> bias;
 
     Linear(const size_t in, const size_t out, std::mt19937 &gen, const T stddev = 0.02,
            const Bias use_bias = Bias::True)
-        : weight(Tensor<T>::randn({in, out}, gen, stddev)) {
+        : weight(Tensor<T, D>::randn({in, out}, gen, stddev)) {
         if (use_bias == Bias::True) {
-            bias = Tensor<T>::zeros({out});
+            bias = Tensor<T, D>::zeros({out});
         }
     }
 
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 
-    Tensor<T> operator()(const Tensor<T> &x) const { return bias ? matmul_add(x, weight, *bias) : matmul(x, weight); }
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
+        return bias ? matmul_add(x, weight, *bias) : matmul(x, weight);
+    }
 };
 
 /**
  * @brief Gives the channels of each token the mean 0 and the variance 1, then a learned mean and scale
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct LayerNorm : Module {
-    Tensor<T> weight;
-    Tensor<T> bias;
+    Tensor<T, D> weight;
+    Tensor<T, D> bias;
 
     explicit LayerNorm(const size_t channels)
-        : weight(Tensor<T>::ones({channels})), bias(Tensor<T>::zeros({channels})) {}
+        : weight(Tensor<T, D>::ones({channels})), bias(Tensor<T, D>::zeros({channels})) {}
 
-    Tensor<T> operator()(const Tensor<T> &x) const { return weight * x.standardize(x.rank() - 1, 1e-5).values + bias; }
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
+        return weight * x.standardize(x.rank() - 1, 1e-5).values + bias;
+    }
 
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 };
@@ -259,21 +266,21 @@ struct LayerNorm : Module {
  * A prediction must not depend on what else is in the batch. After training, this therefore uses
  * averages of the means and variances that it has seen. Call eval() for that.
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct BatchNorm : Module {
-    Tensor<T> weight;
-    Tensor<T> bias;
-    Tensor<T> running_mean;     //< Not a parameter, because it isn't changed by its gradient
-    Tensor<T> running_variance; //< The same
-    T momentum;                 //< How much of the averages each batch replaces
-    T eps;                      //< Prevents a division by zero
+    Tensor<T, D> weight;
+    Tensor<T, D> bias;
+    Tensor<T, D> running_mean;     //< Not a parameter, because it isn't changed by its gradient
+    Tensor<T, D> running_variance; //< The same
+    T momentum;                    //< How much of the averages each batch replaces
+    T eps;                         //< Prevents a division by zero
 
     explicit BatchNorm(const size_t channels, const T momentum = 0.1, const T eps = 1e-5)
-        : weight(Tensor<T>::ones({channels})), bias(Tensor<T>::zeros({channels})),
-          running_mean(Tensor<T>::zeros({channels})), running_variance(Tensor<T>::ones({channels})), momentum(momentum),
-          eps(eps) {}
+        : weight(Tensor<T, D>::ones({channels})), bias(Tensor<T, D>::zeros({channels})),
+          running_mean(Tensor<T, D>::zeros({channels})), running_variance(Tensor<T, D>::ones({channels})),
+          momentum(momentum), eps(eps) {}
 
-    Tensor<T> operator()(const Tensor<T> &x) {
+    Tensor<T, D> operator()(const Tensor<T, D> &x) {
         if (x.rank() != 2 || x.extents(1) != weight.size()) {
             throw std::invalid_argument("BatchNorm: needs extents (batch, channels)");
         }
@@ -292,7 +299,7 @@ struct BatchNorm : Module {
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 
   private:
-    void update_averages(const Tensor<T> &mean, const Tensor<T> &stddev, const T n) {
+    void update_averages(const Tensor<T, D> &mean, const Tensor<T, D> &stddev, const T n) {
         no_grad ng_;
         // The variance of a few samples is too small on average, and n / (n - 1) corrects that. PyTorch
         // also does this for the average, but not for the values.
@@ -309,11 +316,11 @@ struct BatchNorm : Module {
  * others). A token gets the average of the values, weighted by how well its query fits to their keys.
  * Each head does this with its own part of the channels.
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct CausalSelfAttention : Module {
     size_t heads;
-    Linear<T> queries_keys_values;
-    Linear<T> projection;
+    Linear<T, D> queries_keys_values;
+    Linear<T, D> projection;
 
     CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen)
         : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen) {}
@@ -322,7 +329,7 @@ struct CausalSelfAttention : Module {
      * @param x (batch, tokens, channels)
      * @param mask (tokens, tokens), with 0 where a row may use a column, and -infinity where not
      */
-    Tensor<T> operator()(const Tensor<T> &x, const Tensor<T> &mask) const {
+    Tensor<T, D> operator()(const Tensor<T, D> &x, const Tensor<T, D> &mask) const {
         const size_t batch = x.extents(0);
         const size_t tokens = x.extents(1);
         const size_t channels = x.extents(2);

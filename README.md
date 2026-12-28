@@ -18,7 +18,7 @@ machine learning frameworks. I'm specifically interested in CUDA support.
 * g++ 14 or newer, or another compiler with the same C++23 features
 * Openblas
 * CMake
-* To use an Nvidia GPU: `nvcc` 13.3 or newer. Without it, everything else still works.
+* To use an Nvidia GPU: `nvcc` 13.3 or newer, and cuBLAS. Without them, everything else still works.
 
 ### 🚀 Features
 
@@ -79,6 +79,9 @@ curl -LO https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinysha
 This takes about 20 minutes on 2 CPU cores, and prints a sample every 2 minutes.
 `./gpt input.txt 2000` trains for 2,000 steps instead of 10,000. It also works with
 any other text.
+
+With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu input.txt` do the same on the GPU. On a
+Jetson AGX Orin, Shakespeare then takes about 3 minutes.
 
 4. Test, from the `build` directory
 ```bash

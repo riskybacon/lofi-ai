@@ -86,7 +86,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.mT` | `a.mT()` |
 | `a[index]`, if `index` is a tensor | `a[index]`, where `index` is a `Tensor<size_t>` |
 | `a[range(n), index]` | `a.gather(1, index.view({n, 1}))` |
-| `torch.randn(2, 3)` | `Tensor<float>::randn({2, 3}, gen)`, with a `std::mt19937` |
+| `torch.randn(2, 3)` | `Tensor<float>::randn({2, 3}, gen)`, with a `std::mt19937`. The same seed gives the same numbers on the GPU. |
 | `torch.randint(0, 9, (2, 3))` | `Tensor<size_t>::randint(0, 9, {2, 3}, gen)` |
 | `F.one_hot(index, 9)` | `one_hot<float>(index, 9)` |
 | `torch.tensor([[1., 2.], [3., 4.]])` | `Tensor<float>({2, 2}, {1, 2, 3, 4})` |

@@ -3,6 +3,8 @@
  *
  * Usage: gpt TEXT_FILE [number of steps]
  *
+ * gpt_on_gpu does the same on the GPU.
+ *
  * README.md says where to get the plays of Shakespeare. It trains on the first 90% of the text and is
  * tested on the rest. The model has 818,241 parameters for the 65 characters of Shakespeare.
  */
@@ -22,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <examples/device.hpp>
 #include <examples/gpt.hpp>
 #include <lofi/optim.hpp>
 
@@ -30,8 +33,6 @@ constexpr size_t batch_size = 12;
 constexpr size_t warmup_steps = 100;
 constexpr float max_learning_rate = 2e-3;
 constexpr float min_learning_rate = 1e-4;
-
-using Tokens = Tensor<size_t>;
 
 /**
  * @brief Read a file, or return an error message
@@ -78,27 +79,28 @@ class Vocabulary {
 };
 
 struct Batch {
-    Tokens tokens;
-    Tokens next_tokens;
+    Tensor<size_t, device> tokens;
+    Tensor<size_t, device> next_tokens;
 };
 
 /**
  * @brief Pieces of a text, with context_size tokens each
  */
 Batch make_batch(const std::span<const size_t> text, const std::span<const size_t> starts) {
-    Batch out{Tokens({starts.size(), context_size}), Tokens({starts.size(), context_size})};
+    const Tensor<size_t> tokens({starts.size(), context_size});
+    const Tensor<size_t> next_tokens({starts.size(), context_size});
     for (size_t i = 0; i < starts.size(); ++i) {
         const auto piece = text.subspan(starts[i], context_size + 1);
-        std::ranges::copy(piece.first(context_size), out.tokens.select(0, i).begin());
-        std::ranges::copy(piece.last(context_size), out.next_tokens.select(0, i).begin());
+        std::ranges::copy(piece.first(context_size), tokens.select(0, i).begin());
+        std::ranges::copy(piece.last(context_size), next_tokens.select(0, i).begin());
     }
-    return out;
+    return {tokens.to<device>(), next_tokens.to<device>()};
 }
 
 /**
  * @brief The mean loss over a whole text
  */
-float evaluate(const Gpt<float> &model, const std::span<const size_t> text) {
+float evaluate(const Gpt<float, device> &model, const std::span<const size_t> text) {
     no_grad ng_;
     const size_t num_pieces = (text.size() - 1) / context_size;
     const size_t pieces_per_batch = 64;
@@ -120,16 +122,16 @@ float evaluate(const Gpt<float> &model, const std::span<const size_t> text) {
  *
  * @param temperature Below 1, it prefers likely characters even more
  */
-std::string write_text(const Gpt<float> &model, const Vocabulary &vocabulary, const std::string_view start,
+std::string write_text(const Gpt<float, device> &model, const Vocabulary &vocabulary, const std::string_view start,
                        const size_t length, const float temperature, std::mt19937 &gen) {
     no_grad ng_;
     std::string out(start);
     std::vector<size_t> text = vocabulary.encode(start);
     for (size_t i = 0; i < length; ++i) {
         const size_t num_tokens = std::min(text.size(), context_size);
-        const Tokens tokens({1, num_tokens}, std::vector(text.end() - num_tokens, text.end()));
-        const auto last_logits = model(tokens).select(1, num_tokens - 1).select(0, 0);
-        const auto probabilities = (last_logits / temperature).softmax(0);
+        const Tensor<size_t> tokens({1, num_tokens}, std::vector(text.end() - num_tokens, text.end()));
+        const auto last_logits = model(tokens.to<device>()).select(1, num_tokens - 1).select(0, 0);
+        const auto probabilities = (last_logits / temperature).softmax(0).to<Device::CPU>();
 
         std::discrete_distribution<size_t> dist(probabilities.begin(), probabilities.end());
         text.push_back(dist(gen));
@@ -145,9 +147,9 @@ void run(const std::string &text, const size_t num_steps) {
     const auto validation = std::span(all).subspan(training.size());
 
     std::mt19937 init_gen(42);
-    const Gpt<float> model({.vocab_size = vocabulary.size(), .context_size = context_size}, init_gen);
+    const Gpt<float, device> model({.vocab_size = vocabulary.size(), .context_size = context_size}, init_gen);
     const auto parameters = model.parameters();
-    Adam<float> adam(parameters, {.beta2 = 0.99});
+    Adam<float, device> adam(parameters, {.beta2 = 0.99});
 
     size_t num_parameters = 0;
     for (const auto &parameter : parameters) {

@@ -65,6 +65,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   seeds. The arguments `6000 1` set the number of steps and the seed.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.56.
+- `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
+  of rounding errors, the losses are only about the same.
 
 ## Where things are
 
@@ -89,6 +91,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
+| `examples/device.hpp` | The device of a program. CMake compiles the GPTs a second time for the GPU. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_cuda.cpp` | Tensors on the GPU. Only built if there are an `nvcc` with C++23 and cuBLAS. |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
@@ -199,9 +202,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `matmul` on the GPU with cuBLAS
 - [ ] `matmul` on the GPU with tiles, to compare the two. Tests of tiles count how often each element is
       visited, like `touch_elements_once` in the `gpu` branch.
-- [ ] A GPT that writes text on the GPU, compared with the CPU. First with `float`, then with 16-bit
-      floats. The weights stay `float` in training. `matmul` doesn't support 16-bit floats yet, and
-      the `eps` of `Adam` is 0 in FP16.
+- [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
+- [ ] The same with 16-bit floats. The weights stay `float` in training. `matmul` doesn't support 16-bit
+      floats yet, and the `eps` of `Adam` is 0 in FP16.
 - [ ] A cache for the keys and values of attention, and fused kernels, where measurements show that
       they help. The cache only works until the context is full, because the GPT adds the position to
       each token.

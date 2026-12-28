@@ -39,12 +39,12 @@ struct AdamOptions {
  * It follows the average gradient of the last steps instead of only the current one. Each element is
  * divided by the usual size of its gradient, so that all of them change at a similar speed.
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 class Adam {
     struct State {
-        Tensor<T> parameter;
-        Tensor<T> mean;   //< The average gradient
-        Tensor<T> square; //< The average of the squared gradient
+        Tensor<T, D> parameter;
+        Tensor<T, D> mean;   //< The average gradient
+        Tensor<T, D> square; //< The average of the squared gradient
     };
 
     std::vector<State> states_;
@@ -52,9 +52,10 @@ class Adam {
     size_t num_steps_ = 0;
 
   public:
-    explicit Adam(const std::span<const Tensor<T>> parameters, const AdamOptions<T> &options = {}) : options_(options) {
+    explicit Adam(const std::span<const Tensor<T, D>> parameters, const AdamOptions<T> &options = {})
+        : options_(options) {
         for (const auto &p : parameters) {
-            states_.push_back({p, Tensor<T>::zeros_like(p), Tensor<T>::zeros_like(p)});
+            states_.push_back({p, Tensor<T, D>::zeros_like(p), Tensor<T, D>::zeros_like(p)});
         }
     }
 

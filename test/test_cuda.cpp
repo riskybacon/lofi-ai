@@ -7,6 +7,8 @@
 #include <vector>
 
 #include <lofi/cuda.hpp>
+#include <lofi/nn.hpp>
+#include <lofi/optim.hpp>
 #include <lofi/tensor.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -284,6 +286,42 @@ void test_matmul() {
 }
 
 /**
+ * @brief The same seed gives the same model on both devices, and they stay the same in training
+ */
+void test_layers() {
+    const auto make_model = []<Device D>(std::integral_constant<Device, D>) {
+        std::mt19937 model_gen(5);
+        return Sequential{Linear<double, D>(4, 8, model_gen, 0.3), BatchNorm<double, D>(8), Tanh{},
+                          LayerNorm<double, D>(8), Linear<double, D>(8, 3, model_gen, 0.3, Bias::False)};
+    };
+    auto cpu_model = make_model(std::integral_constant<Device, CPU>{});
+    auto gpu_model = make_model(std::integral_constant<Device, CUDA>{});
+    const auto cpu_parameters = cpu_model.parameters();
+    const auto gpu_parameters = gpu_model.parameters();
+    is_equal(gpu_parameters.size(), cpu_parameters.size());
+    is_equal(gpu_parameters[0].to<CPU>(), cpu_parameters[0]);
+
+    const auto x = Tensor<double>::randn({16, 4}, gen);
+    const auto labels = Tensor<size_t>::randint(0, 3, {16}, gen);
+    const auto train = [&]<Device D>(auto &model, const std::vector<Tensor<double, D>> &parameters) {
+        Adam<double, D> adam(parameters);
+        for (int i = 0; i < 10; ++i) {
+            const auto loss = cross_entropy(model(x.to<D>()), labels.to<D>());
+            loss.zero_grad();
+            loss.backward();
+            adam.step(0.01);
+        }
+        model.eval();
+    };
+    train(cpu_model, cpu_parameters);
+    train(gpu_model, gpu_parameters);
+    for (size_t i = 0; i < cpu_parameters.size(); ++i) {
+        is_close(gpu_parameters[i].to<CPU>(), cpu_parameters[i]);
+    }
+    is_close(gpu_model(x.to<CUDA>()).to<CPU>(), cpu_model(x));
+}
+
+/**
  * @brief A kernel can't throw, so the next copy to the CPU does
  */
 void test_wrong_index() {
@@ -366,6 +404,7 @@ int main(int, char **argv) {
     test_indexing<double>();
     test_matmul<float>();
     test_matmul<double>();
+    test_layers();
     test_wrong_index();
     test_in_place();
     test_changed_values();

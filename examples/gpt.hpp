@@ -16,19 +16,19 @@
 /**
  * @brief Tokens first collect information from each other, then each one works on its own
  */
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct Block : Module {
-    LayerNorm<T> attention_norm;
-    CausalSelfAttention<T> attention;
-    LayerNorm<T> mlp_norm;
-    Linear<T> expand;
-    Linear<T> shrink;
+    LayerNorm<T, D> attention_norm;
+    CausalSelfAttention<T, D> attention;
+    LayerNorm<T, D> mlp_norm;
+    Linear<T, D> expand;
+    Linear<T, D> shrink;
 
     Block(const size_t channels, const size_t heads, std::mt19937 &gen)
         : attention_norm(channels), attention(channels, heads, gen), mlp_norm(channels),
           expand(channels, 4 * channels, gen), shrink(4 * channels, channels, gen) {}
 
-    Tensor<T> operator()(const Tensor<T> &x, const Tensor<T> &mask) const {
+    Tensor<T, D> operator()(const Tensor<T, D> &x, const Tensor<T, D> &mask) const {
         const auto h = x + attention(attention_norm(x), mask);
         return h + shrink(gelu(expand(mlp_norm(h))));
     }
@@ -46,19 +46,19 @@ struct GptConfig {
     size_t layers = 4;
 };
 
-template <std::floating_point T>
+template <std::floating_point T, Device D = Device::CPU>
 struct Gpt : Module {
     GptConfig config;
-    Embedding<T> token_embeddings;
-    Tensor<T> position_embeddings;
-    std::vector<Block<T>> blocks;
-    LayerNorm<T> norm;
-    Linear<T> head;
-    Tensor<T> mask;
+    Embedding<T, D> token_embeddings;
+    Tensor<T, D> position_embeddings;
+    std::vector<Block<T, D>> blocks;
+    LayerNorm<T, D> norm;
+    Linear<T, D> head;
+    Tensor<T, D> mask;
 
     Gpt(const GptConfig &config, std::mt19937 &gen)
         : config(config), token_embeddings(config.vocab_size, config.channels, gen, 0.02),
-          position_embeddings(Tensor<T>::randn({config.context_size, config.channels}, gen, 0.02)),
+          position_embeddings(Tensor<T, D>::randn({config.context_size, config.channels}, gen, 0.02)),
           blocks(make_blocks(config, gen)), norm(config.channels), head(config.channels, config.vocab_size, gen),
           mask({config.context_size, config.context_size}) {
         for (size_t i = 0; i < config.context_size; ++i) {
@@ -71,7 +71,7 @@ struct Gpt : Module {
      *
      * @param tokens (batch, tokens), with at most context_size tokens
      */
-    Tensor<T> operator()(const Tensor<size_t> &tokens) const {
+    Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const {
         const size_t n = tokens.extents(1);
         const auto n_mask = mask.slice({{0, n}, {0, n}});
 
@@ -88,7 +88,7 @@ struct Gpt : Module {
      * @param tokens (batch, tokens)
      * @param next_tokens The right answers, with the same extents
      */
-    Tensor<T> loss(const Tensor<size_t> &tokens, const Tensor<size_t> &next_tokens) const {
+    Tensor<T, D> loss(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &next_tokens) const {
         const auto logits = (*this)(tokens);
         return cross_entropy(logits.view({tokens.size(), config.vocab_size}), next_tokens.view({tokens.size()}));
     }
@@ -98,8 +98,8 @@ struct Gpt : Module {
     }
 
   private:
-    static std::vector<Block<T>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
-        std::vector<Block<T>> blocks;
+    static std::vector<Block<T, D>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
+        std::vector<Block<T, D>> blocks;
         for (size_t i = 0; i < config.layers; ++i) {
             blocks.emplace_back(config.channels, config.heads, gen);
         }

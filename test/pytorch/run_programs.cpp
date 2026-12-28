@@ -17,14 +17,7 @@
 #include <tuple>
 #include <vector>
 
-#include <lofi/tensor.hpp>
-
-#ifdef RUN_ON_GPU
-#include <lofi/cuda.hpp>
-constexpr Device device = Device::CUDA;
-#else
-constexpr Device device = Device::CPU;
-#endif
+#include <examples/device.hpp>
 
 using Floats = Tensor<double, device>;
 using Indexes = Tensor<size_t, device>;

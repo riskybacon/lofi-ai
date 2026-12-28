@@ -3,6 +3,8 @@
  *
  * Usage: names_gpt [number of steps] [seed]
  *
+ * names_gpt_on_gpu does the same on the GPU.
+ *
  * mlp sees the last 5 characters, but this model sees the whole name so far. Its loss is measured in
  * the same way, as the mean over all characters of the names, so the two can be compared.
  *
@@ -19,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include <examples/device.hpp>
 #include <examples/gpt.hpp>
 #include <examples/names.hpp>
 #include <lofi/optim.hpp>
@@ -34,9 +37,9 @@ constexpr float min_learning_rate = 1e-5;
  * They don't change the predictions before them, because the GPT only looks back.
  */
 struct Batch {
-    Tensor<size_t> tokens;      //< (names, length of the longest name + 1), beginning with the start token
-    Tensor<size_t> positions;   //< Where the real characters are, if the tokens are counted row by row
-    Tensor<size_t> next_tokens; //< The right prediction for each of these positions
+    Tensor<size_t, device> tokens;      //< (names, length of the longest name + 1), beginning with the start token
+    Tensor<size_t, device> positions;   //< Where the real characters are, if the tokens are counted row by row
+    Tensor<size_t, device> next_tokens; //< The right prediction for each of these positions
 };
 
 Batch make_batch(const std::span<const std::string> names) {
@@ -53,10 +56,11 @@ Batch make_batch(const std::span<const std::string> names) {
         }
     }
     const size_t n = positions.size();
-    return {tokens, Tensor<size_t>({n}, positions), Tensor<size_t>({n}, next_tokens)};
+    return {tokens.to<device>(), Tensor<size_t>({n}, positions).to<device>(),
+            Tensor<size_t>({n}, next_tokens).to<device>()};
 }
 
-Tensor<float> compute_loss(const Gpt<float> &model, const Batch &batch) {
+Tensor<float, device> compute_loss(const Gpt<float, device> &model, const Batch &batch) {
     const auto logits = model(batch.tokens).view({batch.tokens.size(), num_tokens});
     return cross_entropy(logits[batch.positions], batch.next_tokens);
 }
@@ -64,18 +68,18 @@ Tensor<float> compute_loss(const Gpt<float> &model, const Batch &batch) {
 /**
  * @brief The mean loss over all characters of the names
  */
-float evaluate(const Gpt<float> &model, const std::span<const std::string> names) {
+float evaluate(const Gpt<float, device> &model, const std::span<const std::string> names) {
     no_grad ng_;
     return compute_loss(model, make_batch(names)).item();
 }
 
-std::string write_name(const Gpt<float> &model, std::mt19937 &gen) {
+std::string write_name(const Gpt<float, device> &model, std::mt19937 &gen) {
     no_grad ng_;
     std::string name;
     std::vector<size_t> tokens = {encode('.')};
     while (tokens.size() <= model.config.context_size) {
-        const auto logits = model(Tensor<size_t>({1, tokens.size()}, tokens)).select(1, tokens.size() - 1);
-        const auto probabilities = logits.softmax(1);
+        const auto logits = model(Tensor<size_t>({1, tokens.size()}, tokens).to<device>()).select(1, tokens.size() - 1);
+        const auto probabilities = logits.softmax(1).to<Device::CPU>();
         std::discrete_distribution<size_t> dist(probabilities.begin(), probabilities.end());
         tokens.push_back(dist(gen));
         if (tokens.back() == encode('.')) {
@@ -91,10 +95,10 @@ void run(const size_t num_steps, const unsigned seed) {
     const auto names = split_names(gen);
     const size_t longest = std::ranges::max(read_names(), {}, &std::string::size).size();
 
-    const Gpt<float> model(
+    const Gpt<float, device> model(
         {.vocab_size = num_tokens, .context_size = longest + 1, .channels = 96, .heads = 4, .layers = 1}, gen);
     const auto parameters = model.parameters();
-    Adam<float> adam(parameters, {.beta2 = 0.99});
+    Adam<float, device> adam(parameters, {.beta2 = 0.99});
 
     size_t num_parameters = 0;
     for (const auto &parameter : parameters) {

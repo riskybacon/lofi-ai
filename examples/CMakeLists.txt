@@ -17,3 +17,13 @@ target_link_libraries(names_gpt PRIVATE ${OpenBLAS_LIBRARIES})
 add_executable(one_layer one_layer.cpp)
 target_include_directories(one_layer PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(one_layer PRIVATE ${OpenBLAS_LIBRARIES})
+
+# The same programs on the GPU
+if(TARGET lofi_cuda)
+    foreach(EXAMPLE gpt names_gpt)
+        add_executable(${EXAMPLE}_on_gpu ${EXAMPLE}.cpp)
+        target_include_directories(${EXAMPLE}_on_gpu PRIVATE ${INCLUDE_DIRS})
+        target_link_libraries(${EXAMPLE}_on_gpu PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+        target_compile_definitions(${EXAMPLE}_on_gpu PRIVATE RUN_ON_GPU)
+    endforeach()
+endif()

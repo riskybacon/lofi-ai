@@ -79,7 +79,11 @@ def main():
         loss.backward()
         optimizer.step()
 
-    result = subprocess.run([path], input="\n".join(program), capture_output=True, text=True, check=True)
+    result = subprocess.run([path], input="\n".join(program), capture_output=True, text=True)
+    if result.returncode == 77:
+        print("There is no GPU")
+        return 77
+    result.check_returncode()
     actual = torch.tensor([float(line) for line in result.stdout.split()])
     losses, actual_parameters = actual[:num_steps], actual[num_steps:]
     expected = torch.tensor(expected)

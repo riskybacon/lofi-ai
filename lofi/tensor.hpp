@@ -331,16 +331,23 @@ class Tensor {
 
     /**
      * @brief Random numbers with a normal distribution around 0
+     *
+     * They are drawn on the CPU, so the same seed gives the same numbers on every device.
      */
     static Tensor randn(const extent_type &extents, std::mt19937 &gen, const T &stddev = 1)
-        requires(std::floating_point<T> && D == Device::CPU)
+        requires std::floating_point<T>
     {
-        // The standard library only supports float and larger types. With 16 bits, it can return NaN.
-        using Drawn = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
-        const Tensor out = empty(extents);
-        std::normal_distribution<Drawn> dist(0, static_cast<Drawn>(stddev));
-        std::ranges::generate(out, [&]() { return static_cast<T>(dist(gen)); });
-        return out;
+        if constexpr (D != Device::CPU) {
+            no_grad ng_;
+            return Tensor<T>::randn(extents, gen, stddev).template to<D>();
+        } else {
+            // The standard library only supports float and larger types. With 16 bits, it can return NaN.
+            using Drawn = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
+            const Tensor out = empty(extents);
+            std::normal_distribution<Drawn> dist(0, static_cast<Drawn>(stddev));
+            std::ranges::generate(out, [&]() { return static_cast<T>(dist(gen)); });
+            return out;
+        }
     }
 
     /**
