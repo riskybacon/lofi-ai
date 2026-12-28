@@ -6,6 +6,7 @@
  */
 #include <bit>
 #include <cstddef>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -513,8 +514,8 @@ struct MatmulBuffers {
 template <MatmulTiles Sizes, bool Aligned, typename T, typename In>
 __device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const In *a, const In *b,
                             const typename Tiles<Sizes.block, Sizes.block>::Tile &out_tile,
-                            const Tiles<Sizes.block, 32> &a_tiles, const Tiles<32, Sizes.block> &b_tiles,
-                            const size_t row, const size_t column) {
+                            typename Tiles<Sizes.block, 32>::template Iterator<1> a_tile,
+                            typename Tiles<32, Sizes.block>::template Iterator<0> b_tile) {
     constexpr size_t size = TensorCore::size;
     constexpr size_t shared_size = MatmulBuffers<Sizes>::shared_size;
     constexpr unsigned num_warps = Sizes.threads / 32;
@@ -531,21 +532,23 @@ __device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const In *a, 
     TensorCore products[part_rows][part_columns];
     TileCopy<In, Sizes.block, shared_size, Sizes.threads, Aligned> next_a;
     TileCopy<In, shared_size, Sizes.block, Sizes.threads, Aligned> next_b;
-    const auto read = [&](const unsigned step) {
-        next_a.read(a, a_tiles[row, step]);
-        next_b.read(b, b_tiles[step, column]);
+    const auto read = [&]() {
+        next_a.read(a, *a_tile);
+        next_b.read(b, *b_tile);
     };
 
-    const unsigned num_steps = a_tiles.count(1);
-    if (num_steps > 0) {
-        read(0);
+    constexpr auto end = std::default_sentinel;
+    if (a_tile != end) {
+        read();
     }
-    for (unsigned step = 0; step < num_steps; ++step) {
+    while (a_tile != end) {
         next_a.write(buffers.a);
         next_b.write(buffers.b);
         __syncthreads();
-        if (step + 1 < num_steps) {
-            read(step + 1); // The elements arrive while the tensor cores work
+        ++a_tile;
+        ++b_tile;
+        if (a_tile != end) {
+            read(); // The elements arrive while the tensor cores work
         }
 #pragma unroll
         for (size_t inner = 0; inner < shared_size; inner += size) {
@@ -628,7 +631,7 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
 
     __shared__ MatmulBuffers<Sizes> buffers;
     matmul_tile<Sizes, Aligned>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
-                                a_tiles, b_tiles, row, column);
+                                a_tiles.template along<1>(row).begin(), b_tiles.template along<0>(column).begin());
 }
 
 // One input

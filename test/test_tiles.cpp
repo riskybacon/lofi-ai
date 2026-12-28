@@ -2,6 +2,8 @@
  * @brief Tests that tiles divide the elements of an array without missing or repeating one
  */
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <vector>
 
 #include <lofi/layout.hpp>
@@ -139,6 +141,70 @@ void test_tiles_of_tiles() {
     }
 }
 
+/**
+ * @brief An iterator has to give the same tiles as their indexes, and end after the last one
+ */
+template <size_t... Shape>
+void check_along(const Layout &layout) {
+    const auto tiles = Tiles<Shape...>::create(layout).value();
+    std::vector<std::pair<size_t, size_t>> positions; // All inside of the shape, also if the array has ended
+    const std::array shape{Shape...};
+    for (size_t i = 0; i < shape[0] * shape[1]; ++i) {
+        positions.emplace_back(i / shape[1], i % shape[1]);
+    }
+    const auto check = [&](const auto &range, const size_t count, const auto &expected) {
+        size_t i = 0;
+        for (const auto tile : range) {
+            const auto same = expected(i++);
+            is_equal(tile.extents(0), same.extents(0));
+            is_equal(tile.extents(1), same.extents(1));
+            for (const auto &[row, column] : positions) {
+                is_equal(tile.contains(row, column), same.contains(row, column));
+                if (same.contains(row, column)) {
+                    is_equal((tile[row, column]), (same[row, column]));
+                }
+            }
+        }
+        is_equal(i, count);
+    };
+    // Also a row and a column of tiles that don't exist, and are therefore empty
+    for (size_t row = 0; row <= tiles.count(0); ++row) {
+        check(tiles.template along<1>(row), tiles.count(1), [&](const size_t i) { return tiles[row, i]; });
+    }
+    for (size_t column = 0; column <= tiles.count(1); ++column) {
+        check(tiles.template along<0>(column), tiles.count(0), [&](const size_t i) { return tiles[i, column]; });
+    }
+}
+
+void test_along() {
+    const std::vector<Layout> layouts = {
+        create({9, 21}),
+        create({8, 24}), // Without smaller tiles at the end
+        create({21, 9}).transpose(0, 1).value(),
+        create({30, 40}).slice({{4, 13}, {7, 28}}).value(),
+        create({1, 1}),
+        create({0, 5}),
+        create({5, 0}),
+    };
+    for (const Layout &layout : layouts) {
+        check_along<4, 12>(layout);
+        check_along<1, 1>(layout);
+        check_along<64, 5>(layout);
+    }
+
+    // The middle axis of three
+    const auto tiles = Tiles<2, 3, 4>::create(create({5, 7, 9})).value();
+    size_t i = 0;
+    for (const auto tile : tiles.along<1>(size_t{2}, size_t{1})) {
+        const auto same = tiles[size_t{2}, i++, size_t{1}];
+        is_equal((tile[0u, 0u, 0u]), (same[0u, 0u, 0u]));
+        is_equal(tile.extents(0), size_t{1});
+        is_equal(tile.extents(1), same.extents(1));
+        is_equal(tile.extents(2), size_t{4});
+    }
+    is_equal(i, size_t{3});
+}
+
 void test_buffer() {
     TileBuffer<float, 3, 4, 2> buffer;
     is_equal(buffer.stride, 6);
@@ -229,6 +295,7 @@ void test_is_compact() {
 
 int main(int, char **argv) {
     test_tiles_of_tiles();
+    test_along();
     test_buffer();
     test_view();
     test_picture();

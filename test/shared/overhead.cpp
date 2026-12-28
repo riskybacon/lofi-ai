@@ -103,4 +103,29 @@ __global__ void matmul_by_hand(float *c_data, const float *a_data, const float *
         c_data[c.offset + row * c.row_stride + column * c.column_stride] = sum;
     }
 }
+
+// Each block goes through a row of tiles, and each thread adds up its element of all of them
+
+__global__ void sum_along_with_tiles(float *sums, const float *data, const Tiles<SIZE, SIZE> tiles) {
+    float sum = 0;
+    for (const auto tile : tiles.along<1>(blockIdx.x)) {
+        if (tile.contains(threadIdx.y, threadIdx.x)) {
+            sum += data[tile[threadIdx.y, threadIdx.x]];
+        }
+    }
+    sums[(blockIdx.x * SIZE + threadIdx.y) * SIZE + threadIdx.x] = sum;
+}
+
+__global__ void sum_along_by_hand(float *sums, const float *data, const Array x) {
+    const size_t row = size_t{blockIdx.x} * SIZE + threadIdx.y;
+    float sum = 0;
+    data += x.offset + row * x.row_stride + threadIdx.x * x.column_stride;
+    for (size_t left = x.columns; left > 0; left -= left < SIZE ? left : SIZE) {
+        if (row < x.rows && threadIdx.x < left) {
+            sum += *data;
+        }
+        data += SIZE * x.column_stride;
+    }
+    sums[(blockIdx.x * SIZE + threadIdx.y) * SIZE + threadIdx.x] = sum;
+}
 }

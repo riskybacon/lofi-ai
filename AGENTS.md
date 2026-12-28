@@ -197,6 +197,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   to 2 times faster. If a kernel is slow, look at the generated code with `cuobjdump -sass`.
 - Registers decide how many threads a matmul with tensor cores should have: every GPU so far has 65,536 of them per
   core. A block with 128 threads that fill them was up to 1.5 times faster for large matrices than one with 512.
+- Go through tiles with `tiles.along<1>(row)`, and not with an index. An index calculates each address again with 64-bit
+  multiplications, and the iterator only adds.
 - Don't take loaded numbers apart before they are needed, because that also waits for them. Count the instructions of
   the main loop: calculating addresses and masks took longer than the tensor cores.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of

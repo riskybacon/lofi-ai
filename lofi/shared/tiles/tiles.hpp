@@ -14,6 +14,7 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <iterator>
 #include <type_traits>
 #include <utility>
 
@@ -69,6 +70,14 @@ class View {
             out.offset_ += static_cast<ssize_t>(start[axis]) * strides_[axis];
         }
         return out;
+    }
+
+    /**
+     * @brief Remove the first elements along an axis, or all of them if there are fewer
+     */
+    constexpr void remove_first(const size_t axis, const size_t count) {
+        extents_[axis] -= std::min(count, extents_[axis]);
+        offset_ += static_cast<ssize_t>(count) * strides_[axis];
     }
 
     /**
@@ -222,6 +231,67 @@ class Tiles {
     constexpr Tile operator[](const Index... index) const {
         return Tile(view_, {static_cast<size_t>(index) * Shape...});
     }
+
+    /**
+     * @brief Goes from one tile to the next one along an axis. It ends after the last tile, so it never leaves the
+     * array.
+     *
+     * tiles[row, column] calculates where a tile starts and how much of the array is left. This only adds the distance
+     * between two tiles, and subtracts the size of a tile from what is left.
+     *
+     * @tparam Axis Not an argument, because the compiler needs it to keep the numbers in registers
+     */
+    template <size_t Axis>
+        requires(Axis < Rank)
+    class Iterator {
+        View<Rank> rest_; //< Starts with the current tile
+
+      public:
+        using value_type = Tile;
+        using difference_type = std::ptrdiff_t;
+
+        constexpr Iterator() = default;
+        constexpr explicit Iterator(const View<Rank> &rest) : rest_(rest) {}
+
+        constexpr Tile operator*() const { return Tile(rest_, {}); }
+
+        constexpr Iterator &operator++() {
+            rest_.remove_first(Axis, shape(Axis));
+            return *this;
+        }
+        constexpr Iterator operator++(int) {
+            const Iterator old = *this;
+            ++*this;
+            return old;
+        }
+
+        constexpr bool operator==(std::default_sentinel_t) const { return rest_.extents(Axis) == 0; }
+    };
+
+    template <size_t Axis>
+    struct Range {
+        Iterator<Axis> first;
+
+        constexpr Iterator<Axis> begin() const { return first; }
+        constexpr std::default_sentinel_t end() const { return {}; }
+    };
+
+    /**
+     * @brief The tiles along an axis, one after the other
+     *
+     *     for (const auto tile : tiles.along<1>(row)) // tiles[row, 0], tiles[row, 1] and so on
+     *
+     * @param index The index of the tiles along each of the other axes. If there are no such tiles, all are empty.
+     */
+    template <size_t Axis, std::unsigned_integral... Index>
+        requires(Axis < Rank && sizeof...(Index) + 1 == Rank)
+    constexpr Range<Axis> along(const Index... index) const {
+        const std::array<size_t, Rank> others{static_cast<size_t>(index)...};
+        return [&]<size_t... I>(std::index_sequence<I...>) {
+            return Range<Axis>{Iterator<Axis>(view_.part({(I == Axis ? 0 : others[I - (I > Axis)] * shape(I))...},
+                                                         {(I == Axis ? view_.extents(I) : shape(I))...}))};
+        }(std::make_index_sequence<Rank>{});
+    }
 };
 
 /**
@@ -249,5 +319,6 @@ struct TileBuffer {
 
 // So that they can be parameters of a kernel
 static_assert(std::is_trivially_copyable_v<View<2>> && std::is_trivially_copyable_v<Tiles<2, 4>>);
+static_assert(std::input_iterator<Tiles<2, 4>::Iterator<1>>);
 
 } // namespace lofi
