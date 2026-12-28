@@ -131,7 +131,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 31> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 33> kernel_operations = {"accumulate",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -161,7 +161,9 @@ inline constexpr std::array<std::string_view, 31> kernel_operations = {"accumula
                                                                        "standardize",
                                                                        "standardize_gradient",
                                                                        "adam_step",
-                                                                       "matmul_bf16"};
+                                                                       "matmul_bf16",
+                                                                       "aligned_matmul_bf16",
+                                                                       "large_matmul_bf16"};
 
 using kernel_types = std::tuple<float, double>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
@@ -209,20 +211,27 @@ inline cudaKernel_t get_kernel(const size_t i) {
 }
 
 /**
- * @brief Start a kernel with one thread for each element, or a few more to fill the last block
+ * @brief Start a kernel
  *
  * @param args Must have exactly the types of the parameters in kernels.cu, because CUDA doesn't check them
  */
 template <typename... Args>
-void launch(const size_t kernel, const size_t num_elements, Args... args) {
-    constexpr size_t threads = lofi::THREADS_PER_BLOCK;
-    const size_t blocks = (num_elements + threads - 1) / threads;
+void launch_blocks(const size_t kernel, const size_t blocks, const unsigned threads, Args... args) {
     if (blocks > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument(std::format("{} elements are too many for a kernel", num_elements));
+        throw std::invalid_argument(std::format("{} blocks of threads are too many for a kernel", blocks));
     }
     std::array<void *, sizeof...(Args)> pointers = {&args...};
     check_cuda(cudaLaunchKernel(static_cast<const void *>(get_kernel(kernel)), dim3(static_cast<unsigned>(blocks)),
                                 dim3(threads), pointers.data(), 0, cuda_stream()));
+}
+
+/**
+ * @brief Start a kernel with one thread for each element, or a few more to fill the last block
+ */
+template <typename... Args>
+void launch(const size_t kernel, const size_t num_elements, const Args... args) {
+    constexpr size_t threads = lofi::THREADS_PER_BLOCK;
+    launch_blocks(kernel, (num_elements + threads - 1) / threads, threads, args...);
 }
 
 /**
@@ -480,14 +489,26 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device:
         return;
     }
     const extent_type batch = batch_extents(extents);
-    const auto count = [](const size_t extent) { return (extent + lofi::MATMUL_TILE - 1) / lofi::MATMUL_TILE; };
-    const size_t num_blocks =
-        num_elements(batch) * count(extents[extents.size() - 2]) * count(extents[extents.size() - 1]);
+    const auto num_blocks = [&](const lofi::MatmulTiles &tiles) {
+        const auto count = [&](const size_t extent) { return (extent + tiles.block - 1) / tiles.block; };
+        return num_elements(batch) * count(extents[extents.size() - 2]) * count(extents[extents.size() - 1]);
+    };
     const auto as_input = [&](const auto &x) {
         return matrix_view(Elements<const T, Device::CUDA>{x.data, x.layout}, batch);
     };
-    launch(find_kernel<T>("matmul_bf16"), num_blocks * lofi::THREADS_PER_BLOCK, matrix_view(out, batch), as_input(a),
-           as_input(b));
+    const auto a_view = as_input(a);
+    const auto b_view = as_input(b);
+    const bool aligned = a_view.has_aligned_rows() && b_view.has_aligned_rows();
+    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles) {
+        launch_blocks(kernel, num_blocks(tiles), tiles.threads, matrix_view(out, batch), a_view, b_view);
+    };
+    if (!aligned) {
+        start(find_kernel<T>("matmul_bf16"), lofi::SMALL_MATMUL_TILES);
+    } else if (num_blocks(lofi::LARGE_MATMUL_TILES) < lofi::MIN_LARGE_MATMUL_BLOCKS) {
+        start(find_kernel<T>("aligned_matmul_bf16"), lofi::SMALL_MATMUL_TILES);
+    } else {
+        start(find_kernel<T>("large_matmul_bf16"), lofi::LARGE_MATMUL_TILES);
+    }
 }
 
 /**

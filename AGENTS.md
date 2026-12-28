@@ -190,7 +190,10 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Rows in shared memory must not be a multiple of 128 bytes apart if tensor cores load them, because they then
   start in the same bank. Give the `TileBuffer` a padding. This made the loads 7 times faster.
 - Read neighbors in GPU memory with one instruction, like `float4`, if their address allows it. This was up to 4
-  times faster, see `copy_tile()` in `lofi/cuda/kernels.cu`.
+  times faster.
+- Start all loads from GPU memory before using the first result, because a thread waits at the first use. Reading
+  the next tile while the tensor cores work on this one, see `TileCopy` in `lofi/cuda/kernels.cu`, made a matmul up
+  to 2 times faster. If a kernel is slow, look at the generated code with `cuobjdump -sass`.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
   `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
   separate gradients.
@@ -220,8 +223,8 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Kernels for indexing, `max` and `sum`
 - [x] `matmul` on the GPU with cuBLAS
 - [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` rounds `float` to BF16 while it copies tiles to
-      shared memory. For the sizes of the GPT, it takes 0.3 to 0.7 of the time of cuBLAS with `float`, except for the
-      second layer of the MLP with one token, where it is slower. No operation of `Tensor` uses it yet.
+      shared memory. For the sizes of the GPT, it takes 0.2 to 0.9 of the time of cuBLAS with `float`, and 0.7 to 1.4
+      of cuBLAS with BF16. For large matrices, cuBLAS with BF16 is 3 times faster. No operation of `Tensor` uses it yet.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

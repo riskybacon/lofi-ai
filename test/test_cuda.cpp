@@ -329,6 +329,7 @@ void test_tensor_cores() {
         }
     }
     check(integers({40, 70}), integers({90, 40}), transposed, transposed);
+    check(integers({1000, 100}), integers({100, 1028}), same, same); // With large tiles
 
     // Rows and columns with gaps, and an address that isn't a multiple of 16 bytes
     const auto odd_rows = [](const auto &x) { return x.slice({{3, 70}, {1, 65}}); };

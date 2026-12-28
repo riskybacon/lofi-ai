@@ -9,14 +9,14 @@
 #include <type_traits>
 #include <utility>
 
-#include <mma.h>
+#include <cuda_bf16.h>
 
 #include <lofi/shared/functions.hpp>
 #include <lofi/shared/row_functions.hpp>
 #include <lofi/shared/tensor_view.hpp>
 
 using lofi::IndexError;
-using lofi::MATMUL_TILE;
+using lofi::MatmulTiles;
 using lofi::MatrixView;
 using lofi::MAX_RANK;
 using lofi::TensorRows;
@@ -308,43 +308,264 @@ __device__ void fill(const TensorView<T> &y, const T value) {
 }
 
 /**
- * @brief Copy a tile to shared memory, and convert it to the element type of the buffer. Elements outside of the array
- *        become 0. Every thread of the block has to call this, and then __syncthreads().
+ * @brief The elements of a tile that one thread copies from GPU memory to shared memory: 4 neighbors in some rows
+ *
+ * Reading and writing are separate, so that a thread can start to read everything that it needs, and does something
+ * else until the elements arrive. This made a matmul 2 times faster than reading one row after the other.
+ *
+ * @tparam Threads The number of threads in the block. Together, they copy the whole tile.
+ * @tparam Aligned The result of MatrixView::has_aligned_rows(). Reading is then up to 4 times faster.
  */
-template <typename Out, size_t Rows, size_t Columns, size_t Padding, typename T, typename Tile>
-__device__ void copy_tile(TileBuffer<Out, Rows, Columns, Padding> &out, const T *data, const Tile &tile) {
-    // Each thread copies 4 neighbors of some rows. It is up to 4 times faster to read them with one instruction. That
-    // only works if they are next to each other, and if the address is a multiple of their size.
-    constexpr unsigned size = 4;
-    constexpr unsigned per_row = Columns / size;
-    static_assert(Columns % size == 0 && THREADS_PER_BLOCK % per_row == 0);
-    const unsigned column = threadIdx.x % per_row * size;
-    const T *const first = data + static_cast<ssize_t>(tile[0u, column]);
-    const ssize_t next_row = tile.strides(0);
-    const ssize_t next_column = tile.strides(1);
-    const size_t num_rows = tile.extents(0);
-    const size_t num_columns = tile.extents(1);
+template <typename T, size_t Rows, size_t Columns, unsigned Threads, bool Aligned>
+class TileCopy {
+    static constexpr unsigned per_row = Columns / 4; //< Threads
+    static constexpr unsigned rows_per_thread = Rows * per_row / Threads;
+    static_assert(Columns % 4 == 0 && Threads % per_row == 0 && rows_per_thread > 0);
 
-    if constexpr (std::is_same_v<T, float>) {
-        if (next_column == 1 && column + size <= num_columns && next_row % size == 0 &&
-            reinterpret_cast<size_t>(first) % sizeof(float4) == 0) {
+    // All loops over these are unrolled, so they are in registers
+    T elements_[rows_per_thread][4];
+    unsigned num_columns_; //< Of the tile. Smaller at the end of the array.
+
+    static __device__ unsigned column() { return threadIdx.x % per_row * 4; }
+    static __device__ unsigned row(const unsigned i) { return threadIdx.x / per_row + i * (Threads / per_row); }
+
+  public:
+    /**
+     * @brief Start to read. Elements outside of the array become 0.
+     */
+    template <typename Tile>
+    __device__ void read(const T *data, const Tile &tile) {
+        const T *const first = data + static_cast<ssize_t>(tile[0u, column()]);
+        const ssize_t next_row = tile.strides(0);
+        const ssize_t next_column = tile.strides(1);
+        num_columns_ = tile.extents(1);
+        const unsigned num_rows = column() < num_columns_ ? tile.extents(0) : 0;
 #pragma unroll
-            for (unsigned row = threadIdx.x / per_row; row < Rows; row += THREADS_PER_BLOCK / per_row) {
-                const float4 x = row < num_rows ? *reinterpret_cast<const float4 *>(first + row * next_row) : float4{};
-                out[row, column] = Out(x.x);
-                out[row, column + 1] = Out(x.y);
-                out[row, column + 2] = Out(x.z);
-                out[row, column + 3] = Out(x.w);
+        for (unsigned i = 0; i < rows_per_thread; ++i) {
+            auto &x = elements_[i];
+            if constexpr (Aligned) {
+                // This can read a few elements after the end of a row, but only from the same 16 bytes as its last one.
+                // Such memory always exists, and write() doesn't use them.
+                x[0] = x[1] = x[2] = x[3] = 0;
+                if (row(i) < num_rows) {
+                    const T *const from = first + row(i) * next_row;
+                    if constexpr (std::is_same_v<T, float>) {
+                        const float4 all = *reinterpret_cast<const float4 *>(from);
+                        x[0] = all.x;
+                        x[1] = all.y;
+                        x[2] = all.z;
+                        x[3] = all.w;
+                    } else {
+                        const double2 left = reinterpret_cast<const double2 *>(from)[0];
+                        const double2 right = reinterpret_cast<const double2 *>(from)[1];
+                        x[0] = left.x;
+                        x[1] = left.y;
+                        x[2] = right.x;
+                        x[3] = right.y;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const bool exists = row(i) < num_rows && column() + j < num_columns_;
+                    x[j] = exists ? first[row(i) * next_row + j * next_column] : T(0);
+                }
             }
-            return;
         }
     }
+
+    /**
+     * @brief Wait for the elements, and write them with the element type of the buffer
+     */
+    template <typename Out, size_t Padding>
+    __device__ void write(TileBuffer<Out, Rows, Columns, Padding> &out) const {
 #pragma unroll
-    for (unsigned row = threadIdx.x / per_row; row < Rows; row += THREADS_PER_BLOCK / per_row) {
+        for (unsigned i = 0; i < rows_per_thread; ++i) {
 #pragma unroll
-        for (unsigned i = 0; i < size; ++i) {
-            const bool exists = row < num_rows && column + i < num_columns;
-            out[row, column + i] = exists ? Out(first[row * next_row + i * next_column]) : Out(0.0f);
+            for (unsigned j = 0; j < 4; ++j) {
+                out[row(i), column() + j] = Out(column() + j < num_columns_ ? elements_[i][j] : T(0));
+            }
+        }
+    }
+};
+
+/**
+ * @brief Products of matrices with 16 x 16 elements, which the 32 threads of a warp compute together
+ *
+ * The names of the instructions and which thread has which element are from the PTX reference of NVIDIA:
+ * https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions
+ * wmma in mma.h is simpler, but doesn't always use ldmatrix, which made this up to 2 times slower.
+ *
+ * Each thread has two neighbors in rows that are 8 apart. In all of these, lane is the number of the thread in its
+ * warp.
+ */
+struct TensorCore {
+    static constexpr size_t size = 16;
+
+    /**
+     * @brief The elements of one matrix that a thread has, always two in each number
+     */
+    struct Input {
+        unsigned x[4];
+    };
+
+    float sums[2][4] = {}; //< For columns 0 to 7, and 8 to 15
+
+    /**
+     * @brief Read a matrix from shared memory
+     *
+     * @tparam Transposed False for the first matrix of a product, and true for the second one
+     * @param first The first element. The address, and the distance between rows, must be a multiple of 16 bytes.
+     */
+    template <bool Transposed>
+    static __device__ Input load(const __nv_bfloat16 *first, const size_t stride) {
+        // One instruction reads four matrices with 8 x 8 elements, and each thread gives it the address of one row
+        const unsigned lane = threadIdx.x % 32;
+        const unsigned matrix = lane / 8;
+        const unsigned row = lane % 8 + matrix % 2 * 8;
+        const unsigned column = matrix / 2 * 8;
+        const auto address = static_cast<unsigned>(__cvta_generic_to_shared(first + row * stride + column));
+        Input out;
+        if constexpr (Transposed) {
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(out.x[0]), "=r"(out.x[1]), "=r"(out.x[2]), "=r"(out.x[3])
+                         : "r"(address));
+        } else {
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(out.x[0]), "=r"(out.x[1]), "=r"(out.x[2]), "=r"(out.x[3])
+                         : "r"(address));
+        }
+        return out;
+    }
+
+    /**
+     * @brief sums += a @ b
+     */
+    __device__ void add_product(const Input &a, const Input &b) {
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            auto &sum = sums[half];
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                         : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                         : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[half * 2]),
+                           "r"(b.x[half * 2 + 1]));
+        }
+    }
+
+    /**
+     * @brief Write the sums of this thread. The other threads of the warp write the rest.
+     */
+    __device__ void store(TileBuffer<float, size, size> &out) const {
+        const unsigned lane = threadIdx.x % 32;
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                out[lane / 4 + i / 2 * 8, lane % 4 * 2 + i % 2 + half * 8] = sums[half][i];
+            }
+        }
+    }
+};
+
+/**
+ * @brief The shared memory of a block, see matmul()
+ */
+template <MatmulTiles Sizes>
+struct MatmulBuffers {
+    static constexpr size_t shared_size = 32; // How many columns of a and rows of b it contains
+    static constexpr size_t padding = 8;      // See TileBuffer
+
+    TileBuffer<__nv_bfloat16, Sizes.block, shared_size, padding> a;
+    TileBuffer<__nv_bfloat16, shared_size, Sizes.block, padding> b;
+    TileBuffer<float, 16, 16> out[Sizes.threads / 32]; // One for each warp
+};
+
+/**
+ * @brief The tile of one block, see matmul()
+ */
+template <MatmulTiles Sizes, bool Aligned, typename T>
+__device__ void matmul_tile(MatmulBuffers<Sizes> &buffers, T *out, const T *a, const T *b,
+                            const typename Tiles<Sizes.block, Sizes.block>::Tile &out_tile,
+                            const Tiles<Sizes.block, 32> &a_tiles, const Tiles<32, Sizes.block> &b_tiles,
+                            const size_t row, const size_t column) {
+    constexpr size_t size = TensorCore::size;
+    constexpr size_t shared_size = MatmulBuffers<Sizes>::shared_size;
+    constexpr unsigned num_warps = Sizes.threads / 32;
+    constexpr unsigned warps_per_row = Sizes.block / Sizes.warp_columns;
+    constexpr unsigned part_rows = Sizes.warp_rows / size;
+    constexpr unsigned part_columns = Sizes.warp_columns / size;
+    static_assert(num_warps * Sizes.warp_rows * Sizes.warp_columns == Sizes.block * Sizes.block);
+
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned warp_row = warp / warps_per_row;
+    const unsigned warp_column = warp % warps_per_row;
+
+    // All loops over i and j are unrolled, so these arrays are in registers
+    TensorCore products[part_rows][part_columns];
+    TileCopy<T, Sizes.block, shared_size, Sizes.threads, Aligned> next_a;
+    TileCopy<T, shared_size, Sizes.block, Sizes.threads, Aligned> next_b;
+    const auto read = [&](const unsigned step) {
+        next_a.read(a, a_tiles[row, step]);
+        next_b.read(b, b_tiles[step, column]);
+    };
+
+    const unsigned num_steps = a_tiles.count(1);
+    if (num_steps > 0) {
+        read(0);
+    }
+    for (unsigned step = 0; step < num_steps; ++step) {
+        next_a.write(buffers.a);
+        next_b.write(buffers.b);
+        __syncthreads();
+        if (step + 1 < num_steps) {
+            read(step + 1); // The elements arrive while the tensor cores work
+        }
+#pragma unroll
+        for (size_t inner = 0; inner < shared_size; inner += size) {
+            TensorCore::Input a_parts[part_rows];
+            TensorCore::Input b_parts[part_columns];
+#pragma unroll
+            for (unsigned i = 0; i < part_rows; ++i) {
+                a_parts[i] =
+                    TensorCore::load<false>(&buffers.a[warp_row * Sizes.warp_rows + i * size, inner], buffers.a.stride);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < part_columns; ++j) {
+                b_parts[j] = TensorCore::load<true>(&buffers.b[inner, warp_column * Sizes.warp_columns + j * size],
+                                                    buffers.b.stride);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < part_rows; ++i) {
+#pragma unroll
+                for (unsigned j = 0; j < part_columns; ++j) {
+                    products[i][j].add_product(a_parts[i], b_parts[j]);
+                }
+            }
+        }
+        __syncthreads(); // Before the next step changes the buffers
+    }
+
+    // Through shared memory, so that a warp writes whole rows to GPU memory. That is faster.
+    const auto parts = out_tile.template divide<Sizes.warp_rows, Sizes.warp_columns>()[warp_row, warp_column]
+                           .template divide<size, size>();
+    auto &buffer = buffers.out[warp];
+#pragma unroll
+    for (unsigned i = 0; i < part_rows; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < part_columns; ++j) {
+            const auto part = parts[i, j];
+            products[i][j].store(buffer);
+            __syncwarp();
+#pragma unroll
+            for (unsigned element = threadIdx.x % 32; element < size * size; element += 32) {
+                const unsigned part_row = element / size;
+                const unsigned part_column = element % size;
+                if (part.contains(part_row, part_column)) {
+                    out[part[part_row, part_column]] = buffer[part_row, part_column];
+                }
+            }
+            __syncwarp();
         }
     }
 }
@@ -353,31 +574,18 @@ __device__ void copy_tile(TileBuffer<Out, Rows, Columns, Padding> &out, const T 
  * @brief out = a @ b, computed by the tensor cores with 16-bit floats, and added up with 32 bits
  *
  * Tensor cores multiply matrices with 16 x 16 elements. The threads of a warp do this together. The work is divided
- * into tiles, and each smaller tile is in faster memory:
+ * into tiles, and each smaller tile is in faster memory. With SMALL_MATMUL_TILES:
  *
  *     tile of a block: 64 x 64 results. Its inputs are copied to shared memory, 32 columns of a and 32 rows of b at
  * once. tile of a warp:  32 x 16 results, which it adds up in registers tensor cores:    16 x 16 results
- *
- * @tparam Core The element type for the tensor cores
  */
-template <typename Core, typename T>
+template <MatmulTiles Sizes, bool Aligned, typename T>
 __device__ void matmul(const MatrixView<T> &out, const MatrixView<const T> &a, const MatrixView<const T> &b) {
-    namespace wmma = nvcuda::wmma;
-    constexpr size_t size = 16;                   // Of the matrices that tensor cores multiply
-    constexpr size_t shared_size = 32;            // How many columns of a and rows of b are in shared memory
-    constexpr size_t padding = 16 / sizeof(Core); // See TileBuffer
-    constexpr unsigned warp_rows = 32;
-    constexpr unsigned warps_per_row = MATMUL_TILE / size;
-    static_assert(THREADS_PER_BLOCK / 32 == MATMUL_TILE / warp_rows * warps_per_row);
-
-    __shared__ TileBuffer<Core, MATMUL_TILE, shared_size, padding> a_buffer;
-    __shared__ TileBuffer<Core, shared_size, MATMUL_TILE, padding> b_buffer;
-    __shared__ TileBuffer<float, size, size> out_buffers[THREADS_PER_BLOCK / 32]; // One for each warp
+    const Tiles<Sizes.block, Sizes.block> out_tiles(out.matrix);
+    const Tiles<Sizes.block, 32> a_tiles(a.matrix);
+    const Tiles<32, Sizes.block> b_tiles(b.matrix);
 
     // Which tile of which matrix this block computes
-    const Tiles<MATMUL_TILE, MATMUL_TILE> out_tiles(out.matrix);
-    const Tiles<MATMUL_TILE, shared_size> a_tiles(a.matrix);
-    const Tiles<shared_size, MATMUL_TILE> b_tiles(b.matrix);
     unsigned block = blockIdx.x;
     const auto next = [&block](const size_t extent) {
         const unsigned position = block % static_cast<unsigned>(extent);
@@ -389,57 +597,10 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const T> &a, c
     const unsigned k = next(out.batch.extents(2));
     const unsigned j = next(out.batch.extents(1));
     const unsigned i = block;
-    T *const out_data = out.first(i, j, k);
-    const T *const a_data = a.first(i, j, k);
-    const T *const b_data = b.first(i, j, k);
 
-    // Which part of it this warp computes
-    const unsigned warp = threadIdx.x / 32;
-    const unsigned warp_row = warp / warps_per_row;
-    const unsigned warp_column = warp % warps_per_row;
-    wmma::fragment<wmma::accumulator, size, size, size, float> top;
-    wmma::fragment<wmma::accumulator, size, size, size, float> bottom;
-    wmma::fill_fragment(top, 0.0f);
-    wmma::fill_fragment(bottom, 0.0f);
-
-    const unsigned num_steps = a_tiles.count(1);
-    for (unsigned step = 0; step < num_steps; ++step) {
-        copy_tile(a_buffer, a_data, a_tiles[row, step]);
-        copy_tile(b_buffer, b_data, b_tiles[step, column]);
-        __syncthreads();
-#pragma unroll
-        for (size_t inner = 0; inner < shared_size; inner += size) {
-            wmma::fragment<wmma::matrix_a, size, size, size, Core, wmma::row_major> a_top;
-            wmma::fragment<wmma::matrix_a, size, size, size, Core, wmma::row_major> a_bottom;
-            wmma::fragment<wmma::matrix_b, size, size, size, Core, wmma::row_major> b_part;
-            wmma::load_matrix_sync(a_top, &a_buffer[warp_row * warp_rows, inner], a_buffer.stride);
-            wmma::load_matrix_sync(a_bottom, &a_buffer[warp_row * warp_rows + size, inner], a_buffer.stride);
-            wmma::load_matrix_sync(b_part, &b_buffer[inner, warp_column * size], b_buffer.stride);
-            wmma::mma_sync(top, a_top, b_part, top);
-            wmma::mma_sync(bottom, a_bottom, b_part, bottom);
-        }
-        __syncthreads(); // Before the next step changes the buffers
-    }
-
-    // CUDA doesn't say which thread has which result, so they go through shared memory
-    const auto parts =
-        out_tiles[row, column].template divide<warp_rows, size>()[warp_row, warp_column].template divide<size, size>();
-    auto &buffer = out_buffers[warp];
-    const auto write = [&](const auto &results, const auto &part) {
-        wmma::store_matrix_sync(buffer.data, results, buffer.stride, wmma::mem_row_major);
-        __syncwarp();
-#pragma unroll
-        for (unsigned i = threadIdx.x % 32; i < size * size; i += 32) {
-            const unsigned row = i / size;
-            const unsigned column = i % size;
-            if (part.contains(row, column)) {
-                out_data[part[row, column]] = buffer[row, column];
-            }
-        }
-        __syncwarp();
-    };
-    write(top, parts[0u, 0u]);
-    write(bottom, parts[1u, 0u]);
+    __shared__ MatmulBuffers<Sizes> buffers;
+    matmul_tile<Sizes, Aligned>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
+                                a_tiles, b_tiles, row, column);
 }
 
 // One input
@@ -491,7 +652,13 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const T> &a, c
         update(func, parameter, mean, square, grad);                                                                   \
     }                                                                                                                  \
     __global__ void matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {                 \
-        matmul<__nv_bfloat16>(out, a, b);                                                                              \
+        matmul<lofi::SMALL_MATMUL_TILES, false>(out, a, b);                                                            \
+    }                                                                                                                  \
+    __global__ void aligned_matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {         \
+        matmul<lofi::SMALL_MATMUL_TILES, true>(out, a, b);                                                             \
+    }                                                                                                                  \
+    __global__ void large_matmul_bf16_##T(MatrixView<T> out, MatrixView<const T> a, MatrixView<const T> b) {           \
+        matmul<lofi::LARGE_MATMUL_TILES, true>(out, a, b);                                                             \
     }                                                                                                                  \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     KERNEL_1(copy, T, lofi::Copy)                                                                                      \
