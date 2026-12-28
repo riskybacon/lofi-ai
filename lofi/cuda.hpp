@@ -150,13 +150,13 @@ inline cudaKernel_t get_kernel(const size_t i) {
 }
 
 /**
- * @brief Start a kernel with one thread for each element
+ * @brief Start a kernel with one thread for each element, or a few more to fill the last block
  *
  * @param args Must have exactly the types of the parameters in kernels.cu, because CUDA doesn't check them
  */
 template <typename... Args>
 void launch(const size_t kernel, const size_t num_elements, Args... args) {
-    constexpr size_t threads = 256;
+    constexpr size_t threads = lofi::THREADS_PER_BLOCK;
     const size_t blocks = (num_elements + threads - 1) / threads;
     if (blocks > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument(std::format("{} elements are too many for a kernel", num_elements));
@@ -227,6 +227,11 @@ void update_elements(const Func func, const Elements<T, Device::CUDA> &x, const 
 }
 
 /**
+ * @brief How many threads should share a sum over elements with this stride, see Team in kernels.cu
+ */
+inline unsigned team_size(const ssize_t stride) { return stride == 1 ? 32 : 8; }
+
+/**
  * @brief The sums along an axis, in new memory. The result has one element along this axis.
  *
  * One thread adds up at most max_terms elements. If there are more, the sums are added up again. The order is
@@ -237,24 +242,27 @@ template <typename T>
 std::pair<std::shared_ptr<T[]>, Layout> sum_along(const Elements<const T, Device::CUDA> &x, const size_t axis) {
     constexpr size_t max_terms = 128;
     const size_t n = x.layout.extents(axis);
-    const size_t num_parts = (n + max_terms - 1) / max_terms;
+    const ssize_t stride = x.layout.strides(axis);
+    const unsigned team = team_size(stride);
+    const size_t part_size = team * max_terms;
+    const size_t num_parts = (n + part_size - 1) / part_size;
 
     extent_type extents = x.layout.extents();
     extents[axis] = num_parts;
     const Layout sums = or_throw(Layout::create(extents));
     const auto out = Memory<Device::CUDA>::allocate<T>(sums.size());
 
-    Dims<Range> firsts;
+    stride_type to_next_part = x.layout.strides();
+    to_next_part[axis] *= static_cast<ssize_t>(part_size);
     stride_type count;
     for (size_t i = 0; i < extents.size(); ++i) {
-        firsts.push_back({0, extents[i]});
         count.push_back(i == axis ? 1 : 0);
     }
-    const auto [out_view, x_view, part_view] =
-        kernel_views(Elements<T, Device::CUDA>{out.get(), sums},
-                     Elements<const T, Device::CUDA>{x.data, or_throw(x.layout.slice(firsts))},
-                     Elements<const T, Device::CUDA>{nullptr, or_throw(Layout::create(extents, count, 0))});
-    launch(find_kernel<T>("sum"), sums.size(), out_view, x_view, part_view, num_parts, n, x.layout.strides(axis));
+    const auto [out_view, x_view, part_view] = kernel_views(
+        Elements<T, Device::CUDA>{out.get(), sums},
+        Elements<const T, Device::CUDA>{x.data, or_throw(Layout::create(extents, to_next_part, x.layout.offset()))},
+        Elements<const T, Device::CUDA>{nullptr, or_throw(Layout::create(extents, count, 0))});
+    launch(find_kernel<T>("sum"), sums.size() * team, out_view, x_view, part_view, part_size, n, stride, team);
     return num_parts == 1 ? std::pair{out, sums} : sum_along<T>({out.get(), sums}, axis);
 }
 
@@ -343,8 +351,9 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
     }
     const Layout firsts = or_throw(x.layout.select(axis, 0, KeepDim::True));
     const auto [out_view, x_view] = kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts});
-    launch(find_kernel<T>("argmax"), out.layout.size(), out_view, x_view, x.layout.extents(axis),
-           x.layout.strides(axis));
+    const ssize_t stride = x.layout.strides(axis);
+    const unsigned team = team_size(stride);
+    launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, x.layout.extents(axis), stride, team);
 }
 
 /**

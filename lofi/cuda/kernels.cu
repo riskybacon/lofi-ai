@@ -13,6 +13,7 @@
 using lofi::IndexError;
 using lofi::MAX_RANK;
 using lofi::TensorView;
+using lofi::THREADS_PER_BLOCK;
 
 /**
  * @brief Call func with the position of element i of x, counted row by row, if there is one
@@ -60,50 +61,106 @@ __device__ void accumulate(const TensorView<T> &y, const TensorView<const T> &x)
 }
 
 /**
+ * @brief Several threads of a block that share the work for one result, like a sum
+ *
+ * One thread for each result would leave most of the GPU idle if there are only a few hundred of them.
+ */
+struct Team {
+    unsigned size;
+    unsigned distance; //< From one thread of the team to the next. 1, or 32 for threads in different warps.
+    unsigned member;   //< The number of this thread in the team
+    size_t result;     //< Which result it works on
+
+    /**
+     * @param size 32 if the terms are next to each other in memory: a warp is fastest if its threads read
+     *             neighbors. Otherwise 8, and each warp works on 32 results next to each other.
+     */
+    __device__ explicit Team(const unsigned size) : size(size), distance(size == 32 ? 1 : 32) {
+        const unsigned teams = THREADS_PER_BLOCK / size;
+        member = threadIdx.x / distance % size;
+        result = size_t{blockIdx.x} * teams + (size == 32 ? threadIdx.x / 32 : threadIdx.x % 32);
+    }
+
+    /**
+     * @brief Combine the values of all members. Only member 0 gets the result. Every thread has to call this.
+     */
+    template <typename Value, typename Func>
+    __device__ Value combine(Value value, const Func func) const {
+        __shared__ Value values[THREADS_PER_BLOCK];
+        values[threadIdx.x] = value;
+        __syncthreads();
+        if (member == 0) {
+            for (unsigned i = 1; i < size; ++i) {
+                value = func(value, values[threadIdx.x + i * distance]);
+            }
+        }
+        return value;
+    }
+};
+
+/**
  * @brief Divide the elements along an axis into parts, and add up each of them
  *
- * Part i has the elements i, i + num_parts, i + 2 * num_parts, and so on. Threads next to each other then read
- * elements next to each other, which is much faster than if each thread had its own range.
- *
- * @param out The sums, with num_parts elements along the axis
+ * @param out The sums, with one element along the axis for each part
  * @param first The first element of each part
  * @param part The number of each part. It has no data, only a view that counts them.
+ * @param part_size The number of elements in each part. The last one can have fewer.
  * @param n The number of elements along the axis
  * @param stride The distance between them
  */
 template <typename T>
 __device__ void sum(const TensorView<T> &out, const TensorView<const T> &first, const TensorView<const T> &part,
-                    const size_t num_parts, const size_t n, const ssize_t stride) {
-    for_element_of_thread(out, [&](const auto... position) {
-        const T *x = &first[position...];
-        T sum = 0;
-        for (size_t i = part.view[position...]; i < n; i += num_parts) {
+                    const size_t part_size, const size_t n, const ssize_t stride, const unsigned team_size) {
+    const Team team(team_size);
+    T sum = 0;
+    with_position(out, team.result, [&](const auto... position) {
+        const size_t left = n - part.view[position...] * part_size;
+        const T *x = &first[position...] + static_cast<ssize_t>(team.member) * stride;
+        for (size_t i = team.member; i < part_size && i < left; i += team.size) {
             sum += *x;
-            x += static_cast<ssize_t>(num_parts) * stride;
+            x += static_cast<ssize_t>(team.size) * stride;
         }
-        out[position...] = sum;
     });
+    sum = team.combine(sum, [](const T x, const T y) { return x + y; });
+    if (team.member == 0) {
+        with_position(out, team.result, [&](const auto... position) { out[position...] = sum; });
+    }
 }
 
 /**
- * @brief The index of the largest element along an axis
+ * @brief The index of the largest element along an axis, and of the first one if there are several
  */
 template <typename T>
 __device__ void argmax(const TensorView<size_t> &out, const TensorView<const T> &first, const size_t n,
-                       const ssize_t stride) {
-    for_element_of_thread(out, [&](const auto... position) {
-        const T *x = &first[position...];
-        T max = *x;
-        size_t index = 0;
-        for (size_t i = 1; i < n; ++i) {
-            x += stride;
-            if (lofi::is_new_max(*x, max)) {
-                max = *x;
-                index = i;
-            }
+                       const ssize_t stride, const unsigned team_size) {
+    struct Max {
+        T value;
+        size_t index; //< n if there is none
+    };
+    const auto larger = [n](const Max x, const Max y) {
+        if (x.index == n || y.index == n) {
+            return x.index == n ? y : x;
         }
-        out[position...] = index;
+        if (lofi::is_new_max(y.value, x.value)) {
+            return y;
+        }
+        const bool is_smaller = lofi::is_new_max(x.value, y.value);
+        return is_smaller || x.index < y.index ? x : y;
+    };
+
+    const Team team(team_size);
+    Max max{0, n};
+    with_position(out, team.result, [&](const auto... position) {
+        const T *x = &first[position...] + static_cast<ssize_t>(team.member) * stride;
+        for (size_t i = team.member; i < n; i += team.size) {
+            max = larger(max, {*x, i});
+            x += static_cast<ssize_t>(team.size) * stride;
+        }
     });
+    max = team.combine(max, larger);
+    if (team.member == 0) {
+        with_position(out, team.result, [&](const auto... position) { out[position...] = max.index; });
+    }
 }
 
 /**
@@ -164,12 +221,13 @@ __device__ void fill(const TensorView<T> &y, const T value) {
 
 #define KERNELS(T)                                                                                                     \
     __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x) { accumulate(y, x); }                       \
-    __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t num_parts,  \
-                            size_t n, ssize_t stride) {                                                                \
-        sum(out, first, part, num_parts, n, stride);                                                                   \
+    __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t part_size,  \
+                            size_t n, ssize_t stride, unsigned team_size) {                                            \
+        sum(out, first, part, part_size, n, stride, team_size);                                                        \
     }                                                                                                                  \
-    __global__ void argmax_##T(TensorView<size_t> out, TensorView<const T> first, size_t n, ssize_t stride) {          \
-        argmax(out, first, n, stride);                                                                                 \
+    __global__ void argmax_##T(TensorView<size_t> out, TensorView<const T> first, size_t n, ssize_t stride,            \
+                               unsigned team_size) {                                                                   \
+        argmax(out, first, n, stride, team_size);                                                                      \
     }                                                                                                                  \
     __global__ void gather_##T(TensorView<T> out, TensorView<const T> first, TensorView<const size_t> index, size_t n, \
                                ssize_t stride, IndexError *error) {                                                    \

@@ -169,7 +169,7 @@ void test_in_place() {
  */
 template <typename T>
 void test_sums() {
-    for (const size_t n : {1, 2, 127, 128, 129, 1000, 16384, 16385, 40000}) {
+    for (const size_t n : {1, 2, 31, 33, 128, 1000, 1024, 1025, 4096, 4097, 40000}) {
         // Whole numbers have no rounding errors
         Tensor<T> x({3, n, 2});
         std::ranges::generate(x, [i = 0]() mutable { return static_cast<T>(i++ % 11 - 3); });
@@ -205,6 +205,17 @@ void test_max() {
     is_equal(on_gpu.argmax(0).template to<CPU>(), x.argmax(0));
     is_equal(on_gpu.transpose(0, 1).argmax(0).template to<CPU>(), x.argmax(1));
 
+    // The threads that share a row find the same value, or several NaN, and have to agree on the first one
+    for (const size_t n : {1, 7, 8, 9, 31, 32, 33, 100}) {
+        auto ties = Tensor<T>::zeros({n, 40, n});
+        std::ranges::generate(ties, [&, i = 0]() mutable { return ++i % 13 == 0 ? nan : static_cast<T>(gen() % 4); });
+        ties.slice({{0, n}, {0, 20}}) = 1;
+        const auto ties_on_gpu = ties.template to<CUDA>();
+        for (const size_t axis : {0, 1, 2}) {
+            is_equal(ties_on_gpu.argmax(axis).template to<CPU>(), ties.argmax(axis));
+        }
+    }
+
     const auto large = Tensor<T>::randn({20, 700}, gen);
     const auto [values, indices] = large.template to<CUDA>().max(1);
     is_equal(values.template to<CPU>(), large.max(1).values);
@@ -231,7 +242,8 @@ void test_indexing() {
     const auto logits = Tensor<T>::randn({100, 27}, gen);
     const auto labels = Tensor<size_t>::randint(0, 27, {100}, gen);
     const auto loss = cross_entropy(logits.template to<CUDA>(), labels.to<CUDA>());
-    is_close(loss.item(), cross_entropy(logits, labels).item());
+    // In float, the CPU has larger rounding errors than the GPU, so it can't say what is right
+    is_close(loss.item(), static_cast<T>(cross_entropy(logits.template to<double>(), labels).item()));
     loss.backward();
     const auto from_gpu = logits.grad().copy();
     logits.zero_grad();

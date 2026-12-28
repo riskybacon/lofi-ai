@@ -172,6 +172,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   `lofi/cuda/kernels.cu`, to `kernel_operations` in `lofi/cuda.hpp` and to `test/test_cuda.cpp`.
 - In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
   memory. This made the first version of these kernels 3 times slower.
+- A kernel with only a few hundred threads leaves most of the GPU idle. If there are few results, like in a sum
+  over a dimension, let several threads share each one, see `Team` in `lofi/cuda/kernels.cu`. This made sums up
+  to 5 times faster.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
   `test/test_tensor_gradients.cpp`, also on views. `view_of()` runs a check with shared and with
   separate gradients.

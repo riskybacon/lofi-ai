@@ -32,6 +32,11 @@ struct TensorView {
 };
 
 /**
+ * @brief The number of threads in each block of a kernel
+ */
+inline constexpr unsigned THREADS_PER_BLOCK = 256;
+
+/**
  * @brief Where kernels report an index that is out of range, because they can't throw
  */
 struct IndexError {
