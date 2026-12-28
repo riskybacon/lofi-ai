@@ -27,6 +27,8 @@ using lofi::THREADS_PER_BLOCK;
 using lofi::TileBuffer;
 using lofi::Tiles;
 
+using bf16 = __nv_bfloat16; // The same bits as std::bfloat16_t
+
 /**
  * @brief Call func with the position of element i of x, counted row by row, if there is one
  *
@@ -204,18 +206,19 @@ template <typename T>
 __device__ void sum(const TensorView<T> &out, const TensorView<const T> &first, const TensorView<const T> &part,
                     const size_t part_size, const size_t n, const ssize_t stride, const unsigned team_size) {
     const Team team(team_size);
-    T sum = 0;
+    using Sum = std::conditional_t<std::is_same_v<T, bf16>, float, T>; // 16 bits would lose many small terms
+    Sum sum = 0;
     with_position(out, team.result, [&](const auto... position) {
         const size_t left = n - part.view[position...] * part_size;
         const T *x = &first[position...] + static_cast<ssize_t>(team.member) * stride;
         for (size_t i = team.member; i < part_size && i < left; i += team.size) {
-            sum += *x;
+            sum += static_cast<Sum>(*x);
             x += static_cast<ssize_t>(team.size) * stride;
         }
     });
-    sum = team.combine(sum, [](const T x, const T y) { return x + y; });
+    sum = team.combine(sum, [](const Sum x, const Sum y) { return x + y; });
     if (team.member == 0) {
-        with_position(out, team.result, [&](const auto... position) { out[position...] = sum; });
+        with_position(out, team.result, [&](const auto... position) { out[position...] = static_cast<T>(sum); });
     }
 }
 
@@ -302,6 +305,14 @@ __device__ void scatter_add(const TensorView<T> &first, const TensorView<const T
 template <typename Func, typename T, typename... Others>
 __device__ void update(const Func func, const TensorView<T> &x, const TensorView<Others> &...others) {
     for_element_of_thread(x, [&](const auto... position) { func(x[position...], others[position...]...); });
+}
+
+/**
+ * @brief out = the elements of x as another type
+ */
+template <typename To, typename From>
+__device__ void convert(const TensorView<To> &out, const TensorView<const From> &x) {
+    for_element_of_thread(out, [&](const auto... position) { out[position...] = static_cast<To>(x[position...]); });
 }
 
 template <typename T>
@@ -457,7 +468,7 @@ struct TensorCore {
      * @param first The first element. The address, and the distance between rows, must be a multiple of 16 bytes.
      */
     template <bool Transposed>
-    static __device__ Input load(const __nv_bfloat16 *first, const size_t stride) {
+    static __device__ Input load(const bf16 *first, const size_t stride) {
         // One instruction reads four matrices with 8 x 8 elements, and each thread gives it the address of one row
         const unsigned lane = threadIdx.x % 32;
         const unsigned matrix = lane / 8;
@@ -519,8 +530,8 @@ struct MatmulBuffers {
     static constexpr size_t shared_size = 128 / sizeof(In);
     static constexpr size_t padding = 8; // See TileBuffer
 
-    TileBuffer<__nv_bfloat16, Sizes.block, shared_size, padding> a;
-    TileBuffer<__nv_bfloat16, shared_size, Sizes.block, padding> b;
+    TileBuffer<bf16, Sizes.block, shared_size, padding> a;
+    TileBuffer<bf16, shared_size, Sizes.block, padding> b;
     TileBuffer<float, 16, 16> out[Sizes.threads / 32]; // One for each warp
 };
 
@@ -726,12 +737,21 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
         matmul<TILES, ALIGNED>(out, a, b, group_rows);                                                                 \
     }
 
-#define KERNELS(T)                                                                                                     \
+// For all types, also for BF16, which only matrices and their gradients need
+#define BASIC_KERNELS(T)                                                                                               \
     __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x) { accumulate(y, x); }                       \
     __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t part_size,  \
                             size_t n, ssize_t stride, unsigned team_size) {                                            \
         sum(out, first, part, part_size, n, stride, team_size);                                                        \
     }                                                                                                                  \
+    __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
+    __global__ void to_float_##T(TensorView<float> out, TensorView<const T> x) { convert(out, x); }                    \
+    __global__ void to_double_##T(TensorView<double> out, TensorView<const T> x) { convert(out, x); }                  \
+    __global__ void to_bf16_##T(TensorView<bf16> out, TensorView<const T> x) { convert(out, x); }                      \
+    KERNEL_1(copy, T, lofi::Copy)
+
+#define KERNELS(T)                                                                                                     \
+    BASIC_KERNELS(T)                                                                                                   \
     __global__ void argmax_##T(TensorView<size_t> out, TensorView<const T> first, size_t n, ssize_t stride,            \
                                unsigned team_size) {                                                                   \
         argmax(out, first, n, stride, team_size);                                                                      \
@@ -751,11 +771,9 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     MATMUL_KERNEL(matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, false)                                                  \
     MATMUL_KERNEL(aligned_matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, true)                                           \
     MATMUL_KERNEL(large_matmul_bf16, T, T, lofi::LARGE_MATMUL_TILES, true)                                             \
-    MATMUL_KERNEL(matmul_of_bf16, T, __nv_bfloat16, lofi::SMALL_MATMUL_TILES, false)                                   \
-    MATMUL_KERNEL(aligned_matmul_of_bf16, T, __nv_bfloat16, lofi::SMALL_MATMUL_TILES, true)                            \
-    MATMUL_KERNEL(large_matmul_of_bf16, T, __nv_bfloat16, lofi::LARGE_MATMUL_TILES, true)                              \
-    __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
-    KERNEL_1(copy, T, lofi::Copy)                                                                                      \
+    MATMUL_KERNEL(matmul_of_bf16, T, bf16, lofi::SMALL_MATMUL_TILES, false)                                            \
+    MATMUL_KERNEL(aligned_matmul_of_bf16, T, bf16, lofi::SMALL_MATMUL_TILES, true)                                     \
+    MATMUL_KERNEL(large_matmul_of_bf16, T, bf16, lofi::LARGE_MATMUL_TILES, true)                                       \
     KERNEL_1(add_number, T, lofi::AddNumber<T>)                                                                        \
     KERNEL_1(multiply_number, T, lofi::MultiplyNumber<T>)                                                              \
     KERNEL_1(divide_number, T, lofi::DivideNumber<T>)                                                                  \
@@ -782,4 +800,5 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
 extern "C" {
 KERNELS(float)
 KERNELS(double)
+BASIC_KERNELS(bf16)
 }

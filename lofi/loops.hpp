@@ -173,6 +173,14 @@ void add_elements(const Elements<T> &y, const Elements<T> &x) {
     for_each_element([](T &y, const T &x) { y += x; }, y, x);
 }
 
+/**
+ * @brief out = the elements of x as another type
+ */
+template <typename To, typename From>
+void convert_elements(const Elements<To> &out, const Elements<From> &x) {
+    for_each_element([](To &out, const From &x) { out = static_cast<To>(x); }, out, x);
+}
+
 template <typename T>
 void fill_elements(const Elements<T> &y, const T &value) {
     for_each_element([value](T &y) { y = value; }, y);

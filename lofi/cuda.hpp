@@ -133,7 +133,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 36> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 39> kernel_operations = {"accumulate",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -168,12 +168,41 @@ inline constexpr std::array<std::string_view, 36> kernel_operations = {"accumula
                                                                        "large_matmul_bf16",
                                                                        "matmul_of_bf16",
                                                                        "aligned_matmul_of_bf16",
-                                                                       "large_matmul_of_bf16"};
+                                                                       "large_matmul_of_bf16",
+                                                                       "to_float",
+                                                                       "to_double",
+                                                                       "to_bf16"};
 
-using kernel_types = std::tuple<float, double>;
-inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
+/**
+ * @brief The ones that also have a kernel for BF16. Only matrices and their gradients need this type.
+ */
+inline constexpr std::array<std::string_view, 7> bf16_kernel_operations = {"accumulate", "sum",       "fill",   "copy",
+                                                                           "to_float",   "to_double", "to_bf16"};
+
+using kernel_types = std::tuple<float, double, std::bfloat16_t>;
+inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
+                                                                                                    "bf16"};
 
 inline constexpr size_t num_kernels = kernel_operations.size() * kernel_type_names.size();
+
+/**
+ * @brief The position of a type in kernel_types. Doesn't compile if there are no kernels for it.
+ */
+template <typename T>
+consteval size_t kernel_type() {
+    const std::array is_type = []<typename... Types>(std::type_identity<std::tuple<Types...>>) {
+        return std::array{std::same_as<T, Types>...};
+    }(std::type_identity<kernel_types>{});
+    const auto type = std::ranges::find(is_type, true);
+    if (type == is_type.end()) {
+        throw "there are no kernels for this element type";
+    }
+    return static_cast<size_t>(type - is_type.begin());
+}
+
+constexpr bool has_kernel(const std::string_view operation, const std::string_view type) {
+    return type != "bf16" || std::ranges::contains(bf16_kernel_operations, operation);
+}
 
 /**
  * @brief The number of a kernel. Doesn't compile if there is none for this operation and element type.
@@ -184,15 +213,10 @@ consteval size_t find_kernel(const std::string_view operation) {
     if (found == kernel_operations.end()) {
         throw "this operation is not in kernel_operations";
     }
-    const std::array is_type = []<typename... Types>(std::type_identity<std::tuple<Types...>>) {
-        return std::array{std::same_as<T, Types>...};
-    }(std::type_identity<kernel_types>{});
-    const auto type = std::ranges::find(is_type, true);
-    if (type == is_type.end()) {
-        throw "there are no kernels for this element type";
+    if (!has_kernel(operation, kernel_type_names[kernel_type<T>()])) {
+        throw "this operation has no kernel for BF16. Convert to float before it.";
     }
-    return static_cast<size_t>(found - kernel_operations.begin()) * is_type.size() +
-           static_cast<size_t>(type - is_type.begin());
+    return static_cast<size_t>(found - kernel_operations.begin()) * kernel_type_names.size() + kernel_type<T>();
 }
 
 /**
@@ -204,8 +228,12 @@ inline cudaKernel_t get_kernel(const size_t i) {
         check_cuda(cudaLibraryLoadFromFile(&library, LOFI_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
         std::array<cudaKernel_t, num_kernels> kernels{};
         for (size_t i = 0; i < kernels.size(); ++i) {
-            const auto name = std::format("{}_{}", kernel_operations[i / kernel_type_names.size()],
-                                          kernel_type_names[i % kernel_type_names.size()]);
+            const auto operation = kernel_operations[i / kernel_type_names.size()];
+            const auto type = kernel_type_names[i % kernel_type_names.size()];
+            if (!has_kernel(operation, type)) {
+                continue;
+            }
+            const auto name = std::format("{}_{}", operation, type);
             if (cudaLibraryGetKernel(&kernels[i], library, name.c_str()) != cudaSuccess) {
                 throw std::runtime_error(std::format("there is no kernel {} in {}", name, LOFI_KERNELS));
             }
@@ -634,6 +662,19 @@ void scatter_add_elements(const Elements<T, Device::CUDA> &x, const Elements<T, 
                      Elements<const size_t, Device::CUDA>{index.data, index.layout});
     launch(find_kernel<T>("scatter_add"), g.layout.size(), x_view, g_view, index_view, x.layout.extents(axis),
            x.layout.strides(axis), index_error());
+}
+
+/**
+ * @brief out = the elements of x as another type
+ */
+template <typename To, typename From>
+void convert_elements(const Elements<To, Device::CUDA> &out, const Elements<From, Device::CUDA> &x) {
+    if (out.layout.size() == 0) {
+        return;
+    }
+    constexpr std::array operations = {"to_float", "to_double", "to_bf16"}; // In the order of kernel_types
+    const auto [out_view, x_view] = kernel_views(out, Elements<const From, Device::CUDA>{x.data, x.layout});
+    launch(find_kernel<From>(operations[kernel_type<To>()]), out.layout.size(), out_view, x_view);
 }
 
 template <typename T>

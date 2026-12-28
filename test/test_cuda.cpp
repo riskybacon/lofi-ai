@@ -54,6 +54,45 @@ void test_integers() {
     is_equal(x.to<CUDA>().node()->prev.size(), 0);
 }
 
+/**
+ * @brief Conversions on the GPU give the same numbers as on the CPU, and so do their gradients
+ */
+template <typename T>
+void test_conversions() {
+    using std::bfloat16_t;
+    const auto check = []<typename To>(const auto &view, To) {
+        auto x = Tensor<T>::randn({30, 40}, gen);
+        const auto weights = Tensor<double>::randn({30, 40}, gen).template to<To>();
+        const auto on_cpu = view(x).template to<To>();
+        on_cpu.backward(view(weights).copy());
+        const auto x_grad = x.grad().copy();
+        x.zero_grad();
+
+        const auto on_gpu = view(x.template to<CUDA>()).template to<To>();
+        on_gpu.backward(view(weights).template to<CUDA>());
+        is_equal(on_gpu.template to<CPU>(), on_cpu);
+        is_equal(x.grad(), x_grad);
+    };
+    const auto check_views = [&](auto to) {
+        check([](const auto &x) { return x; }, to);
+        check([](const auto &x) { return x.slice({{3, 17}, {5, 38}}).transpose(0, 1); }, to);
+    };
+    check_views(float(0));
+    check_views(double(0));
+    check_views(bfloat16_t(0));
+
+    // Rounded to the nearest number with 8 significant bits, and to the even one in the middle
+    const Tensor<T> x({7}, {1, 1.00390625, 1.01171875, 1.005, -3.1415926, 1e30, std::numeric_limits<T>::infinity()});
+    is_equal(x.template to<CUDA>().template to<bfloat16_t>().template to<CPU>(), x.template to<bfloat16_t>());
+
+    // A gradient in BF16 also gets the sums of repeated elements. They are added up with more bits.
+    const auto row = Tensor<T, CUDA>::zeros({1, 2}).template to<bfloat16_t>();
+    row.broadcast({5000, 2}).backward(Tensor<T, CUDA>::ones({5000, 2}).template to<bfloat16_t>());
+    is_equal(row.grad().template to<T>().template to<CPU>(), Tensor<T>({1, 2}, {4992, 4992})); // 5000 with 8 bits
+    const auto ones = Tensor<bfloat16_t, CUDA>::ones({3});
+    is_equal(ones.template to<T>().template to<CPU>(), Tensor<T>::ones({3}));
+}
+
 template <typename T>
 void test_fill() {
     is_equal((Tensor<T, CUDA>({2, 3}).template to<CPU>()), Tensor<T>::zeros({2, 3}));
@@ -623,6 +662,8 @@ int main(int, char **argv) {
     test_copies<float>();
     test_copies<double>();
     test_integers();
+    test_conversions<float>();
+    test_conversions<double>();
     test_fill<float>();
     test_fill<double>();
     test_gradients<float>();

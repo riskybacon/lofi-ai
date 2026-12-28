@@ -722,7 +722,7 @@ class Tensor {
             return *this;
         } else {
             const auto out = Tensor<To, D>::empty(extents());
-            for_each_element([](To &out, const T &x) { out = static_cast<To>(x); }, out.elements(), elements());
+            convert_elements(out.elements(), elements());
             if constexpr (std::floating_point<To> && std::floating_point<T>) {
                 return Tensor<To, D>::record(
                     "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<T>()); }, *this);
