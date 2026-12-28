@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <lofi/cuda.hpp>
+#include <lofi/cuda_graph.hpp>
 #include <lofi/nn.hpp>
 #include <lofi/optim.hpp>
 #include <lofi/tensor.hpp>
@@ -334,6 +335,99 @@ void test_layers() {
 }
 
 /**
+ * @brief A graph has to compute the same as the function that was recorded, each time it runs
+ */
+void test_graph() {
+    using Floats = Tensor<float, CUDA>;
+    const auto random = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
+    {
+        no_grad ng_;
+        std::mt19937 model_gen(6);
+        const CausalSelfAttention<float, CUDA> attention(8, 2, model_gen);
+        const Floats mask({5, 5});
+        Floats x({3, 5, 8}); // Doesn't have memory yet. The graph must not set it to 0.
+        std::optional<Floats> out;
+        std::optional<CudaGraph> graph(std::in_place, [&] { out = gelu(attention(x, mask)).softmax(2); });
+        for (int i = 0; i < 3; ++i) {
+            const auto values = random({3, 5, 8});
+            x.copy_from(values);
+            graph->run();
+            is_equal(out->to<CPU>(), gelu(attention(values.to<CUDA>(), mask)).softmax(2).to<CPU>());
+        }
+        // The result still exists without the graph, and new tensors don't use its memory
+        const auto before = out->to<CPU>();
+        graph.reset();
+        const auto other = random({3, 5, 8}).to<CUDA>() + 1;
+        is_equal(out->to<CPU>(), before);
+    }
+    {
+        // Tensors from outside that the function replaces are kept for the graph
+        no_grad ng_;
+        const auto start = random({100});
+        auto x = start.to<CUDA>() + 0;
+        auto sum = Floats::zeros({});
+        const CudaGraph graph([&] {
+            x = x * 2;
+            x = x + 1;
+            sum += x.sum();
+        });
+        const auto other = random({100}).to<CUDA>() + 0;
+        graph.run();
+        graph.run();
+        is_equal(x.to<CPU>(), start * 2 + 1);
+        is_close(sum.item(), 2 * x.sum().item());
+    }
+    {
+        // Training: the second and third step with a graph
+        const auto input = random({6, 4});
+        const auto train = [&](const bool use_graph) {
+            std::mt19937 model_gen(7);
+            const Linear<float, CUDA> model(4, 3, model_gen);
+            Floats x({6, 4}); // Not input.to<CUDA>(), whose gradient would be copied to the CPU
+            x.copy_from(input);
+            const auto step = [&] {
+                const auto loss = (model(x) - 1).pow(2).mean();
+                loss.zero_grad();
+                loss.backward();
+                no_grad ng_;
+                for (auto parameter : model.parameters()) {
+                    parameter -= 0.1f * parameter.grad();
+                }
+            };
+            if (use_graph) {
+                throws_exception(std::logic_error, CudaGraph{step}); // There are no gradients yet
+            }
+            step();
+            const auto second = use_graph ? std::optional<CudaGraph>(std::in_place, step) : std::nullopt;
+            for (int i = 0; i < 2; ++i) {
+                use_graph ? second->run() : step();
+            }
+            return std::pair{model.weight.to<CPU>(), model.bias->to<CPU>()};
+        };
+        auto [weight, bias] = train(false);
+        auto [graph_weight, graph_bias] = train(true);
+        is_equal(graph_weight, weight);
+        is_equal(graph_bias, bias);
+    }
+
+    // Copies to and from the CPU can't be repeated. After an error, everything works as before.
+    const auto x = Floats::ones({4});
+    throws_exception(std::logic_error, CudaGraph([&] { x.sum().item(); }));
+    throws_exception(std::logic_error, CudaGraph([&] { random({4}).to<CUDA>(); }));
+    throws_exception(std::logic_error, CudaGraph([&] { CudaGraph([&] { x.sum(); }); }));
+    is_equal(x.sum().item(), 4.f);
+
+    // An index that is out of range is still reported
+    no_grad ng_;
+    Tensor<size_t, CUDA> index({2});
+    std::optional<Floats> selected;
+    const CudaGraph graph([&] { selected = x[index]; });
+    index.copy_from(Tensor<size_t>({2}, {0, 4}));
+    graph.run();
+    throws_exception(std::out_of_range, selected->to<CPU>());
+}
+
+/**
  * @brief A kernel can't throw, so the next copy to the CPU does
  */
 void test_wrong_index() {
@@ -417,6 +511,7 @@ int main(int, char **argv) {
     test_matmul<float>();
     test_matmul<double>();
     test_layers();
+    test_graph();
     test_wrong_index();
     test_in_place();
     test_changed_values();

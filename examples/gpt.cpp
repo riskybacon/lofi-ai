@@ -26,6 +26,7 @@
 
 #include <examples/device.hpp>
 #include <examples/gpt.hpp>
+#include <examples/predictor.hpp>
 #include <lofi/optim.hpp>
 
 constexpr size_t context_size = 64;
@@ -119,20 +120,13 @@ float evaluate(const Gpt<float, device> &model, const std::span<const size_t> te
 
 /**
  * @brief Let the model continue a text
- *
- * @param temperature Below 1, it prefers likely characters even more
  */
-std::string write_text(const Gpt<float, device> &model, const Vocabulary &vocabulary, const std::string_view start,
-                       const size_t length, const float temperature, std::mt19937 &gen) {
-    no_grad ng_;
+std::string write_text(Predictor<float, device> &predict, const Vocabulary &vocabulary, const std::string_view start,
+                       const size_t length, std::mt19937 &gen) {
     std::string out(start);
     std::vector<size_t> text = vocabulary.encode(start);
     for (size_t i = 0; i < length; ++i) {
-        const size_t num_tokens = std::min(text.size(), context_size);
-        const Tensor<size_t> tokens({1, num_tokens}, std::vector(text.end() - num_tokens, text.end()));
-        const auto last_logits = model(tokens.to<device>()).select(1, num_tokens - 1).select(0, 0);
-        const auto probabilities = (last_logits / temperature).softmax(0).to<Device::CPU>();
-
+        const auto probabilities = predict(text);
         std::discrete_distribution<size_t> dist(probabilities.begin(), probabilities.end());
         text.push_back(dist(gen));
         out += vocabulary.decode(text.back());
@@ -159,6 +153,7 @@ void run(const std::string &text, const size_t num_steps) {
                              num_parameters)
               << std::format("untrained: validation loss {:.4f}", evaluate(model, validation)) << std::endl;
 
+    Predictor<float, device> predict(model, 0.8);
     std::mt19937 gen(1337);
     std::uniform_int_distribution<size_t> random_start(0, training.size() - context_size - 1);
     std::vector<size_t> starts(batch_size);
@@ -182,13 +177,13 @@ void run(const std::string &text, const size_t num_steps) {
             std::cout << std::format("step {}: training loss {:.4f}, validation loss {:.4f}, {:.0f} s\n", step + 1,
                                      loss_sum / static_cast<float>(steps_per_report), evaluate(model, validation),
                                      seconds.count())
-                      << write_text(model, vocabulary, "\n", 200, 0.8, text_gen) << "\n"
+                      << write_text(predict, vocabulary, "\n", 200, text_gen) << "\n"
                       << std::endl;
             loss_sum = 0;
         }
     }
 
-    std::cout << "----------------" << write_text(model, vocabulary, "\n", 2000, 0.8, gen) << std::endl;
+    std::cout << "----------------" << write_text(predict, vocabulary, "\n", 2000, gen) << std::endl;
 }
 
 int main(int argc, char **argv) {

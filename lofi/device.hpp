@@ -17,6 +17,13 @@ enum class Device { CPU, CUDA };
 template <Device D>
 struct Memory;
 
+struct Recording;
+
+/**
+ * @brief Only set while a CudaGraph is recorded, see lofi/cuda_graph.hpp
+ */
+inline std::shared_ptr<Recording> current_recording;
+
 template <>
 struct Memory<Device::CPU> {
     /**

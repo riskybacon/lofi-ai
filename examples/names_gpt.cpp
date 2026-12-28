@@ -24,6 +24,7 @@
 #include <examples/device.hpp>
 #include <examples/gpt.hpp>
 #include <examples/names.hpp>
+#include <examples/predictor.hpp>
 #include <lofi/optim.hpp>
 
 constexpr size_t batch_size = 64;
@@ -73,13 +74,11 @@ float evaluate(const Gpt<float, device> &model, const std::span<const std::strin
     return compute_loss(model, make_batch(names)).item();
 }
 
-std::string write_name(const Gpt<float, device> &model, std::mt19937 &gen) {
-    no_grad ng_;
+std::string write_name(Predictor<float, device> &predict, const size_t context_size, std::mt19937 &gen) {
     std::string name;
     std::vector<size_t> tokens = {encode('.')};
-    while (tokens.size() <= model.config.context_size) {
-        const auto logits = model(Tensor<size_t>({1, tokens.size()}, tokens).to<device>()).select(1, tokens.size() - 1);
-        const auto probabilities = logits.softmax(1).to<Device::CPU>();
+    while (tokens.size() <= context_size) {
+        const auto probabilities = predict(tokens);
         std::discrete_distribution<size_t> dist(probabilities.begin(), probabilities.end());
         tokens.push_back(dist(gen));
         if (tokens.back() == encode('.')) {
@@ -133,8 +132,9 @@ void run(const size_t num_steps, const unsigned seed) {
     }
     std::cout << std::format("test loss {:.4f}", evaluate(model, names.test)) << std::endl;
 
+    Predictor<float, device> predict(model);
     for (int i = 0; i < 20; ++i) {
-        std::cout << write_name(model, gen) << "\n";
+        std::cout << write_name(predict, model.config.context_size, gen) << "\n";
     }
 }
 

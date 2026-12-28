@@ -405,6 +405,31 @@ class Tensor {
         return *this;
     }
 
+    /**
+     * @brief Replace all elements by those of a tensor on the CPU, like copy_() in PyTorch
+     *
+     * The address stays the same, which a CudaGraph needs. This tensor must not have gaps.
+     */
+    void copy_from(const Tensor<T> &x) {
+        if (x.extents() != extents() || !layout().is_compact()) {
+            std::stringstream ss;
+            ss << "copy_from: can't copy extents `" << x.extents() << "` to `" << extents() << "`"
+               << (layout().is_compact() ? "" : ", because the elements have gaps");
+            throw std::invalid_argument(ss.str());
+        }
+        if (!no_grad_ && node_->data->is_result()) {
+            throw std::logic_error("copy_from: changing the result of an operation is only possible inside of no_grad");
+        }
+        const Elements<T, D> elements{values() + layout().offset(), layout().compact()};
+        if constexpr (D == Device::CPU) {
+            // x can be a view of the same elements in another order
+            copy_elements(elements, x.values() == values() ? x.copy().elements() : x.elements());
+        } else {
+            copy_elements(elements, x.elements());
+        }
+        node_->data->mark_changed();
+    }
+
     // Math that changes the elements in place, so all views of them change as well. y is a tensor or a number.
 
     Tensor &operator+=(const Tensor &y) { return update(lofi::Add{}, y); }

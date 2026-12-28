@@ -33,6 +33,12 @@ class Buffer {
     SetZero set_zero_;
     size_t version_ = 0;
     bool is_result_ = false;
+    const Recording *created_in_ = current_recording.get();
+
+    /**
+     * @brief Whether a CudaGraph is recorded, and this buffer already existed before
+     */
+    bool is_from_outside() const { return current_recording && current_recording.get() != created_in_; }
 
   public:
     /**
@@ -65,13 +71,23 @@ class Buffer {
         static_assert(std::is_arithmetic_v<T>, "the elements must be numbers, because set_zero() sets all bytes to 0");
         assert(sizeof(T) == element_size_ && set_zero_ == Memory<D>::set_zero);
         if (!values_) {
+            // A graph would set the values to 0 each time it runs. That is only right if it also creates them.
+            const auto recording = is_from_outside() ? std::exchange(current_recording, nullptr) : nullptr;
             values_ = Memory<D>::template allocate<T>(size_);
             set_zero_(values_.get(), size_ * element_size_);
+            if (recording) {
+                current_recording = recording;
+            }
         }
         return static_cast<T *>(values_.get());
     }
 
     void set_zero() {
+        if (!values_ && is_from_outside()) {
+            throw std::logic_error(
+                "a CudaGraph can't set a gradient to 0 that doesn't exist yet. Call the function once "
+                "before recording it.");
+        }
         if (values_) {
             set_zero_(values_.get(), size_ * element_size_);
             mark_changed();

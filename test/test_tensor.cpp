@@ -558,7 +558,28 @@ static_assert(can_index<OnGpu, Tensor<size_t, Device::CUDA>> && !can_index<OnGpu
 static_assert(has_at<OnCpu> && !has_at<OnGpu> && has_iterator<OnCpu> && !has_iterator<OnGpu>);
 static_assert(can_loop<OnCpu, OnCpu> && !can_loop<OnGpu, OnGpu> && !can_loop<OnCpu, OnGpu>);
 
+void test_copy_from() {
+    auto x = Tensor<float>({2, 3}, {1, 2, 3, 4, 5, 6});
+    const auto row = x.select(0, 1);
+    x.copy_from(Tensor<float>({3, 2}, {7, 8, 9, 10, 11, 12}).transpose(0, 1));
+    is_equal(x, Tensor<float>({2, 3}, {7, 9, 11, 8, 10, 12}));
+    is_equal(row, Tensor<float>({3}, {8, 10, 12})); // Views change as well
+    x.select(0, 0).copy_from(Tensor<float>({3}, {1, 2, 3}));
+    is_equal(x, Tensor<float>({2, 3}, {1, 2, 3, 8, 10, 12}));
+
+    auto square = Tensor<float>({2, 2}, {1, 2, 3, 4});
+    square.copy_from(square.transpose(0, 1));
+    is_equal(square, Tensor<float>({2, 2}, {1, 3, 2, 4}));
+
+    const Tensor<float> two({2}, {1, 2});
+    throws_exception(std::invalid_argument, x.select(0, 0).copy_from(two)); // Other extents
+    throws_exception(std::invalid_argument, x.select(1, 0).copy_from(two)); // Gaps
+    auto result = two * 2;
+    throws_exception(std::logic_error, result.copy_from(two));
+}
+
 int main(int argc, char **argv) {
+    test_copy_from();
     test_iterator_traits<float>();
     test_math<float>();
     test_scalar_math<float>();

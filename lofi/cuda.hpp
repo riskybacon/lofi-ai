@@ -1,9 +1,9 @@
 /**
  * @brief Everything that tensors on the GPU need. Include this to use Device::CUDA.
  *
- * All work goes to the default stream of CUDA, which runs it in the order in which it was started. The
- * CPU doesn't wait for it, except to copy results back. An error in a kernel is therefore reported by a
- * later call.
+ * All work goes to the default stream of CUDA, which runs it in the order in which it was started, or into a
+ * CudaGraph while one is recorded. The CPU doesn't wait for it, except to copy results back. An error in a
+ * kernel is therefore reported by a later call.
  */
 #pragma once
 
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <source_location>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <cublas_v2.h>
 #include <cuda_runtime_api.h>
@@ -41,6 +43,24 @@ inline void check_cuda(const cudaError_t error, const std::source_location locat
 }
 
 /**
+ * @brief What is different while a CudaGraph is recorded, see lofi/cuda_graph.hpp
+ *
+ * A graph uses the same addresses every time it runs. While it is recorded, tensors therefore get blocks of
+ * memory that belong to the graph. When a tensor is gone, a later one can use its block, because the graph
+ * runs everything in the same order.
+ */
+struct Recording {
+    cudaStream_t stream = nullptr;
+    std::multimap<size_t, std::shared_ptr<void>> free_blocks; //< By their size in bytes
+    std::vector<std::shared_ptr<void>> used_blocks;           //< From outside, but the graph may use them
+};
+
+/**
+ * @brief Where to start work: the default stream, or the one that is recorded
+ */
+inline cudaStream_t cuda_stream() { return current_recording ? current_recording->stream : nullptr; }
+
+/**
  * @brief Memory of the GPU, from the pool of CUDA, which keeps freed memory to use it again
  *
  * Memory can be freed while kernels still use it. The pool only gives it to work that was started
@@ -50,17 +70,48 @@ template <>
 struct Memory<Device::CUDA> {
     template <typename T>
     static std::shared_ptr<T[]> allocate(const size_t size) {
-        keep_freed_memory();
-        void *values = nullptr;
-        check_cuda(cudaMallocAsync(&values, std::max<size_t>(1, size) * sizeof(T), nullptr));
-        return {static_cast<T *>(values), [](T *values) { cudaFreeAsync(values, nullptr); }};
+        const size_t num_bytes = std::max<size_t>(1, size) * sizeof(T);
+        const auto block = current_recording ? allocate_for_graph(current_recording, num_bytes) : allocate(num_bytes);
+        return {block, static_cast<T *>(block.get())};
     }
 
     static void set_zero(void *values, const size_t num_bytes) {
-        check_cuda(cudaMemsetAsync(values, 0, num_bytes, nullptr));
+        check_cuda(cudaMemsetAsync(values, 0, num_bytes, cuda_stream()));
     }
 
   private:
+    static std::shared_ptr<void> allocate(const size_t num_bytes) {
+        keep_freed_memory();
+        void *values = nullptr;
+        // While recording, CUDA refuses everything that a graph can't repeat. This isn't a part of the graph.
+        auto mode = cudaStreamCaptureModeRelaxed;
+        check_cuda(cudaThreadExchangeStreamCaptureMode(&mode));
+        const auto error = cudaMallocAsync(&values, num_bytes, nullptr);
+        check_cuda(cudaThreadExchangeStreamCaptureMode(&mode));
+        check_cuda(error);
+        return {values, free};
+    }
+
+    static void free(void *values) {
+        if (current_recording) {
+            current_recording->used_blocks.emplace_back(values, free);
+        } else {
+            cudaFreeAsync(values, nullptr);
+        }
+    }
+
+    static std::shared_ptr<void> allocate_for_graph(const std::shared_ptr<Recording> &recording,
+                                                    const size_t num_bytes) {
+        const auto found = recording->free_blocks.lower_bound(num_bytes);
+        const bool exists = found != recording->free_blocks.end();
+        const auto block =
+            exists ? *found : std::pair<const size_t, std::shared_ptr<void>>{num_bytes, allocate(num_bytes)};
+        if (exists) {
+            recording->free_blocks.erase(found);
+        }
+        return {block.second.get(), [recording, block](void *) { recording->free_blocks.insert(block); }};
+    }
+
     /**
      * @brief By default, the pool returns its memory whenever the CPU waits for the GPU
      */
@@ -163,7 +214,7 @@ void launch(const size_t kernel, const size_t num_elements, Args... args) {
     }
     std::array<void *, sizeof...(Args)> pointers = {&args...};
     check_cuda(cudaLaunchKernel(static_cast<const void *>(get_kernel(kernel)), dim3(static_cast<unsigned>(blocks)),
-                                dim3(threads), pointers.data(), 0, nullptr));
+                                dim3(threads), pointers.data(), 0, cuda_stream()));
 }
 
 /**
@@ -309,6 +360,7 @@ inline cublasHandle_t cublas_handle() {
         check_cublas(cublasCreate(&handle));
         return handle;
     }();
+    check_cublas(cublasSetStream(handle, cuda_stream()));
     return handle;
 }
 
@@ -426,10 +478,20 @@ void fill_elements(const Elements<T, Device::CUDA> &y, const T &value) {
 }
 
 /**
+ * @brief Throw while a CudaGraph is recorded. The copy would only happen once, and too early.
+ */
+inline void check_can_copy() {
+    if (current_recording) {
+        throw std::logic_error("a CudaGraph can't copy from or to the CPU, like item() does");
+    }
+}
+
+/**
  * @brief Copy elements from the CPU to a compact array on the GPU
  */
 template <typename T>
 void copy_elements(const Elements<T, Device::CUDA> &to, const Elements<T> &from) {
+    check_can_copy();
     const auto copy = [&](const T *values) {
         check_cuda(cudaMemcpy(to.data, values, to.layout.size() * sizeof(T), cudaMemcpyHostToDevice));
     };
@@ -448,6 +510,7 @@ void copy_elements(const Elements<T, Device::CUDA> &to, const Elements<T> &from)
  */
 template <typename T>
 void copy_elements(const Elements<T> &to, const Elements<T, Device::CUDA> &from) {
+    check_can_copy();
     const Layout &layout = from.layout;
     if (layout.size() == 0) {
         return;

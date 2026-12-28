@@ -86,11 +86,13 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/optim.hpp` | `Adam` |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
+| `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |
 | `lofi/cuda/kernels.cu` | The kernels, the only code that `nvcc` compiles |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
+| `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
 | `examples/device.hpp` | The device of a program. CMake compiles the GPTs a second time for the GPU. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_cuda.cpp` | Tensors on the GPU. Only built if there are an `nvcc` with C++23 and cuBLAS. |
@@ -211,8 +213,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] A cache for the keys and values of attention, and fused kernels, where measurements show that
       they help. The cache only works until the context is full, because the GPT adds the position to
       each token.
-- [ ] CUDA graphs, which start small kernels faster. With 20 of them for each token, a graph took 52 µs,
-      and starting each one took 140 to 150 µs.
+- [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
       tokens. This took 25 µs in the same test. It needs the cache with a fixed size, and tensors that stay
       at the same address. Kernels that start kernels (dynamic parallelism) were slower than a graph.

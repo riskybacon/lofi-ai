@@ -282,6 +282,14 @@ void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, co
 }
 
 /**
+ * @brief Copy elements that are both on the CPU
+ */
+template <typename T>
+void copy_elements(const Elements<T> &to, const Elements<T> &from) {
+    compute_elements(lofi::Copy{}, to, from);
+}
+
+/**
  * @brief out = the elements of x that index selects along an axis, see for_each_selected()
  */
 template <typename T>
