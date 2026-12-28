@@ -5,13 +5,17 @@
  * lofi/cuda.hpp.
  */
 #include <cstddef>
+#include <limits>
+#include <type_traits>
 #include <utility>
 
 #include <lofi/shared/functions.hpp>
+#include <lofi/shared/row_functions.hpp>
 #include <lofi/shared/tensor_view.hpp>
 
 using lofi::IndexError;
 using lofi::MAX_RANK;
+using lofi::TensorRows;
 using lofi::TensorView;
 using lofi::THREADS_PER_BLOCK;
 
@@ -96,7 +100,87 @@ struct Team {
         }
         return value;
     }
+
+    /**
+     * @brief The same, but all members get the result
+     */
+    template <typename Value, typename Func>
+    __device__ Value combine_for_all(const Value value, const Func func) const {
+        __shared__ Value results[THREADS_PER_BLOCK];
+        const Value result = combine(value, func);
+        if (member == 0) {
+            results[threadIdx.x] = result;
+        }
+        __syncthreads();
+        const Value shared = results[threadIdx.x - member * distance];
+        __syncthreads(); // Before the next call changes it
+        return shared;
+    }
 };
+
+/**
+ * @brief How a formula in lofi/shared/row_functions.hpp works along a row: a team shares it
+ *
+ * Every thread of a block has to call the same functions in the same order, even if there is no row for it.
+ */
+struct RowTeam {
+    Team team;
+    size_t n;     //< The size of a row
+    bool has_row; //< The last block can have more teams than there are rows
+
+    template <typename Func>
+    __device__ void for_each(const Func func) const {
+        for (size_t i = team.member; has_row && i < n; i += team.size) {
+            func(i);
+        }
+    }
+
+    template <typename Func>
+    __device__ void once(const Func func) const {
+        if (has_row && team.member == 0) {
+            func();
+        }
+    }
+
+    template <typename Func>
+    __device__ auto sum(const Func func) const {
+        std::remove_cvref_t<decltype(func(0))> sum = 0;
+        for_each([&](const size_t i) { sum += func(i); });
+        return team.combine_for_all(sum, [](const auto x, const auto y) { return x + y; });
+    }
+
+    template <typename Func>
+    __device__ auto mean(const Func func) const {
+        const auto total = sum(func);
+        return total / static_cast<std::remove_const_t<decltype(total)>>(n);
+    }
+
+    template <typename Func>
+    __device__ auto max(const Func func) const {
+        // Without an element, a thread has the smallest number, which never replaces another one
+        using T = std::remove_cvref_t<decltype(func(0))>;
+        const auto larger = [](const T x, const T y) { return lofi::is_new_max(y, x) ? y : x; };
+        T max = -std::numeric_limits<T>::infinity();
+        for_each([&](const size_t i) { max = larger(max, func(i)); });
+        return team.combine_for_all(max, larger);
+    }
+};
+
+/**
+ * @brief Call a formula from lofi/shared/row_functions.hpp for each row
+ */
+template <typename Func, typename... T>
+__device__ void compute_rows(const Func func, const size_t n, const unsigned team_size,
+                             const TensorRows<T> &...arrays) {
+    const Team team(team_size);
+    // Only find the rows here. Threads take different paths in with_position(), so they can't wait for each other.
+    const auto row = [&]<typename U>(const TensorRows<U> &x) {
+        U *first = nullptr;
+        with_position(x.first, team.result, [&](const auto... position) { first = &x.first[position...]; });
+        return lofi::Row<U>{first, x.stride};
+    };
+    [&](const auto... rows) { func(RowTeam{team, n, ((rows.data != nullptr) && ...)}, rows...); }(row(arrays)...);
+}
 
 /**
  * @brief Divide the elements along an axis into parts, and add up each of them
@@ -204,6 +288,14 @@ __device__ void scatter_add(const TensorView<T> &first, const TensorView<const T
     });
 }
 
+/**
+ * @brief func(x...) for each element, where func can change all of them
+ */
+template <typename Func, typename T, typename... Others>
+__device__ void update(const Func func, const TensorView<T> &x, const TensorView<Others> &...others) {
+    for_element_of_thread(x, [&](const auto... position) { func(x[position...], others[position...]...); });
+}
+
 template <typename T>
 __device__ void fill(const TensorView<T> &y, const T value) {
     for_element_of_thread(y, [&](const auto... position) { y[position...] = value; });
@@ -217,6 +309,22 @@ __device__ void fill(const TensorView<T> &y, const T value) {
 #define KERNEL_2(NAME, T, FORMULA)                                                                                     \
     __global__ void NAME##_##T(TensorView<T> out, TensorView<const T> x, TensorView<const T> y, FORMULA func) {        \
         elementwise(func, out, x, y);                                                                                  \
+    }
+
+// Formulas for a row, with 2, 3 or 4 arrays
+#define ROW_KERNEL_2(NAME, T, FORMULA)                                                                                 \
+    __global__ void NAME##_##T(TensorRows<T> a, TensorRows<T> b, size_t n, unsigned team_size, FORMULA func) {         \
+        compute_rows(func, n, team_size, a, b);                                                                        \
+    }
+#define ROW_KERNEL_3(NAME, T, FORMULA)                                                                                 \
+    __global__ void NAME##_##T(TensorRows<T> a, TensorRows<T> b, TensorRows<T> c, size_t n, unsigned team_size,        \
+                               FORMULA func) {                                                                         \
+        compute_rows(func, n, team_size, a, b, c);                                                                     \
+    }
+#define ROW_KERNEL_4(NAME, T, FORMULA)                                                                                 \
+    __global__ void NAME##_##T(TensorRows<T> a, TensorRows<T> b, TensorRows<T> c, TensorRows<T> d, size_t n,           \
+                               unsigned team_size, FORMULA func) {                                                     \
+        compute_rows(func, n, team_size, a, b, c, d);                                                                  \
     }
 
 #define KERNELS(T)                                                                                                     \
@@ -237,6 +345,10 @@ __device__ void fill(const TensorView<T> &y, const T value) {
                                     size_t n, ssize_t stride, IndexError *error) {                                     \
         scatter_add(first, g, index, n, stride, error);                                                                \
     }                                                                                                                  \
+    __global__ void adam_step_##T(TensorView<T> parameter, TensorView<T> mean, TensorView<T> square,                   \
+                                  TensorView<T> grad, lofi::AdamStep<T> func) {                                        \
+        update(func, parameter, mean, square, grad);                                                                   \
+    }                                                                                                                  \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     KERNEL_1(copy, T, lofi::Copy)                                                                                      \
     KERNEL_1(add_number, T, lofi::AddNumber<T>)                                                                        \
@@ -254,7 +366,13 @@ __device__ void fill(const TensorView<T> &y, const T value) {
     KERNEL_2(subtract, T, lofi::Subtract)                                                                              \
     KERNEL_2(multiply, T, lofi::Multiply)                                                                              \
     KERNEL_2(divide, T, lofi::Divide)                                                                                  \
-    KERNEL_2(gelu_gradient, T, lofi::GeluGradient)
+    KERNEL_2(gelu_gradient, T, lofi::GeluGradient)                                                                     \
+    ROW_KERNEL_2(softmax, T, lofi::Softmax)                                                                            \
+    ROW_KERNEL_3(softmax_gradient, T, lofi::SoftmaxGradient)                                                           \
+    ROW_KERNEL_2(log_softmax, T, lofi::LogSoftmax)                                                                     \
+    ROW_KERNEL_3(log_softmax_gradient, T, lofi::LogSoftmaxGradient)                                                    \
+    ROW_KERNEL_4(standardize, T, lofi::Standardize<T>)                                                                 \
+    ROW_KERNEL_4(standardize_gradient, T, lofi::StandardizeGradient)
 
 extern "C" {
 KERNELS(float)

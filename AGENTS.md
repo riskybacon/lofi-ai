@@ -74,6 +74,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | --- | --- |
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
+| `lofi/shared/row_functions.hpp` | Formulas for a row, like softmax, that need a sum over it |
 | `lofi/shared/tensor_view.hpp` | `TensorView`: what a kernel gets instead of a `Tensor` |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
@@ -172,6 +173,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   `gelu()` for an operation with named formulas.
 - An element-wise formula needs a name in `lofi/shared/functions.hpp`. For the GPU, add it to `KERNELS` in
   `lofi/cuda/kernels.cu`, to `kernel_operations` in `lofi/cuda.hpp` and to `test/test_cuda.cpp`.
+- A formula that needs a sum or a maximum over a row, like softmax, is in `lofi/shared/row_functions.hpp`. The
+  same code runs as a loop on the CPU, and with several threads for each row on the GPU.
 - In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
   memory. This made the first version of these kernels 3 times slower.
 - A kernel with only a few hundred threads leaves most of the GPU idle. If there are few results, like in a sum
@@ -210,9 +213,10 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
 - [ ] The same with 16-bit floats. The weights stay `float` in training. `matmul` doesn't support 16-bit
       floats yet, and the `eps` of `Adam` is 0 in FP16.
-- [ ] A cache for the keys and values of attention, and fused kernels, where measurements show that
-      they help. The cache only works until the context is full, because the GPT adds the position to
-      each token.
+- [x] Fused kernels for softmax, layer norm and `Adam`. A training step with Shakespeare takes 7.6 instead of
+      11.9 ms on the GPU, and 119 instead of 192 ms on 2 CPU cores.
+- [ ] A cache for the keys and values of attention, if a measurement shows that it helps. It only works
+      until the context is full, because the GPT adds the position to each token.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
       tokens. This took 25 µs in the same test. It needs the cache with a fixed size, and tensors that stay

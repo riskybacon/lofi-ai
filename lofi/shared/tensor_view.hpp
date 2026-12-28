@@ -32,6 +32,15 @@ struct TensorView {
 };
 
 /**
+ * @brief The rows of a tensor along an axis
+ */
+template <typename T>
+struct TensorRows {
+    TensorView<T> first; //< The first element of each row
+    ssize_t stride;      //< From one element of a row to the next
+};
+
+/**
  * @brief The number of threads in each block of a kernel
  */
 inline constexpr unsigned THREADS_PER_BLOCK = 256;

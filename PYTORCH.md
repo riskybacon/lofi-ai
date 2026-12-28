@@ -35,6 +35,9 @@ The result of math always has the element type of the tensor. If `a` contains th
 `double` is rounded to `std::bfloat16_t` in one step. PyTorch rounds it to `float` first, so the last bit can
 be different.
 
+`0 * NaN` in a `matmul` on the CPU can be 0 instead of NaN, because BLAS libraries skip some zeros. PyTorch and
+lofi-ai can therefore differ if a matrix contains NaN or infinity. On the GPU, both give NaN.
+
 The device is a part of the type, like in `Tensor<float, Device::CUDA>`. Using tensors on different devices in
 one operation doesn't compile. In PyTorch it is an error when the program runs.
 

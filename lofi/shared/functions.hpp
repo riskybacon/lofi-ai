@@ -186,6 +186,27 @@ struct GeluGradient {
 };
 
 /**
+ * @brief One step of Adam for one element, see lofi/optim.hpp
+ */
+template <typename T>
+struct AdamStep {
+    static constexpr const char *name = "adam_step";
+
+    T learning_rate;
+    T beta1;
+    T beta2;
+    T eps;
+    T mean_scale; //< The averages start at zero, so they are too small in the first steps. This corrects them.
+    T square_scale;
+
+    constexpr void operator()(T &parameter, T &mean, T &square, const T &grad) const {
+        mean = beta1 * mean + (1 - beta1) * grad;
+        square = beta2 * square + (1 - beta2) * grad * grad;
+        parameter -= learning_rate * (mean * mean_scale) / (std::sqrt(square * square_scale) + eps);
+    }
+};
+
+/**
  * @brief Whether max() should prefer x to the largest element so far. NaN counts as the largest, like in PyTorch.
  */
 template <typename T>

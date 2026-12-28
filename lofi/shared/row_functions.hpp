@@ -1,0 +1,111 @@
+/**
+ * @brief Formulas for one row along an axis, like softmax
+ *
+ * These are for formulas that need a sum or a maximum over a row, and would otherwise compute many temporary
+ * tensors. Like the formulas for one element, each is one loop on the CPU and one kernel on the GPU, and needs a
+ * line in lofi/cuda/kernels.cu and in kernel_operations in lofi/cuda.hpp.
+ *
+ * axis does the work along the row, with one thread on the CPU and several on the GPU:
+ *
+ *  - axis.sum(f) is f(0) + f(1) + ..., axis.mean(f) is the same divided by the size, and axis.max(f) the largest
+ *  - axis.for_each(f) calls f(i) for each element. A thread can only read what it has written itself, but the next
+ *    sum can use all of it.
+ *  - axis.once(f) calls f() once for the row, to write a result for all of it
+ */
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <sys/types.h>
+
+namespace lofi {
+
+/**
+ * @brief Elements with the same distance from each one to the next
+ */
+template <typename T>
+struct Row {
+    T *data;
+    ssize_t stride;
+
+    constexpr T &operator[](const size_t i) const { return data[static_cast<ssize_t>(i) * stride]; }
+};
+
+struct Softmax {
+    static constexpr const char *name = "softmax";
+
+    constexpr void operator()(const auto &axis, const auto out, const auto x) const {
+        // Subtracting this doesn't change the result, but the largest exponent is 0, so that it can't overflow
+        const auto max = axis.max([&](const size_t i) { return x[i]; });
+        axis.for_each([&](const size_t i) { out[i] = std::exp(x[i] - max); });
+        const auto sum = axis.sum([&](const size_t i) { return out[i]; });
+        axis.for_each([&](const size_t i) { out[i] /= sum; });
+    }
+};
+
+struct SoftmaxGradient {
+    static constexpr const char *name = "softmax_gradient";
+
+    constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y) const {
+        const auto sum = axis.sum([&](const size_t i) { return y_grad[i] * y[i]; });
+        axis.for_each([&](const size_t i) { x_grad[i] = y[i] * (y_grad[i] - sum); });
+    }
+};
+
+struct LogSoftmax {
+    static constexpr const char *name = "log_softmax";
+
+    constexpr void operator()(const auto &axis, const auto out, const auto x) const {
+        const auto max = axis.max([&](const size_t i) { return x[i]; });
+        const auto log_sum = std::log(axis.sum([&](const size_t i) { return std::exp(x[i] - max); }));
+        axis.for_each([&](const size_t i) { out[i] = x[i] - max - log_sum; });
+    }
+};
+
+struct LogSoftmaxGradient {
+    static constexpr const char *name = "log_softmax_gradient";
+
+    constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y) const {
+        const auto sum = axis.sum([&](const size_t i) { return y_grad[i]; });
+        axis.for_each([&](const size_t i) { x_grad[i] = y_grad[i] - std::exp(y[i]) * sum; });
+    }
+};
+
+/**
+ * @brief Gives a row the mean 0 and the variance 1, and also returns what they were before
+ */
+template <typename T>
+struct Standardize {
+    static constexpr const char *name = "standardize";
+
+    T eps; //< Prevents a division by zero
+
+    constexpr void operator()(const auto &axis, const auto out, const auto mean, const auto stddev,
+                              const auto x) const {
+        const T row_mean = axis.mean([&](const size_t i) { return x[i]; });
+        const T variance = axis.mean([&](const size_t i) {
+            const T distance = x[i] - row_mean;
+            return distance * distance;
+        });
+        const T row_stddev = std::sqrt(variance + eps);
+        axis.for_each([&](const size_t i) { out[i] = (x[i] - row_mean) / row_stddev; });
+        axis.once([&] {
+            mean[0] = row_mean;
+            stddev[0] = row_stddev;
+        });
+    }
+};
+
+struct StandardizeGradient {
+    static constexpr const char *name = "standardize_gradient";
+
+    constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y,
+                              const auto stddev) const {
+        // The mean and the variance also depend on x, which gives the second and the third part
+        const auto mean = axis.mean([&](const size_t i) { return y_grad[i]; });
+        const auto product = axis.mean([&](const size_t i) { return y_grad[i] * y[i]; });
+        axis.for_each([&](const size_t i) { x_grad[i] = (y_grad[i] - mean - y[i] * product) / stddev[0]; });
+    }
+};
+
+} // namespace lofi

@@ -13,6 +13,9 @@
 #include <lofi/device.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/shared/functions.hpp>
+#include <lofi/shared/row_functions.hpp>
+
+using lofi::Row;
 
 /**
  * @brief One dimension of a loop over N layouts
@@ -102,17 +105,6 @@ void for_each_row(const Layout (&layouts)[N], Func func) {
         move(d, 1);
     }
 }
-
-/**
- * @brief Elements at the same distance from each other
- */
-template <typename T>
-struct Row {
-    T *data;
-    ssize_t stride;
-
-    T &operator[](const size_t i) const { return data[static_cast<ssize_t>(i) * stride]; }
-};
 
 /**
  * @brief Call func(a, b, ...) with element i of each row, for all i below n
@@ -279,6 +271,105 @@ void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, co
             }
         }
     });
+}
+
+/**
+ * @brief How a formula in lofi/shared/row_functions.hpp works along a row on the CPU
+ */
+struct RowLoop {
+    size_t n;
+
+    template <typename Func>
+    void for_each(const Func &func) const {
+        for (size_t i = 0; i < n; ++i) {
+            func(i);
+        }
+    }
+
+    template <typename Func>
+    void once(const Func &func) const {
+        func();
+    }
+
+    /**
+     * @brief Adds up 8 sums at the same time, so that the compiler can use vector instructions
+     */
+    template <typename Func>
+    auto sum(const Func &func) const {
+        using T = std::remove_cvref_t<decltype(func(0))>;
+        constexpr size_t num_sums = 8;
+        std::array<T, num_sums> sums{};
+        size_t i = 0;
+        for (; i + num_sums <= n; i += num_sums) {
+            for (size_t j = 0; j < num_sums; ++j) {
+                sums[j] += func(i + j);
+            }
+        }
+        T sum = 0;
+        for (; i < n; ++i) {
+            sum += func(i);
+        }
+        for (const T &x : sums) {
+            sum += x;
+        }
+        return sum;
+    }
+
+    template <typename Func>
+    auto mean(const Func &func) const {
+        const auto total = sum(func);
+        return total / static_cast<std::remove_const_t<decltype(total)>>(n);
+    }
+
+    template <typename Func>
+    auto max(const Func &func) const {
+        auto max = func(0);
+        for (size_t i = 1; i < n; ++i) {
+            const auto x = func(i);
+            max = lofi::is_new_max(x, max) ? x : max;
+        }
+        return max;
+    }
+};
+
+/**
+ * @brief The first element of each row along an axis
+ */
+template <typename T, Device D>
+Elements<T, D> first_of_rows(const size_t axis, const Elements<T, D> &x) {
+    return {x.data, or_throw(x.layout.select(axis, 0, KeepDim::True))};
+}
+
+template <typename T, Device D>
+bool has_gaps_along(const size_t axis, const Elements<T, D> &x) {
+    return x.layout.extents(axis) > 1 && x.layout.strides(axis) != 1;
+}
+
+/**
+ * @brief Call a formula from lofi/shared/row_functions.hpp for each row along an axis
+ *
+ * @param arrays The arguments of the formula. They have the same extents, but can have only one element along
+ *               the axis, for values that belong to the whole row.
+ */
+template <typename Func, typename T, std::same_as<Elements<T>>... Others>
+void compute_rows(const Func &func, const size_t axis, const Elements<T> &out, const Others &...others) {
+    const size_t n = out.layout.extents(axis);
+    if (out.layout.size() == 0) {
+        return;
+    }
+    const auto compute = [&](const auto &...arrays) {
+        const bool has_gaps = (has_gaps_along(axis, arrays) || ...);
+        for_each_element(
+            [&](auto &...firsts) {
+                if (has_gaps) {
+                    func(RowLoop{n}, Row<T>{&firsts, arrays.layout.strides(axis)}...);
+                } else {
+                    func(RowLoop{n}, &firsts...);
+                }
+            },
+            first_of_rows(axis, arrays)...);
+    };
+    compute(out, others...);
 }
 
 /**

@@ -77,6 +77,19 @@ Tensor<T, D> elementwise_parallel(Func func, const Tensor<T, D> &x, const Others
 }
 
 /**
+ * @brief A new tensor from a formula in lofi/shared/row_functions.hpp
+ *
+ * The others have the same extents as x, or only one element along the axis.
+ */
+template <typename Func, typename T, Device D, typename... Others>
+Tensor<T, D> rowwise(const Func func, const size_t axis, const Tensor<T, D> &x, const Others &...others) {
+    static_cast<void>(x.extents(axis)); // Throws if there is no such axis
+    const auto out = Tensor<T, D>::empty(x.extents());
+    compute_rows(func, axis, out.elements(), x.elements(), others.elements()...);
+    return out;
+}
+
+/**
  * @brief An array with up to MAX_RANK dimensions, which can be part of a graph of operations
  *
  * A tensor is a handle to a Node, so copying a tensor is cheap, and the copy has the same elements
@@ -882,18 +895,9 @@ class Tensor {
     Tensor softmax(const size_t axis) const
         requires std::floating_point<T>
     {
-        const auto compute = [&]() {
-            no_grad ng_;
-            // This doesn't change the result, but the largest exponent is 0, so that it can't overflow
-            const auto counts = (*this - max(axis, KeepDim::True).values).exp();
-            return counts / counts.sum(axis, KeepDim::True);
-        };
         return record(
-            "softmax", compute(),
-            [axis](auto out, auto x) {
-                const auto g = out.grad() * out.data();
-                x.add_grad(g - out.data() * g.sum(axis, KeepDim::True));
-            },
+            "softmax", rowwise(lofi::Softmax{}, axis, *this),
+            [axis](auto out, auto x) { x.add_grad(rowwise(lofi::SoftmaxGradient{}, axis, out.grad(), out.data())); },
             *this);
     }
 
@@ -903,16 +907,9 @@ class Tensor {
     Tensor log_softmax(const size_t axis) const
         requires std::floating_point<T>
     {
-        const auto compute = [&]() {
-            no_grad ng_;
-            const auto x = *this - max(axis, KeepDim::True).values;
-            return x - x.exp().sum(axis, KeepDim::True).log();
-        };
         return record(
-            "log_softmax", compute(),
-            [axis](auto out, auto x) {
-                x.add_grad(out.grad() - out.data().exp() * out.grad().sum(axis, KeepDim::True));
-            },
+            "log_softmax", rowwise(lofi::LogSoftmax{}, axis, *this),
+            [axis](auto out, auto x) { x.add_grad(rowwise(lofi::LogSoftmaxGradient{}, axis, out.grad(), out.data())); },
             *this);
     }
 
@@ -925,22 +922,21 @@ class Tensor {
     Standardized<T, D> standardize(const size_t axis, const T &eps) const
         requires std::floating_point<T>
     {
-        const auto compute = [&]() -> Standardized<T, D> {
+        const auto values = empty(extents());
+        const auto mean = empty(reduced_extents(axis, KeepDim::True));
+        const auto stddev = empty_like(mean);
+        if (extents(axis) == 0) {
             no_grad ng_;
-            const auto mean = this->mean(axis, KeepDim::True);
-            const auto distance = *this - mean;
-            const auto stddev = ((distance * distance).mean(axis, KeepDim::True) + eps).pow(0.5);
-            return {distance / stddev, mean, stddev};
-        };
-        const auto [values, mean, stddev] = compute();
+            Tensor(mean).fill_value(std::numeric_limits<T>::quiet_NaN()); // Like 0 / 0
+            Tensor(stddev).fill_value(std::numeric_limits<T>::quiet_NaN());
+        }
+        compute_rows(lofi::Standardize<T>{eps}, axis, values.elements(), mean.elements(), stddev.elements(),
+                     elements());
         const auto out = record(
             "standardize", values,
             [axis, stddev, version = stddev.node()->data->version()](auto out, auto x) {
                 stddev.node()->data->check_version(version);
-                // The mean and the variance also depend on x, which gives the second and the third part
-                const auto g = out.grad();
-                const auto y = out.data();
-                x.add_grad((g - g.mean(axis, KeepDim::True) - y * (g * y).mean(axis, KeepDim::True)) / stddev);
+                x.add_grad(rowwise(lofi::StandardizeGradient{}, axis, out.grad(), out.data(), stddev));
             },
             *this);
         return {out, mean, stddev};

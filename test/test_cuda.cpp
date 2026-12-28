@@ -335,6 +335,43 @@ void test_layers() {
 }
 
 /**
+ * @brief Rows with sizes around those of a team of threads, in both directions
+ */
+template <typename T>
+void test_rows() {
+    for (const size_t n : {1, 7, 8, 9, 31, 32, 33, 200}) {
+        const auto x = Tensor<T>::randn({n, 5, n}, gen);
+        const auto weights = Tensor<T>::randn({n, 5, n}, gen);
+        const auto check = [&](const auto &func) {
+            for (const size_t axis : {0, 1, 2}) {
+                const auto on_gpu = func(x.template to<CUDA>(), axis);
+                on_gpu.backward(weights.template to<CUDA>());
+                const auto grad = x.grad().copy();
+                x.zero_grad();
+                const auto on_cpu = func(x, axis);
+                on_cpu.backward(weights);
+                is_close(on_gpu.template to<CPU>(), on_cpu);
+                is_close(grad, x.grad());
+                x.zero_grad();
+            }
+        };
+        check([](const auto &x, const size_t axis) { return x.softmax(axis); });
+        check([](const auto &x, const size_t axis) { return x.log_softmax(axis); });
+        check([](const auto &x, const size_t axis) { return x.standardize(axis, T(0.01)).values; });
+        is_close(x.template to<CUDA>().standardize(0, 1).stddev.template to<CPU>(), x.standardize(0, 1).stddev);
+        is_close(x.template to<CUDA>().standardize(2, 1).mean.template to<CPU>(), x.standardize(2, 1).mean);
+    }
+
+    // Minus infinity, like in a mask, and NaN
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const auto masked = Tensor<T>({4, 3}, {1, -inf, 1, -inf, -inf, 5, -inf, -inf, -inf, 1, nan, 2});
+    const auto result = masked.template to<CUDA>().softmax(1).template to<CPU>().copy();
+    is_equal(result.slice({{0, 2}}), Tensor<T>({2, 3}, {0.5, 0, 0.5, 0, 0, 1}));
+    is_equal(std::ranges::all_of(result.slice({{2, 4}}), [](const T x) { return std::isnan(x); }), true);
+}
+
+/**
  * @brief A graph has to compute the same as the function that was recorded, each time it runs
  */
 void test_graph() {
@@ -511,6 +548,8 @@ int main(int, char **argv) {
     test_matmul<float>();
     test_matmul<double>();
     test_layers();
+    test_rows<float>();
+    test_rows<double>();
     test_graph();
     test_wrong_index();
     test_in_place();

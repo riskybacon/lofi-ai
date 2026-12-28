@@ -131,7 +131,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 23> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 30> kernel_operations = {"accumulate",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -153,7 +153,14 @@ inline constexpr std::array<std::string_view, 23> kernel_operations = {"accumula
                                                                        "tanh",
                                                                        "erf",
                                                                        "gelu",
-                                                                       "gelu_gradient"};
+                                                                       "gelu_gradient",
+                                                                       "softmax",
+                                                                       "softmax_gradient",
+                                                                       "log_softmax",
+                                                                       "log_softmax_gradient",
+                                                                       "standardize",
+                                                                       "standardize_gradient",
+                                                                       "adam_step"};
 
 using kernel_types = std::tuple<float, double>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
@@ -278,9 +285,45 @@ void update_elements(const Func func, const Elements<T, Device::CUDA> &x, const 
 }
 
 /**
- * @brief How many threads should share a sum over elements with this stride, see Team in kernels.cu
+ * @brief func(x...) for each element, where func is a formula in lofi/shared/functions.hpp that can change all of
+ *        them, like AdamStep
  */
-inline unsigned team_size(const ssize_t stride) { return stride == 1 ? 32 : 8; }
+template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... Others>
+void for_each_element(const Func func, const Elements<T, Device::CUDA> &x, const Others &...others) {
+    if (x.layout.size() == 0) {
+        return;
+    }
+    std::apply([&](const auto &...views) { launch(find_kernel<T>(Func::name), x.layout.size(), views..., func); },
+               kernel_views(x, others...));
+}
+
+/**
+ * @brief How many threads should share a row, for example to add it up, see Team in kernels.cu
+ */
+inline unsigned team_size(const bool has_gaps) { return has_gaps ? 8 : 32; }
+
+/**
+ * @brief Call a formula from lofi/shared/row_functions.hpp for each row along an axis, see the version for the CPU
+ *
+ * Only a few threads share a row, so this is slow for a small number of very long ones.
+ */
+template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... Others>
+void compute_rows(const Func func, const size_t axis, const Elements<T, Device::CUDA> &out, const Others &...others) {
+    if (out.layout.size() == 0) {
+        return;
+    }
+    const auto compute = [&](const auto &...arrays) {
+        const unsigned team = team_size((has_gaps_along(axis, arrays) || ...));
+        const size_t n = out.layout.extents(axis);
+        std::apply(
+            [&](const auto &...firsts) {
+                launch(find_kernel<T>(Func::name), out.layout.size() / n * team,
+                       lofi::TensorRows<T>{firsts, arrays.layout.strides(axis)}..., n, team, func);
+            },
+            kernel_views(first_of_rows(axis, arrays)...));
+    };
+    compute(out, others...);
+}
 
 /**
  * @brief The sums along an axis, in new memory. The result has one element along this axis.
@@ -294,7 +337,7 @@ std::pair<std::shared_ptr<T[]>, Layout> sum_along(const Elements<const T, Device
     constexpr size_t max_terms = 128;
     const size_t n = x.layout.extents(axis);
     const ssize_t stride = x.layout.strides(axis);
-    const unsigned team = team_size(stride);
+    const unsigned team = team_size(stride != 1);
     const size_t part_size = team * max_terms;
     const size_t num_parts = (n + part_size - 1) / part_size;
 
@@ -404,7 +447,7 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
     const Layout firsts = or_throw(x.layout.select(axis, 0, KeepDim::True));
     const auto [out_view, x_view] = kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts});
     const ssize_t stride = x.layout.strides(axis);
-    const unsigned team = team_size(stride);
+    const unsigned team = team_size(stride != 1);
     launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, x.layout.extents(axis), stride, team);
 }
 

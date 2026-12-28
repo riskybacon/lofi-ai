@@ -578,7 +578,38 @@ void test_copy_from() {
     throws_exception(std::logic_error, result.copy_from(two));
 }
 
+void test_rows() {
+    const Tensor<float> x({2, 2}, {1, 2, 3, 4});
+    throws_exception(std::out_of_range, x.softmax(2));
+    throws_exception(std::out_of_range, x.log_softmax(9));
+    throws_exception(std::out_of_range, x.standardize(2, 1e-5f));
+    throws_exception(std::out_of_range, Tensor<float>::zeros({}).softmax(0));
+
+    // Without elements, there is nothing to compute, and a mean is 0 / 0
+    const auto empty = Tensor<float>::zeros({2, 0});
+    is_equal(empty.softmax(1).size(), size_t{0});
+    is_equal(empty.softmax(0).size(), size_t{0});
+    is_equal(std::isnan(empty.standardize(1, 1e-5f).mean.at(1, 0)), true);
+    is_equal(empty.standardize(0, 1e-5f).mean.size(), size_t{0});
+
+    // Different sizes, in both directions, because the loop adds up several numbers at the same time
+    std::mt19937 gen(8);
+    for (const size_t n : {1, 7, 8, 9, 17, 100}) {
+        const auto y = Tensor<double>::randn({n, 3, n}, gen);
+        for (const size_t axis : {0, 1, 2}) {
+            const auto counts = (y - y.max(axis, KeepDim::True).values).exp();
+            is_close(y.softmax(axis), counts / counts.sum(axis, KeepDim::True));
+            is_close(y.log_softmax(axis), y.softmax(axis).log());
+            const auto [values, mean, stddev] = y.standardize(axis, 0.1);
+            is_close(mean, y.mean(axis, KeepDim::True));
+            is_close(values * stddev + mean, y);
+            is_close((values * values).mean(axis) * stddev.pow(2).squeeze({axis}), stddev.pow(2).squeeze({axis}) - 0.1);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    test_rows();
     test_copy_from();
     test_iterator_traits<float>();
     test_math<float>();
