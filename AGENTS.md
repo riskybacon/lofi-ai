@@ -197,6 +197,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   to 2 times faster. If a kernel is slow, look at the generated code with `cuobjdump -sass`.
 - Registers decide how many threads a matmul with tensor cores should have: every GPU so far has 65,536 of them per
   core. A block with 128 threads that fill them was up to 1.5 times faster for large matrices than one with 512.
+- Don't take loaded numbers apart before they are needed, because that also waits for them. Count the instructions of
+  the main loop: calculating addresses and masks took longer than the tensor cores.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
   tiles have to be known when the kernels are compiled, so compile several and choose one when the program runs.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
@@ -227,9 +229,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Kernels for element-wise operations: one template for all formulas
 - [x] Kernels for indexing, `max` and `sum`
 - [x] `matmul` on the GPU with cuBLAS
-- [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` rounds `float` to BF16 while it copies tiles to
-      shared memory. For the sizes of the GPT, it takes 0.2 to 0.9 of the time of cuBLAS with `float`, and 0.7 to 1.4
-      of cuBLAS with BF16. For large matrices, cuBLAS with BF16 is 2 times faster. No operation of `Tensor` uses it yet.
+- [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` reads BF16, or rounds `float` to it while it copies
+      tiles to shared memory. For the sizes of the GPT, it takes 0.7 to 1.2 of the time of cuBLAS with BF16. For large
+      matrices, cuBLAS is 1.5 times faster. No operation of `Tensor` uses it yet.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

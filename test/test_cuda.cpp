@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdfloat>
 #include <vector>
 
 #include <lofi/cuda.hpp>
@@ -316,6 +317,16 @@ void test_tensor_cores() {
         matmul_bf16(out.elements(), view_of_a(a.template to<CUDA>()).elements(),
                     view_of_b(b.template to<CUDA>()).elements());
         is_equal(out.template to<CPU>(), expected);
+
+        // The same with inputs that are already in BF16
+        const auto to_bf16 = [](const Tensor<T> &x) {
+            const auto y = Tensor<std::bfloat16_t, CUDA>::empty(x.extents());
+            copy_elements(y.elements(), x.template to<std::bfloat16_t>().elements());
+            return y;
+        };
+        const auto out_of_bf16 = Tensor<T, CUDA>::empty(expected.extents());
+        matmul_bf16(out_of_bf16.elements(), view_of_a(to_bf16(a)).elements(), view_of_b(to_bf16(b)).elements());
+        is_equal(out_of_bf16.template to<CPU>(), expected);
     };
     const auto same = [](const auto &x) { return x; };
     const auto transposed = [](const auto &x) { return x.mT(); };
@@ -329,7 +340,27 @@ void test_tensor_cores() {
         }
     }
     check(integers({40, 70}), integers({90, 40}), transposed, transposed);
-    check(integers({1000, 100}), integers({100, 1028}), same, same); // With large tiles
+    check(integers({1000, 104}), integers({104, 1016}), same, same); // With large tiles
+
+    // Whole rows have addresses that are multiples of 16 bytes, but the matrices end earlier. The kernels also read
+    // what comes after the end, which must not change the result.
+    const auto infinite_after = [&](const extent_type &extents, const size_t end) {
+        auto x = integers(extents);
+        for (size_t row = 0; row < extents[0]; ++row) {
+            for (size_t column = end; column < extents[1]; ++column) {
+                x.at(row, column) = std::numeric_limits<T>::infinity();
+            }
+        }
+        return x;
+    };
+    for (const size_t m : {60, 1000}) { // With small and large tiles
+        for (const size_t k : {33, 98, 99, 101}) {
+            check(
+                infinite_after({m, 104}, k), infinite_after({k, 1016}, 1011),
+                [&](const auto &x) { return x.slice({{0, m}, {0, k}}); },
+                [&](const auto &x) { return x.slice({{0, k}, {0, 1011}}); });
+        }
+    }
 
     // Rows and columns with gaps, and an address that isn't a multiple of 16 bytes
     const auto odd_rows = [](const auto &x) { return x.slice({{3, 70}, {1, 65}}); };

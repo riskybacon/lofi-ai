@@ -1,14 +1,18 @@
 /**
  * @file
- * @brief One kernel for each shape in matmul_tiles.hpp
+ * @brief Two kernels for each shape in matmul_tiles.hpp, for inputs with 32 bits and in BF16
  */
 #include <lofi/cuda/kernels.cu>
 
 #include "matmul_tiles.hpp"
 
 #define KERNEL(BLOCK, THREADS, ROWS, COLUMNS)                                                                          \
-    extern "C" __global__ void tiles_##BLOCK##_##THREADS##_##ROWS##_##COLUMNS(                                         \
+    extern "C" __global__ void tiles_##BLOCK##_##THREADS##_##ROWS##_##COLUMNS##_float(                                 \
         MatrixView<float> out, MatrixView<const float> a, MatrixView<const float> b) {                                 \
+        matmul<MatmulTiles{BLOCK, THREADS, ROWS, COLUMNS}, true>(out, a, b);                                           \
+    }                                                                                                                  \
+    extern "C" __global__ void tiles_##BLOCK##_##THREADS##_##ROWS##_##COLUMNS##_bf16(                                  \
+        MatrixView<float> out, MatrixView<const __nv_bfloat16> a, MatrixView<const __nv_bfloat16> b) {                 \
         matmul<MatmulTiles{BLOCK, THREADS, ROWS, COLUMNS}, true>(out, a, b);                                           \
     }
 TILE_SHAPES(KERNEL)

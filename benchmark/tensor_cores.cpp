@@ -4,7 +4,8 @@
  * Usage: tensor_cores
  *
  * The times are medians in microseconds, for many calls without waiting for each one. Ours gets the same numbers with
- * 32 bits as the first one of cuBLAS, and rounds them to BF16 itself. The second one of cuBLAS gets them in BF16.
+ * 32 bits as the first one of cuBLAS, and rounds them to BF16 itself, or gets them in BF16 like the second one of
+ * cuBLAS.
  */
 #include <algorithm>
 #include <chrono>
@@ -82,7 +83,8 @@ int main() {
         {"2048 x 2048", {2048, 2048}, {2048, 2048}},
     };
 
-    std::cout << std::format("{:<26}{:>14}{:>14}{:>14}\n", "", "cuBLAS float", "ours BF16", "cuBLAS BF16");
+    std::cout << std::format("{:<26}{:>14}{:>14}{:>14}{:>14}\n", "", "cuBLAS float", "ours float", "ours BF16",
+                             "cuBLAS BF16");
     for (const auto &[name, a_extents, b_extents] : cases) {
         const auto a = Tensor<float>::randn(a_extents, gen);
         const auto b = Tensor<float>::randn(b_extents, gen);
@@ -99,8 +101,14 @@ int main() {
             const auto out = CudaTensor<float>::empty(extents);
             matmul_bf16(out.elements(), a_float.elements(), b_float.elements());
         });
+        const double ours_bf16 = median_time([&]() {
+            const auto out = CudaTensor<float>::empty(extents);
+            matmul_bf16(out.elements(), a_bf16.elements(), b_bf16.elements());
+        });
         const double cublas = median_time([&]() { cublas_bf16(CudaTensor<float>::empty(extents), a_bf16, b_bf16); });
-        std::cout << std::format("{:<26}{:>14.1f}{:>14.1f}{:>14.1f}", name, cublas_float, ours, cublas) << std::endl;
+        std::cout << std::format("{:<26}{:>14.1f}{:>14.1f}{:>14.1f}{:>14.1f}", name, cublas_float, ours, ours_bf16,
+                                 cublas)
+                  << std::endl;
     }
     return 0;
 }

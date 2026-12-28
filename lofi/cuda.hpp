@@ -17,6 +17,7 @@
 #include <memory>
 #include <source_location>
 #include <stdexcept>
+#include <stdfloat>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -131,7 +132,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 33> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 36> kernel_operations = {"accumulate",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -163,7 +164,10 @@ inline constexpr std::array<std::string_view, 33> kernel_operations = {"accumula
                                                                        "adam_step",
                                                                        "matmul_bf16",
                                                                        "aligned_matmul_bf16",
-                                                                       "large_matmul_bf16"};
+                                                                       "large_matmul_bf16",
+                                                                       "matmul_of_bf16",
+                                                                       "aligned_matmul_of_bf16",
+                                                                       "large_matmul_of_bf16"};
 
 using kernel_types = std::tuple<float, double>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double"};
@@ -489,14 +493,17 @@ lofi::MatrixView<T> matrix_view(const Elements<T, Device::CUDA> &x, const extent
 }
 
 /**
- * @brief out = a @ b, but a and b are rounded to 16-bit floats (BF16), so that the tensor cores can multiply them
+ * @brief out = a @ b with tensor cores, which multiply 16-bit floats (BF16)
+ *
+ * a and b are rounded to BF16 if they aren't in it yet. If they are, this is faster, because it reads less memory.
  *
  * Unlike add_matmul(), this can read any layout, for example with gaps between columns. It is slower for those, and for
  * rows whose distance isn't a multiple of 16 bytes.
  */
-template <typename T>
-void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device::CUDA> &a,
-                 const Elements<T, Device::CUDA> &b) {
+template <typename T, typename In>
+    requires std::same_as<In, T> || std::same_as<In, std::bfloat16_t>
+void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<In, Device::CUDA> &a,
+                 const Elements<In, Device::CUDA> &b) {
     const extent_type extents = matmul_extents(a.layout.extents(), b.layout.extents());
     assert_equal_extents(out.layout.extents(), extents);
     if (out.layout.size() == 0) {
@@ -508,7 +515,7 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device:
         return num_elements(batch) * count(extents[extents.size() - 2]) * count(extents[extents.size() - 1]);
     };
     const auto as_input = [&](const auto &x) {
-        return matrix_view(Elements<const T, Device::CUDA>{x.data, x.layout}, batch);
+        return matrix_view(Elements<const In, Device::CUDA>{x.data, x.layout}, batch);
     };
     const auto a_view = as_input(a);
     const auto b_view = as_input(b);
@@ -516,19 +523,19 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<T, Device:
     const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles) {
         launch_blocks(kernel, num_blocks(tiles), tiles.threads, matrix_view(out, batch), a_view, b_view);
     };
+    constexpr bool converts = std::same_as<In, T>;
     if (!aligned) {
-        start(find_kernel<T>("matmul_bf16"), lofi::SMALL_MATMUL_TILES);
+        start(find_kernel<T>(converts ? "matmul_bf16" : "matmul_of_bf16"), lofi::SMALL_MATMUL_TILES);
         return;
     }
-    constexpr size_t small = find_kernel<T>("aligned_matmul_bf16");
-    constexpr size_t large = find_kernel<T>("large_matmul_bf16");
-    static const size_t active_small = max_active_blocks(small, lofi::SMALL_MATMUL_TILES.threads);
-    static const size_t active_large = max_active_blocks(large, lofi::LARGE_MATMUL_TILES.threads);
-    // The GPU computes the blocks in rounds. One with large tiles takes up to twice as long. For 160 random sizes on an
-    // Orin, this choice was 1.3% slower than the best one on average.
-    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
-    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
-    if (small_rounds < 2 * large_rounds) {
+    constexpr size_t small = find_kernel<T>(converts ? "aligned_matmul_bf16" : "aligned_matmul_of_bf16");
+    constexpr size_t large = find_kernel<T>(converts ? "large_matmul_bf16" : "large_matmul_of_bf16");
+    // A large block has up to 4 times as many results as a small one, in about 3 times the time. The GPU computes
+    // blocks in rounds, and a round that isn't full takes about as long. For 260 random sizes on an Orin that weren't
+    // used to find this rule, it was 1% slower than the best choice on average.
+    static const size_t round = max_active_blocks(large, lofi::LARGE_MATMUL_TILES.threads);
+    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + round - 1) / round;
+    if (num_blocks(lofi::SMALL_MATMUL_TILES) <= 3 * large_rounds * round) {
         start(small, lofi::SMALL_MATMUL_TILES);
     } else {
         start(large, lofi::LARGE_MATMUL_TILES);

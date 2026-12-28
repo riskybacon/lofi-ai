@@ -89,7 +89,7 @@ struct MatmulTiles {
     size_t warp_columns;
 };
 
-inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 256, 32, 16};
+inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 128, 32, 32};
 
 /**
  * @brief For large results, because each element is read only half as often

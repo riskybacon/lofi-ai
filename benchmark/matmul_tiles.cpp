@@ -12,7 +12,7 @@
 #include <format>
 #include <iostream>
 #include <random>
-#include <stdexcept>
+#include <stdfloat>
 #include <string>
 #include <vector>
 
@@ -21,7 +21,8 @@
 
 #include "matmul_tiles.hpp"
 
-using CudaTensor = Tensor<float, Device::CUDA>;
+template <typename T>
+using CudaTensor = Tensor<T, Device::CUDA>;
 
 struct Shape {
     lofi::MatmulTiles tiles;
@@ -32,10 +33,11 @@ struct Shape {
         return ((rows + tiles.block - 1) / tiles.block) * ((columns + tiles.block - 1) / tiles.block);
     }
 
-    void start(const CudaTensor &out, const CudaTensor &a, const CudaTensor &b) const {
+    template <typename In>
+    void start(const CudaTensor<float> &out, const CudaTensor<In> &a, const CudaTensor<In> &b) const {
         const extent_type batch = batch_extents(out.extents());
-        const auto view = [&](const CudaTensor &x) {
-            return matrix_view(Elements<const float, Device::CUDA>{x.elements().data, x.elements().layout}, batch);
+        const auto view = [&](const CudaTensor<In> &x) {
+            return matrix_view(Elements<const In, Device::CUDA>{x.elements().data, x.elements().layout}, batch);
         };
         auto out_view = matrix_view(out.elements(), batch);
         auto a_view = view(a);
@@ -47,7 +49,10 @@ struct Shape {
     }
 };
 
-std::vector<Shape> load_shapes() {
+/**
+ * @param type The end of the names of the kernels: float or bf16
+ */
+std::vector<Shape> load_shapes(const std::string &type) {
 #define SHAPE(BLOCK, THREADS, ROWS, COLUMNS)                                                                           \
     Shape { {BLOCK, THREADS, ROWS, COLUMNS}, "tiles_" #BLOCK "_" #THREADS "_" #ROWS "_" #COLUMNS }                     \
     ,
@@ -56,7 +61,7 @@ std::vector<Shape> load_shapes() {
     cudaLibrary_t library = nullptr;
     check_cuda(cudaLibraryLoadFromFile(&library, TILE_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
     for (Shape &shape : shapes) {
-        check_cuda(cudaLibraryGetKernel(&shape.kernel, library, shape.kernel_name.c_str()));
+        check_cuda(cudaLibraryGetKernel(&shape.kernel, library, (shape.kernel_name + "_" + type).c_str()));
     }
     return shapes;
 }
@@ -64,8 +69,9 @@ std::vector<Shape> load_shapes() {
 /**
  * @brief The time of each shape. They take turns, so that a change of the clock affects all of them.
  */
-std::vector<double> median_times(const std::vector<Shape> &shapes, const CudaTensor &out, const CudaTensor &a,
-                                 const CudaTensor &b) {
+template <typename In>
+std::vector<double> median_times(const std::vector<Shape> &shapes, const CudaTensor<float> &out,
+                                 const CudaTensor<In> &a, const CudaTensor<In> &b) {
     using clock = std::chrono::steady_clock;
     const size_t calls = out.size() * b.extents(0) > (1 << 28) ? 5 : 50;
     std::vector<std::vector<double>> times(shapes.size());
@@ -90,15 +96,15 @@ std::vector<double> median_times(const std::vector<Shape> &shapes, const CudaTen
     return medians;
 }
 
-int main() {
+/**
+ * @brief Compare all shapes for one type of the inputs
+ */
+template <typename In>
+void compare(const std::string &type) {
     std::mt19937 gen(42);
-    no_grad ng_;
-    const std::vector<Shape> shapes = load_shapes();
-
-    int cores = 0;
-    check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
-    std::cout << std::format("The GPU has {} cores\n\n{:<12}{:>9}{:>12}{:>24}{:>16}\n", cores, "block", "threads",
-                             "warp", "registers per thread", "blocks per core");
+    const std::vector<Shape> shapes = load_shapes(type);
+    std::cout << std::format("\nInputs in {}\n{:<12}{:>9}{:>12}{:>24}{:>16}\n", type, "block", "threads", "warp",
+                             "registers per thread", "blocks per core");
     for (const Shape &shape : shapes) {
         const auto *const kernel = static_cast<const void *>(shape.kernel);
         cudaFuncAttributes attributes{};
@@ -140,14 +146,28 @@ int main() {
     }
     std::cout << "\n";
     for (const auto &[m, k, n] : cases) {
-        const auto a = Tensor<float>::randn({m, k}, gen).to<Device::CUDA>();
-        const auto b = Tensor<float>::randn({k, n}, gen).to<Device::CUDA>();
-        const auto out = CudaTensor::empty({m, n});
+        const auto random = [&](const extent_type &extents) {
+            const auto x = CudaTensor<In>::empty(extents);
+            copy_elements(x.elements(), Tensor<float>::randn(extents, gen).to<In>().elements());
+            return x;
+        };
+        const auto a = random({m, k});
+        const auto b = random({k, n});
+        const auto out = CudaTensor<float>::empty({m, n});
         std::cout << std::format("{:<22}", std::format("{} x {} x {}", m, k, n));
         for (const double time : median_times(shapes, out, a, b)) {
             std::cout << std::format("{:>10.1f}", time);
         }
         std::cout << std::endl;
     }
+}
+
+int main() {
+    no_grad ng_;
+    int cores = 0;
+    check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
+    std::cout << std::format("The GPU has {} cores\n", cores);
+    compare<float>("float");
+    compare<std::bfloat16_t>("bf16");
     return 0;
 }
