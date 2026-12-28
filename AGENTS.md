@@ -140,20 +140,16 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 CPU first, then CUDA. Update this list when a step is done.
 
 - [x] Correct tests and gradients of `Matrix`, safe layouts
-- [ ] `tensor-graph`: graph, views and element-wise math for `Tensor`. Finished, waits for my review.
-- [ ] `tensor-ops`: sums, indexing, `matmul`, softmax, cross entropy, batch norm, threads, benchmark.
-      Finished, waits for my review. Based on `tensor-graph`, so that one is merged first.
-- [ ] `gpt`: layer norm, attention, Adam, and a GPT that writes Shakespeare. Finished, waits for my
-      review. Based on `tensor-ops`.
-- [ ] `gelu`: `erf`, and the exact GELU, which is faster. Finished, waits for my review. Based on `gpt`.
-- [ ] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul. Finished, waits for
-      my review. Based on `gelu`.
-- [ ] `fused`: GELU, and matmul with an addition, as one operation each. A training step of `gpt` is 12%
-      faster. Finished, waits for my review. Based on `layout`.
+- [x] `tensor-graph`: graph, views and element-wise math for `Tensor`
+- [x] `tensor-ops`: sums, indexing, `matmul`, softmax, cross entropy, batch norm, threads, benchmark
+- [x] `gpt`: layer norm, attention, Adam, and a GPT that writes Shakespeare
+- [x] `gelu`: `erf`, and the exact GELU, which is faster
+- [x] `layout`: layouts and tiles that work on the CPU and the GPU, and a tiled matmul
+- [x] `fused`: GELU, and matmul with an addition, as one operation each
 - [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
       `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
-      step must not be slower than with `Matrix`. Start after both reviews, because it can't be done
-      halfway. The layers in `examples/gpt.hpp` then move to `lofi/nn.hpp`.
+      step must not be slower than with `Matrix`. It can't be done halfway. The
+      layers in `examples/gpt.hpp` then move to `lofi/nn.hpp`.
 - [ ] Train a small GPT on the names. It should get a better test loss than the 2.045 of `mlp`.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`
 - [ ] CUDA. The design isn't decided yet, so discuss it with me first.
