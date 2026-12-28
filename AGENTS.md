@@ -49,6 +49,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - `build/benchmark/training_step` compares the speed of `Tensor` and `Matrix`.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   about 2.045 and 2.064. Changes to the code must not make it worse.
+- `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
+  after all steps is about 1.555.
 
 ## Where things are
 
@@ -60,10 +62,13 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
+| `lofi/optim.hpp` | `Adam` |
 | `lofi/storage.hpp`, `context.hpp`, `engine.hpp` | `MatrixStorage`, `Context` and `Matrix`. Old, don't add to them. |
-| `lofi/nn.hpp`, `lofi/graphviz.hpp`, `examples/` | Still use `Matrix` |
+| `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
+| `lofi/nn.hpp`, `lofi/graphviz.hpp`, other `examples/` | Still use `Matrix` |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
+| `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
 
 ## Design decisions
 
@@ -119,11 +124,12 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] `tensor-graph`: graph, views and element-wise math for `Tensor`. Finished, waits for my review.
 - [ ] `tensor-ops`: sums, indexing, `matmul`, softmax, cross entropy, batch norm, threads, benchmark.
       Finished, waits for my review. Based on `tensor-graph`, so that one is merged first.
+- [ ] `gpt`: layer norm, attention, Adam, and a GPT that writes Shakespeare. Finished, waits for my
+      review. Based on `tensor-ops`.
 - [ ] Switch: the layers, examples, graphviz and PyTorch tests use `Tensor`. Then delete `Matrix`,
       `MatrixStorage` and `Context`. `mlp` and `mlp_bn` must reach the losses above, and a training
       step must not be slower than with `Matrix`. Start after both reviews, because it can't be done
-      halfway.
-- [ ] Transformer parts: layer norm (`standardize()` is most of it), causal mask, Adam, GPT
+      halfway. The layers in `examples/gpt.hpp` then move to `lofi/nn.hpp`.
 - [ ] Train a small GPT on the names. It should get a better test loss than the 2.045 of `mlp`.
 - [ ] Move the layout code to its own library, `lofi-layout`
 - [ ] CUDA. The design isn't decided yet, so discuss it with me first.

@@ -4,6 +4,7 @@ file(GLOB_RECURSE FORMATTED_FILES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/lofi/*.hpp
     ${PROJECT_SOURCE_DIR}/benchmark/*.cpp
     ${PROJECT_SOURCE_DIR}/examples/*.cpp
+    ${PROJECT_SOURCE_DIR}/examples/*.hpp
     ${PROJECT_SOURCE_DIR}/test/*.cpp
 )
 add_test(NAME format COMMAND ${CLANG_FORMAT} --dry-run -Werror ${FORMATTED_FILES})
@@ -45,5 +46,15 @@ add_executable(test_tensor_gradients test_tensor_gradients.cpp)
 target_include_directories(test_tensor_gradients PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_tensor_gradients PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_tensor_gradients COMMAND test_tensor_gradients)
+
+add_executable(test_optim test_optim.cpp)
+target_include_directories(test_optim PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_optim PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_optim COMMAND test_optim)
+
+add_executable(test_gpt test_gpt.cpp)
+target_include_directories(test_gpt PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_gpt PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_gpt COMMAND test_gpt)
 
 add_subdirectory(pytorch)

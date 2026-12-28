@@ -29,7 +29,7 @@ other matrices.
 
 *N-dimensional tensors*: `slice`, `broadcast`, `transpose` and `view` work like in
 PyTorch, without copying. [PYTORCH.md](PYTORCH.md) lists the differences. They
-have all operations that attention needs, with gradients. The layers still use
+have all operations that a GPT needs, with gradients. The older layers still use
 matrices.
 
 *Autograd*: Backward pass differentiation is performed automatically, with the
@@ -64,6 +64,17 @@ make -j
 cd examples
 ./mlp
 ```
+
+To train a small GPT on the plays of Shakespeare, and see what it writes:
+
+```bash
+curl -LO https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+./gpt input.txt
+```
+
+This takes about 25 minutes on 2 CPU cores, and prints a sample every 2 minutes.
+`./gpt input.txt 2000` trains for 2,000 steps instead of 10,000. It also works with
+any other text.
 
 4. Test, from the `build` directory
 ```bash

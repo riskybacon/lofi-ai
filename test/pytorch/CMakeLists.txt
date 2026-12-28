@@ -50,9 +50,18 @@ add_test(NAME compare_random_programs
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs>
 )
 
+# Compares the training of a GPT with PyTorch
+add_executable(train_gpt train_gpt.cpp)
+target_include_directories(train_gpt PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(train_gpt PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME compare_training
+    COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_training.py $<TARGET_FILE:train_gpt> ${CMAKE_SOURCE_DIR}/examples/names.txt
+)
+
 # These need PyTorch. Skip them with `ctest -LE pytorch`.
 set_tests_properties(
     compare_random_programs
+    compare_training
     make_pytorch_fixtures
     build_test_pytorch_equivalence
     test_pytorch_equivalence
