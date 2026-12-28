@@ -20,6 +20,7 @@ A wrong index or size is an error here. It never gives you other elements than t
 | A slice stops before it starts, like `a[3:2]` | Empty | Error |
 | A negative index or dimension, like `a[-1]` or `a.transpose(-2, -1)` | Counts from the end | Error |
 | `matmul` with matrices that BLAS can't read, because their rows and their columns have gaps or are repeated | Copied first | Error. Use `copy()` first. |
+| `matmul` with matrices in BF16 | The result is in BF16 | The result is in `float`, so it isn't rounded again |
 | Number of dimensions | Not limited to 5 | Up to 5, and up to 4 for the result of `a[index]` |
 
 The number of dimensions is limited so that a layout never has to allocate memory.
@@ -28,7 +29,7 @@ BLAS can read new tensors, transposed ones, and parts of them. It can't read `a.
 tensor with three dimensions, for example, because neither the rows nor the columns of this matrix
 are next to each other in memory.
 
-The result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
+Except for `matmul` in BF16, the result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
 `log`, `tanh`, `erf`, `gelu`, `pow` and `backward` don't compile for integers.
 

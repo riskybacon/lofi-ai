@@ -318,7 +318,7 @@ void test_add_matmul() {
                 }
             }
         }
-        add_matmul<T>({actual.data(), out}, {a_data.data(), a}, {b_data.data(), b});
+        add_matmul<T, T>({actual.data(), out}, {a_data.data(), a}, {b_data.data(), b});
         is_equal(actual, expected);
     };
     // Without gaps, and with gaps between the matrices

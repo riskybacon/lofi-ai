@@ -26,6 +26,7 @@ using lofi::TensorView;
 using lofi::THREADS_PER_BLOCK;
 using lofi::TileBuffer;
 using lofi::Tiles;
+using lofi::View;
 
 using bf16 = __nv_bfloat16; // The same bits as std::bfloat16_t
 
@@ -68,10 +69,15 @@ __device__ void elementwise(const Func func, const TensorView<T> &out, const Ten
 
 /**
  * @brief y += x. No element of y may be repeated, because several threads would then change it at the same time.
+ *
+ * If x has more bits than y, the sum is only rounded once.
  */
-template <typename T>
-__device__ void accumulate(const TensorView<T> &y, const TensorView<const T> &x) {
-    for_element_of_thread(y, [&](const auto... position) { y[position...] += x[position...]; });
+template <typename T, typename From>
+__device__ void accumulate(const TensorView<T> &y, const TensorView<const From> &x) {
+    using Sum = std::conditional_t<(sizeof(From) > sizeof(T)), From, T>;
+    for_element_of_thread(y, [&](const auto... position) {
+        y[position...] = static_cast<T>(static_cast<Sum>(y[position...]) + static_cast<Sum>(x[position...]));
+    });
 }
 
 /**
@@ -462,21 +468,21 @@ struct TensorCore {
     float sums[2][4] = {}; //< For columns 0 to 7, and 8 to 15
 
     /**
-     * @brief Read a matrix from shared memory
+     * @brief One instruction reads four matrices with 8 x 8 elements, and each thread gives it the address of one row
      *
-     * @tparam Transposed False for the first matrix of a product, and true for the second one
-     * @param first The first element. The address, and the distance between rows, must be a multiple of 16 bytes.
+     * @tparam Transpose Whether the instruction transposes each of the four
+     * @tparam Swap Whether the second one is right of the first one, and not below it
      */
-    template <bool Transposed>
+    template <bool Transpose, bool Swap>
     static __device__ Input load(const bf16 *first, const size_t stride) {
-        // One instruction reads four matrices with 8 x 8 elements, and each thread gives it the address of one row
         const unsigned lane = threadIdx.x % 32;
         const unsigned matrix = lane / 8;
-        const unsigned row = lane % 8 + matrix % 2 * 8;
-        const unsigned column = matrix / 2 * 8;
-        const auto address = static_cast<unsigned>(__cvta_generic_to_shared(first + row * stride + column));
+        const unsigned below = Swap ? matrix / 2 : matrix % 2;
+        const unsigned right = Swap ? matrix % 2 : matrix / 2;
+        const auto address =
+            static_cast<unsigned>(__cvta_generic_to_shared(first + (lane % 8 + below * 8) * stride + right * 8));
         Input out;
-        if constexpr (Transposed) {
+        if constexpr (Transpose) {
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                          : "=r"(out.x[0]), "=r"(out.x[1]), "=r"(out.x[2]), "=r"(out.x[3])
                          : "r"(address));
@@ -486,6 +492,26 @@ struct TensorCore {
                          : "r"(address));
         }
         return out;
+    }
+
+    /**
+     * @brief Read the first matrix of a product from shared memory
+     *
+     * @tparam Transposed Whether the transposed matrix is in memory
+     * @param first The first element. The address, and the distance between rows, must be a multiple of 16 bytes.
+     */
+    template <bool Transposed>
+    static __device__ Input load_a(const bf16 *first, const size_t stride) {
+        return load<Transposed, Transposed>(first, stride);
+    }
+
+    /**
+     * @brief The same for the second matrix. The instruction for products needs its columns, so this is the other way
+     *        around.
+     */
+    template <bool Transposed>
+    static __device__ Input load_b(const bf16 *first, const size_t stride) {
+        return load<!Transposed, Transposed>(first, stride);
     }
 
     /**
@@ -519,20 +545,59 @@ struct TensorCore {
 };
 
 /**
- * @brief The shared memory of a block, see matmul()
+ * @brief How a matmul with tensor cores works, see matmul()
+ */
+struct MatmulConfig {
+    MatmulTiles tiles;
+    bool aligned;              //< See MatrixView::has_aligned_rows()
+    bool transposed_a = false; //< Whether the transposed matrix is in memory
+    bool transposed_b = false;
+};
+
+/**
+ * @brief The tiles of the inputs, and the shared memory of a block, see matmul()
  *
  * @tparam In The element type of the inputs in GPU memory
  */
-template <MatmulTiles Sizes, typename In>
+template <MatmulConfig Config, typename In>
 struct MatmulBuffers {
-    // How many columns of a and rows of b it contains. More are faster, because the threads wait for each other less
-    // often, but each thread needs registers for the bytes that it reads ahead.
+    // How many columns of a and rows of b are in shared memory. More are faster, because the threads wait for each
+    // other less often, but each thread needs registers for the bytes that it reads ahead.
     static constexpr size_t shared_size = 128 / sizeof(In);
-    static constexpr size_t padding = 8; // See TileBuffer
+    static constexpr size_t block = Config.tiles.block;
 
-    TileBuffer<bf16, Sizes.block, shared_size, padding> a;
-    TileBuffer<bf16, shared_size, Sizes.block, padding> b;
-    TileBuffer<float, 16, 16> out[Sizes.threads / 32]; // One for each warp
+    template <bool SumAlongRows>
+    struct Input {
+        static constexpr size_t rows = SumAlongRows ? block : shared_size;
+        static constexpr size_t columns = SumAlongRows ? shared_size : block;
+
+        using AllTiles = Tiles<rows, columns>;
+        using Iterator = typename AllTiles::template Iterator<SumAlongRows ? 1 : 0>;
+        using Copy = TileCopy<In, rows, columns, Config.tiles.threads, Config.aligned>;
+
+        TileBuffer<bf16, rows, columns, 8> buffer; // With padding, see TileBuffer
+
+        /**
+         * @brief The tiles that belong to one row or column of tiles of the result
+         */
+        static __device__ Iterator tiles(const View<2> &view, const size_t position) {
+            return AllTiles(view).template along < SumAlongRows ? 1 : 0 > (position).begin();
+        }
+
+        /**
+         * @param position In the rows of a or the columns of b
+         * @param k Which term of the sums
+         */
+        __device__ const bf16 *address(const size_t position, const size_t k) {
+            return SumAlongRows ? &buffer[position, k] : &buffer[k, position];
+        }
+    };
+    using A = Input<!Config.transposed_a>;
+    using B = Input<Config.transposed_b>;
+
+    A a;
+    B b;
+    TileBuffer<float, 16, 16> out[Config.tiles.threads / 32]; // One for each warp
 };
 
 /**
@@ -581,14 +646,14 @@ __device__ void write_products(T *out, const Tile &tile, const TensorCore (&prod
 /**
  * @brief The tile of one block, see matmul()
  */
-template <MatmulTiles Sizes, bool Aligned, typename T, typename In>
-__device__ void
-matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
-            const typename Tiles<Sizes.block, Sizes.block>::Tile &out_tile,
-            typename Tiles<Sizes.block, MatmulBuffers<Sizes, In>::shared_size>::template Iterator<1> a_tile,
-            typename Tiles<MatmulBuffers<Sizes, In>::shared_size, Sizes.block>::template Iterator<0> b_tile) {
+template <MatmulConfig Config, typename T, typename In>
+__device__ void matmul_tile(MatmulBuffers<Config, In> &buffers, T *out, const In *a, const In *b,
+                            const typename Tiles<Config.tiles.block, Config.tiles.block>::Tile &out_tile,
+                            typename MatmulBuffers<Config, In>::A::Iterator a_tile,
+                            typename MatmulBuffers<Config, In>::B::Iterator b_tile) {
+    constexpr MatmulTiles Sizes = Config.tiles;
     constexpr size_t size = TensorCore::size;
-    constexpr size_t shared_size = MatmulBuffers<Sizes, In>::shared_size;
+    constexpr size_t shared_size = MatmulBuffers<Config, In>::shared_size;
     constexpr unsigned num_warps = Sizes.threads / 32;
     constexpr unsigned warps_per_row = Sizes.block / Sizes.warp_columns;
     constexpr unsigned part_rows = Sizes.warp_rows / size;
@@ -601,8 +666,8 @@ matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
 
     // All loops over i and j are unrolled, so these arrays are in registers
     TensorCore products[part_rows][part_columns];
-    TileCopy<In, Sizes.block, shared_size, Sizes.threads, Aligned> next_a;
-    TileCopy<In, shared_size, Sizes.block, Sizes.threads, Aligned> next_b;
+    typename MatmulBuffers<Config, In>::A::Copy next_a;
+    typename MatmulBuffers<Config, In>::B::Copy next_b;
     const auto read = [&]() {
         next_a.read(a, *a_tile);
         next_b.read(b, *b_tile);
@@ -613,8 +678,8 @@ matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
         read();
     }
     while (a_tile != end) {
-        next_a.write(buffers.a);
-        next_b.write(buffers.b);
+        next_a.write(buffers.a.buffer);
+        next_b.write(buffers.b.buffer);
         __syncthreads();
         ++a_tile;
         ++b_tile;
@@ -622,18 +687,18 @@ matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
             read(); // The elements arrive while the tensor cores work
         }
 #pragma unroll
-        for (size_t inner = 0; inner < shared_size; inner += size) {
+        for (size_t k = 0; k < shared_size; k += size) {
             TensorCore::Input a_parts[part_rows];
             TensorCore::Input b_parts[part_columns];
 #pragma unroll
             for (unsigned i = 0; i < part_rows; ++i) {
-                a_parts[i] =
-                    TensorCore::load<false>(&buffers.a[warp_row * Sizes.warp_rows + i * size, inner], buffers.a.stride);
+                a_parts[i] = TensorCore::load_a<Config.transposed_a>(
+                    buffers.a.address(warp_row * Sizes.warp_rows + i * size, k), buffers.a.buffer.stride);
             }
 #pragma unroll
             for (unsigned j = 0; j < part_columns; ++j) {
-                b_parts[j] = TensorCore::load<true>(&buffers.b[inner, warp_column * Sizes.warp_columns + j * size],
-                                                    buffers.b.stride);
+                b_parts[j] = TensorCore::load_b<Config.transposed_b>(
+                    buffers.b.address(warp_column * Sizes.warp_columns + j * size, k), buffers.b.buffer.stride);
             }
 #pragma unroll
             for (unsigned i = 0; i < part_rows; ++i) {
@@ -671,15 +736,17 @@ matmul_tile(MatmulBuffers<Sizes, In> &buffers, T *out, const In *a, const In *b,
  * row, and the same tiles of b if they are in the same column. If they form a square, they read the fewest different
  * tiles, and find most of them in the cache.
  *
+ * If a or b is transposed in memory, it is copied to shared memory like that. The instruction that loads it from there
+ * can transpose it.
+ *
+ * @param a With the layout in memory: a.T if Config.transposed_a. The same for b.
  * @param group_rows The number of rows of such a square
  */
-template <MatmulTiles Sizes, bool Aligned, typename T, typename In>
+template <MatmulConfig Config, typename T, typename In>
 __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, const MatrixView<const In> &b,
                        const unsigned group_rows) {
-    constexpr size_t shared_size = MatmulBuffers<Sizes, In>::shared_size;
-    const Tiles<Sizes.block, Sizes.block> out_tiles(out.matrix);
-    const Tiles<Sizes.block, shared_size> a_tiles(a.matrix);
-    const Tiles<shared_size, Sizes.block> b_tiles(b.matrix);
+    using Buffers = MatmulBuffers<Config, In>;
+    const Tiles<Config.tiles.block, Config.tiles.block> out_tiles(out.matrix);
 
     // Which tile of which matrix this block computes
     unsigned block = blockIdx.x;
@@ -699,9 +766,9 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     const unsigned j = next(out.batch.extents(1));
     const unsigned i = block;
 
-    __shared__ MatmulBuffers<Sizes, In> buffers;
-    matmul_tile<Sizes, Aligned>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
-                                a_tiles.template along<1>(row).begin(), b_tiles.template along<0>(column).begin());
+    __shared__ Buffers buffers;
+    matmul_tile<Config>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
+                        Buffers::A::tiles(a.matrix, row), Buffers::B::tiles(b.matrix, column));
 }
 
 // One input
@@ -730,16 +797,18 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
         compute_rows(func, n, team_size, a, b, c, d);                                                                  \
     }
 
-// Products with tensor cores, for inputs with the element type IN
-#define MATMUL_KERNEL(NAME, T, IN, TILES, ALIGNED)                                                                     \
+// Products with tensor cores, for inputs with the element type IN. The others are the numbers of a MatmulConfig.
+#define MATMUL_KERNEL(NAME, T, IN, ...)                                                                                \
     __global__ void NAME##_##T(MatrixView<T> out, MatrixView<const IN> a, MatrixView<const IN> b,                      \
                                unsigned group_rows) {                                                                  \
-        matmul<TILES, ALIGNED>(out, a, b, group_rows);                                                                 \
+        matmul<MatmulConfig{__VA_ARGS__}>(out, a, b, group_rows);                                                      \
     }
 
 // For all types, also for BF16, which only matrices and their gradients need
 #define BASIC_KERNELS(T)                                                                                               \
-    __global__ void accumulate_##T(TensorView<T> y, TensorView<const T> x) { accumulate(y, x); }                       \
+    __global__ void accumulate_float_##T(TensorView<T> y, TensorView<const float> x) { accumulate(y, x); }             \
+    __global__ void accumulate_double_##T(TensorView<T> y, TensorView<const double> x) { accumulate(y, x); }           \
+    __global__ void accumulate_bf16_##T(TensorView<T> y, TensorView<const bf16> x) { accumulate(y, x); }               \
     __global__ void sum_##T(TensorView<T> out, TensorView<const T> first, TensorView<const T> part, size_t part_size,  \
                             size_t n, ssize_t stride, unsigned team_size) {                                            \
         sum(out, first, part, part_size, n, stride, team_size);                                                        \
@@ -774,6 +843,10 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     MATMUL_KERNEL(matmul_of_bf16, T, bf16, lofi::SMALL_MATMUL_TILES, false)                                            \
     MATMUL_KERNEL(aligned_matmul_of_bf16, T, bf16, lofi::SMALL_MATMUL_TILES, true)                                     \
     MATMUL_KERNEL(large_matmul_of_bf16, T, bf16, lofi::LARGE_MATMUL_TILES, true)                                       \
+    MATMUL_KERNEL(aligned_matmul_of_transposed_a, T, bf16, lofi::SMALL_MATMUL_TILES, true, true, false)                \
+    MATMUL_KERNEL(large_matmul_of_transposed_a, T, bf16, lofi::LARGE_MATMUL_TILES, true, true, false)                  \
+    MATMUL_KERNEL(aligned_matmul_of_transposed_b, T, bf16, lofi::SMALL_MATMUL_TILES, true, false, true)                \
+    MATMUL_KERNEL(large_matmul_of_transposed_b, T, bf16, lofi::LARGE_MATMUL_TILES, true, false, true)                  \
     KERNEL_1(add_number, T, lofi::AddNumber<T>)                                                                        \
     KERNEL_1(multiply_number, T, lofi::MultiplyNumber<T>)                                                              \
     KERNEL_1(divide_number, T, lofi::DivideNumber<T>)                                                                  \

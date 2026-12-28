@@ -95,10 +95,11 @@ class Buffer {
     }
 
     /**
-     * @brief Add x to the elements that layout contains. If it repeats an element, this adds the sum of its copies.
+     * @brief Add x to the elements that layout contains, which have type T. If it repeats an element, this adds the
+     *        sum of its copies.
      */
-    template <typename T, Device D>
-    void add(const Layout &layout, const Elements<T, D> &x) {
+    template <typename T, typename From, Device D>
+    void add(const Layout &layout, const Elements<From, D> &x) {
         add_elements(Elements<T, D>{values<T, D>(), layout}, x);
         mark_changed();
     }

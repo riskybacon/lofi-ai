@@ -168,9 +168,12 @@ class Tensor {
 
         /**
          * @brief Add g to the gradient. If this operand was broadcast, the copies of each element are added up.
+         *
+         * g can have another type, because converting it here saves a temporary tensor.
          */
-        void add_grad(const Tensor &g) const {
-            node_.grad->add(or_throw(node_.grad_layout.broadcast(g.extents())), g.elements());
+        template <typename From>
+        void add_grad(const Tensor<From, D> &g) const {
+            node_.grad->template add<T>(or_throw(node_.grad_layout.broadcast(g.extents())), g.elements());
         }
 
         /**
@@ -185,13 +188,24 @@ class Tensor {
          * @brief Add the matrix product a @ b to the gradient, without a temporary tensor if possible
          */
         void add_matmul(const Tensor &a, const Tensor &b) const {
-            const bool overlaps = a.node_->data == node_.grad || b.node_->data == node_.grad;
-            if (overlaps || !blas_matrix(node_.grad_layout)) {
-                add_grad(matmul(a, b));
-                return;
+            if constexpr (std::same_as<product_type<T>, T>) {
+                const bool overlaps = a.node_->data == node_.grad || b.node_->data == node_.grad;
+                if (overlaps || !blas_matrix(node_.grad_layout)) {
+                    add_grad(matmul(a, b));
+                    return;
+                }
+                ::add_matmul(grad().elements(), a.elements(), b.elements());
+                node_.grad->mark_changed();
+            } else {
+                // Everything is added up before it is rounded to the type of the gradient
+                if (node_.layout.extents() == matmul_extents(a.extents(), b.extents())) {
+                    add_grad(a.product(b));
+                    return;
+                }
+                const Tensor<product_type<T>, D> sums(node_.layout.extents());
+                ::add_matmul(sums.elements(), a.elements(), b.elements());
+                add_grad(sums);
             }
-            ::add_matmul(grad().elements(), a.elements(), b.elements());
-            node_.grad->mark_changed();
         }
     };
 
@@ -245,6 +259,38 @@ class Tensor {
     }
 
     /**
+     * @brief This tensor @ y, without adding it to the graph
+     */
+    Tensor<product_type<T>, D> product(const Tensor &y) const {
+        using Out = Tensor<product_type<T>, D>;
+        const extent_type extents = matmul_extents(this->extents(), y.extents());
+        if (y.extents(y.rank() - 2) == 0) {
+            return Out(extents); // Sums without terms are 0
+        }
+        const Out out = Out::empty(extents);
+        ::add_matmul(out.elements(), elements(), y.elements(), Before::Overwrite);
+        return out;
+    }
+
+    /**
+     * @brief This tensor @ y, or this tensor @ y + z, see matmul() and matmul_add()
+     */
+    template <std::same_as<Tensor<product_type<T>, D>>... Z>
+    Tensor<product_type<T>, D> recorded_product(const Tensor &y, const Z &...z) const {
+        const auto out = product(y);
+        (out.node_->data->template add<product_type<T>>(out.layout(), z.elements().broadcast(out.extents())), ...);
+        return Tensor<product_type<T>, D>::record(
+            sizeof...(Z) == 0 ? "@" : "@+", out,
+            [](auto out, auto x, auto y, auto... z) {
+                const auto g = out.grad().template to<T>();
+                x.add_matmul(g, y.data().mT());
+                y.add_matmul(x.data().mT(), g);
+                (z.add_grad(out.grad()), ...);
+            },
+            *this, y, z...);
+    }
+
+    /**
      * @brief The extents after an operation such as sum() has joined all elements along an axis
      */
     extent_type reduced_extents(const size_t axis, const KeepDim keepdim) const {
@@ -267,7 +313,7 @@ class Tensor {
     Tensor sum_to(const extent_type &kept, const extent_type &out_extents) const {
         Tensor out(out_extents);
         // Broadcast to the extents of this tensor, out contains each sum once for each of its elements
-        out.node_->data->add(or_throw(or_throw(Layout::create(kept)).broadcast(extents())), elements());
+        out.node_->data->template add<T>(or_throw(or_throw(Layout::create(kept)).broadcast(extents())), elements());
         return record(
             "sum", out,
             [kept, extents = extents()](auto out, auto x) { x.add_grad(out.grad().view(kept).broadcast(extents)); },
@@ -545,7 +591,7 @@ class Tensor {
         }
         node_->shares_grad = false;
         node_->backward = [in_parent](Node &out) {
-            out.prev[0]->grad->add(in_parent, Elements<T, D>{out.grad->values<T, D>(), out.grad_layout});
+            out.prev[0]->grad->template add<T>(in_parent, Elements<T, D>{out.grad->values<T, D>(), out.grad_layout});
         };
     }
 
@@ -580,7 +626,7 @@ class Tensor {
 
         // A copy, because gradient can be a gradient that changes below, like in y.backward(y.grad())
         const Tensor start(extents());
-        start.node_->data->add(start.layout(), gradient.elements());
+        start.node_->data->template add<T>(start.layout(), gradient.elements());
 
         const auto nodes = topological_order(node_);
         for (const auto *node : nodes) {
@@ -589,7 +635,7 @@ class Tensor {
             }
         }
 
-        node_->grad->add(node_->grad_layout, start.elements());
+        node_->grad->template add<T>(node_->grad_layout, start.elements());
 
         no_grad ng_; // The math in backward functions must not become part of the graph
         for (auto *node : nodes) {
@@ -724,8 +770,7 @@ class Tensor {
             const auto out = Tensor<To, D>::empty(extents());
             convert_elements(out.elements(), elements());
             if constexpr (std::floating_point<To> && std::floating_point<T>) {
-                return Tensor<To, D>::record(
-                    "to", out, [](auto out, auto x) { x.add_grad(out.grad().template to<T>()); }, *this);
+                return Tensor<To, D>::record("to", out, [](auto out, auto x) { x.add_grad(out.grad()); }, *this);
             } else {
                 return out;
             }
@@ -853,19 +898,13 @@ class Tensor {
      *
      * The last two dimensions are the matrices, and the others are broadcast. BLAS has to be able to
      * read the matrices. It is an error if it can't, and then copy() helps.
+     *
+     * The product of matrices in std::bfloat16_t is in float, because the sums need more bits.
      */
-    friend Tensor matmul(const Tensor &x, const Tensor &y)
+    friend Tensor<product_type<T>, D> matmul(const Tensor &x, const Tensor &y)
         requires std::floating_point<T>
     {
-        const Tensor out(matmul_extents(x.extents(), y.extents()));
-        ::add_matmul(out.elements(), x.elements(), y.elements());
-        return record(
-            "@", out,
-            [](auto out, auto x, auto y) {
-                x.add_matmul(out.grad(), y.data().mT());
-                y.add_matmul(x.data().mT(), out.grad());
-            },
-            x, y);
+        return x.recorded_product(y);
     }
 
     /**
@@ -873,20 +912,10 @@ class Tensor {
      *
      * z can be broadcast to the extents of x @ y, like the bias of a linear layer.
      */
-    friend Tensor matmul_add(const Tensor &x, const Tensor &y, const Tensor &z)
+    friend Tensor<product_type<T>, D> matmul_add(const Tensor &x, const Tensor &y, const Tensor<product_type<T>, D> &z)
         requires std::floating_point<T>
     {
-        const Tensor out(matmul_extents(x.extents(), y.extents()));
-        ::add_matmul(out.elements(), x.elements(), y.elements());
-        out.node_->data->add(out.layout(), z.elements().broadcast(out.extents()));
-        return record(
-            "@+", out,
-            [](auto out, auto x, auto y, auto z) {
-                x.add_matmul(out.grad(), y.data().mT());
-                y.add_matmul(x.data().mT(), out.grad());
-                z.add_grad(out.grad());
-            },
-            x, y, z);
+        return x.recorded_product(y, z);
     }
 
     /**

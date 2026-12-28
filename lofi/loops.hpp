@@ -6,6 +6,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -166,11 +167,12 @@ void for_each_element(Func func, const Elements<T> &...arrays) {
 }
 
 /**
- * @brief y += x for each element
+ * @brief y += x for each element. If x has more bits than y, the sum is only rounded once.
  */
-template <typename T>
-void add_elements(const Elements<T> &y, const Elements<T> &x) {
-    for_each_element([](T &y, const T &x) { y += x; }, y, x);
+template <typename T, typename From>
+void add_elements(const Elements<T> &y, const Elements<From> &x) {
+    using Sum = std::conditional_t<(sizeof(From) > sizeof(T)), From, T>;
+    for_each_element([](T &y, const From &x) { y = static_cast<T>(static_cast<Sum>(y) + static_cast<Sum>(x)); }, y, x);
 }
 
 /**

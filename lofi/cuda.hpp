@@ -133,7 +133,9 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 39> kernel_operations = {"accumulate",
+inline constexpr std::array<std::string_view, 45> kernel_operations = {"accumulate_float",
+                                                                       "accumulate_double",
+                                                                       "accumulate_bf16",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
@@ -169,6 +171,10 @@ inline constexpr std::array<std::string_view, 39> kernel_operations = {"accumula
                                                                        "matmul_of_bf16",
                                                                        "aligned_matmul_of_bf16",
                                                                        "large_matmul_of_bf16",
+                                                                       "aligned_matmul_of_transposed_a",
+                                                                       "large_matmul_of_transposed_a",
+                                                                       "aligned_matmul_of_transposed_b",
+                                                                       "large_matmul_of_transposed_b",
                                                                        "to_float",
                                                                        "to_double",
                                                                        "to_bf16"};
@@ -176,8 +182,9 @@ inline constexpr std::array<std::string_view, 39> kernel_operations = {"accumula
 /**
  * @brief The ones that also have a kernel for BF16. Only matrices and their gradients need this type.
  */
-inline constexpr std::array<std::string_view, 7> bf16_kernel_operations = {"accumulate", "sum",       "fill",   "copy",
-                                                                           "to_float",   "to_double", "to_bf16"};
+inline constexpr std::array<std::string_view, 9> bf16_kernel_operations = {
+    "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "fill", "copy",
+    "to_float",         "to_double",         "to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -420,24 +427,25 @@ std::pair<std::shared_ptr<T[]>, Layout> sum_along(const Elements<const T, Device
 /**
  * @brief y += x for each element. If y repeats an element, this adds the sum of its copies.
  */
-template <typename T>
-void add_elements(const Elements<T, Device::CUDA> &y, const Elements<T, Device::CUDA> &x) {
+template <typename T, typename From>
+void add_elements(const Elements<T, Device::CUDA> &y, const Elements<From, Device::CUDA> &x) {
     if (y.layout.size() == 0) {
         return;
     }
     auto [y_layout, x_layout] = join_dims({y.layout, x.layout}); // So that there are fewer axes to sum over
-    const T *x_data = x.data;
-    std::shared_ptr<T[]> sums;
+    const From *x_data = x.data;
+    std::shared_ptr<From[]> sums;
     for (size_t axis = 0; axis < MAX_RANK; ++axis) {
         if (y_layout.strides(axis) == 0 && y_layout.extents(axis) > 1) {
-            std::tie(sums, x_layout) = sum_along<T>({x_data, x_layout}, axis);
+            std::tie(sums, x_layout) = sum_along<From>({x_data, x_layout}, axis);
             x_data = sums.get();
             y_layout = or_throw(y_layout.select(axis, 0, KeepDim::True));
         }
     }
     const auto [y_view, x_view] =
-        kernel_views(Elements<T, Device::CUDA>{y.data, y_layout}, Elements<const T, Device::CUDA>{x_data, x_layout});
-    launch(find_kernel<T>("accumulate"), y_layout.size(), y_view, x_view);
+        kernel_views(Elements<T, Device::CUDA>{y.data, y_layout}, Elements<const From, Device::CUDA>{x_data, x_layout});
+    constexpr std::array operations = {"accumulate_float", "accumulate_double", "accumulate_bf16"};
+    launch(find_kernel<T>(operations[kernel_type<From>()]), y_layout.size(), y_view, x_view);
 }
 
 /**
@@ -465,32 +473,40 @@ inline cublasHandle_t cublas_handle() {
 }
 
 /**
- * @brief out += a @ b for num matrices, see the version for the CPU
+ * @brief out += a @ b for num matrices, or out = a @ b, see the version for the CPU
  *
  * cuBLAS reads matrices column by column, so for it, all of ours are transposed: it computes
  * out.T += b.T @ a.T, and n and m change places.
+ *
+ * @param gemm The function of cuBLAS for these element types, with everything between its handle and its flags
  */
-template <typename T>
-    requires std::same_as<T, float> || std::same_as<T, double>
-void add_products(const BlasMatrices<T, Device::CUDA> &out, const BlasMatrices<T, Device::CUDA> &a,
-                  const BlasMatrices<T, Device::CUDA> &b, const int m, const int n, const int k, const size_t num) {
-    constexpr auto gemm = [] {
-        if constexpr (std::same_as<T, float>) {
-            return cublasSgemmStridedBatched;
-        } else {
-            return cublasDgemmStridedBatched;
-        }
-    }();
+template <typename T, typename In, typename Gemm>
+void cublas_products(const BlasMatrices<T, Device::CUDA> &out, const BlasMatrices<In, Device::CUDA> &a,
+                     const BlasMatrices<In, Device::CUDA> &b, const int m, const int n, const int k, const size_t num,
+                     const Before before, const Gemm gemm) {
     const auto order = [](const BlasMatrix &x) { return x.order == CblasNoTrans ? CUBLAS_OP_N : CUBLAS_OP_T; };
     // cuBLAS computes a batch at the same time, so it can't add several products to the same matrix
     const size_t batch = out.distance == 0 ? 1 : std::min<size_t>(num, std::numeric_limits<int>::max());
     const T one = 1;
+    const T beta = before == Before::Add ? 1 : 0;
     for (size_t i = 0; i < num; i += batch) {
         const auto matrix = [i](const auto &x) { return x.data + static_cast<ssize_t>(i) * x.distance; };
         check_cublas(gemm(cublas_handle(), order(b.as), order(a.as), n, m, k, &one, matrix(b), b.as.stride, b.distance,
-                          matrix(a), a.as.stride, a.distance, &one, matrix(out), out.as.stride, out.distance,
+                          matrix(a), a.as.stride, a.distance, &beta, matrix(out), out.as.stride, out.distance,
                           static_cast<int>(std::min(batch, num - i))));
     }
+}
+
+inline void add_products(const BlasMatrices<float, Device::CUDA> &out, const BlasMatrices<float, Device::CUDA> &a,
+                         const BlasMatrices<float, Device::CUDA> &b, const int m, const int n, const int k,
+                         const size_t num, const Before before) {
+    cublas_products(out, a, b, m, n, k, num, before, cublasSgemmStridedBatched);
+}
+
+inline void add_products(const BlasMatrices<double, Device::CUDA> &out, const BlasMatrices<double, Device::CUDA> &a,
+                         const BlasMatrices<double, Device::CUDA> &b, const int m, const int n, const int k,
+                         const size_t num, const Before before) {
+    cublas_products(out, a, b, m, n, k, num, before, cublasDgemmStridedBatched);
 }
 
 /**
@@ -531,12 +547,50 @@ inline unsigned matmul_group_rows(const size_t active_blocks) {
 }
 
 /**
+ * @brief The number of blocks for num matrices with m x n results
+ */
+inline size_t num_matmul_blocks(const lofi::MatmulTiles &tiles, const size_t num, const size_t m, const size_t n) {
+    const auto count = [&](const size_t extent) { return (extent + tiles.block - 1) / tiles.block; };
+    return num * count(m) * count(n);
+}
+
+/**
+ * @brief Start a matmul with tensor cores, with the tiles that are probably faster. See matmul() in kernels.cu.
+ *
+ * @tparam Small The number of the kernel with SMALL_MATMUL_TILES
+ * @tparam Large The same for LARGE_MATMUL_TILES
+ * @param num How many matrices there are, with m x n results that are sums with k terms
+ */
+template <size_t Small, size_t Large, typename T, typename In>
+void launch_matmul(const lofi::MatrixView<T> &out, const lofi::MatrixView<const In> &a,
+                   const lofi::MatrixView<const In> &b, const size_t num, const size_t m, const size_t n,
+                   const size_t k) {
+    const auto num_blocks = [&](const lofi::MatmulTiles &tiles) { return num_matmul_blocks(tiles, num, m, n); };
+    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles, const size_t active_blocks) {
+        launch_blocks(kernel, num_blocks(tiles), tiles.threads, out, a, b, matmul_group_rows(active_blocks));
+    };
+    // Large blocks read each element less often, which doesn't help if the sums are short. Otherwise, the number of
+    // rounds decides, because a round that isn't full takes about as long. A round of large blocks takes a bit longer
+    // than one of small blocks. For 1,000 random sizes on an Orin, this was about 1% slower than the best choice on
+    // average.
+    static const size_t active_small = max_active_blocks(get_kernel(Small), lofi::SMALL_MATMUL_TILES.threads);
+    static const size_t active_large = max_active_blocks(get_kernel(Large), lofi::LARGE_MATMUL_TILES.threads);
+    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
+    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
+    if (k <= lofi::LARGE_MATMUL_TILES.block || 4 * small_rounds < 5 * large_rounds) {
+        start(Small, lofi::SMALL_MATMUL_TILES, active_small);
+    } else {
+        start(Large, lofi::LARGE_MATMUL_TILES, active_large);
+    }
+}
+
+/**
  * @brief out = a @ b with tensor cores, which multiply 16-bit floats (BF16)
  *
  * a and b are rounded to BF16 if they aren't in it yet. If they are, this is faster, because it reads less memory.
  *
- * Unlike add_matmul(), this can read any layout, for example with gaps between columns. It is slower for those, and for
- * rows whose distance isn't a multiple of 16 bytes.
+ * Unlike add_matmul(), this can read any layout, for example with gaps between columns. It is slower for those, for
+ * transposed matrices, and for rows whose distance isn't a multiple of 16 bytes.
  */
 template <typename T, typename In>
     requires std::same_as<In, T> || std::same_as<In, std::bfloat16_t>
@@ -548,43 +602,83 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<In, Device
         return;
     }
     const extent_type batch = batch_extents(extents);
-    const auto num_blocks = [&](const lofi::MatmulTiles &tiles) {
-        const auto count = [&](const size_t extent) { return (extent + tiles.block - 1) / tiles.block; };
-        return num_elements(batch) * count(extents[extents.size() - 2]) * count(extents[extents.size() - 1]);
-    };
     const auto as_input = [&](const auto &x) {
         return matrix_view(Elements<const In, Device::CUDA>{x.data, x.layout}, batch);
     };
     const auto a_view = as_input(a);
     const auto b_view = as_input(b);
     const bool aligned = a_view.has_aligned_rows() && b_view.has_aligned_rows();
-    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles, const size_t active_blocks) {
-        launch_blocks(kernel, num_blocks(tiles), tiles.threads, matrix_view(out, batch), a_view, b_view,
-                      matmul_group_rows(active_blocks));
-    };
+    const size_t num = num_elements(batch);
+    const size_t m = extents[extents.size() - 2];
+    const size_t n = extents[extents.size() - 1];
     constexpr bool converts = std::same_as<In, T>;
-    if (!aligned) {
+    if (aligned) {
+        constexpr size_t small = find_kernel<T>(converts ? "aligned_matmul_bf16" : "aligned_matmul_of_bf16");
+        constexpr size_t large = find_kernel<T>(converts ? "large_matmul_bf16" : "large_matmul_of_bf16");
+        launch_matmul<small, large>(matrix_view(out, batch), a_view, b_view, num, m, n,
+                                    a.layout.extents(a.layout.rank() - 1));
+    } else {
+        const lofi::MatmulTiles &tiles = lofi::SMALL_MATMUL_TILES;
         constexpr size_t kernel = find_kernel<T>(converts ? "matmul_bf16" : "matmul_of_bf16");
-        static const size_t active_blocks = max_active_blocks(get_kernel(kernel), lofi::SMALL_MATMUL_TILES.threads);
-        start(kernel, lofi::SMALL_MATMUL_TILES, active_blocks);
+        static const size_t active_blocks = max_active_blocks(get_kernel(kernel), tiles.threads);
+        launch_blocks(kernel, num_matmul_blocks(tiles, num, m, n), tiles.threads, matrix_view(out, batch), a_view,
+                      b_view, matmul_group_rows(active_blocks));
+    }
+}
+
+/**
+ * @brief out += a @ b for num matrices in BF16, or out = a @ b, see the version for the CPU
+ */
+inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
+                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &a,
+                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &b, const int m, const int n, const int k,
+                         const size_t num, const Before before) {
+    // The rows and columns in memory. If a matrix is transposed, its columns are next to each other.
+    const auto view = []<typename T>(const BlasMatrices<T, Device::CUDA> &x, const int rows, const int columns,
+                                     const size_t num) {
+        const bool transposed = x.as.order == CblasTrans;
+        const extent_type extents = {static_cast<size_t>(transposed ? columns : rows),
+                                     static_cast<size_t>(transposed ? rows : columns)};
+        const Layout firsts = or_throw(Layout::create({1, 1, num}, {0, 0, x.distance}, 0));
+        const Layout matrix = or_throw(Layout::create(extents, {x.as.stride, 1}, 0));
+        return lofi::MatrixView<T>{x.data, or_throw(lofi::View<MAX_RANK - 2>::create(firsts)),
+                                   or_throw(lofi::View<2>::create(matrix))};
+    };
+    const auto a_view = view(BlasMatrices<const std::bfloat16_t, Device::CUDA>{a.data, a.as, a.distance}, m, k, num);
+    const auto b_view = view(BlasMatrices<const std::bfloat16_t, Device::CUDA>{b.data, b.as, b.distance}, k, n, num);
+    const bool transposed_a = a.as.order == CblasTrans;
+    const bool transposed_b = b.as.order == CblasTrans;
+
+    // On an Orin, our kernels take about 0.75 to 1.0 of the time of cuBLAS for sums with up to 512 terms. For longer
+    // ones, cuBLAS is often faster. For 330 random sizes, this was 3% slower than the best choice on average.
+    if (k <= 512 && before == Before::Overwrite && !(transposed_a && transposed_b) && a_view.has_aligned_rows() &&
+        b_view.has_aligned_rows()) {
+        const auto launch = [&]<size_t Small, size_t Large>() {
+            launch_matmul<Small, Large>(view(out, m, n, num), a_view, b_view, num, static_cast<size_t>(m),
+                                        static_cast<size_t>(n), static_cast<size_t>(k));
+        };
+        if (transposed_a) {
+            launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_a"),
+                                       find_kernel<float>("large_matmul_of_transposed_a")>();
+        } else if (transposed_b) {
+            launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_b"),
+                                       find_kernel<float>("large_matmul_of_transposed_b")>();
+        } else {
+            launch.template
+            operator()<find_kernel<float>("aligned_matmul_of_bf16"), find_kernel<float>("large_matmul_of_bf16")>();
+        }
         return;
     }
-    constexpr size_t small = find_kernel<T>(converts ? "aligned_matmul_bf16" : "aligned_matmul_of_bf16");
-    constexpr size_t large = find_kernel<T>(converts ? "large_matmul_bf16" : "large_matmul_of_bf16");
-    // Large blocks read each element less often, which doesn't help if the sums are short. Otherwise, the number of
-    // rounds decides, because a round that isn't full takes about as long. A round of large blocks takes a bit longer
-    // than one of small blocks. For 1,000 random sizes on an Orin, this was about 1% slower than the best choice on
-    // average.
-    static const size_t active_small = max_active_blocks(get_kernel(small), lofi::SMALL_MATMUL_TILES.threads);
-    static const size_t active_large = max_active_blocks(get_kernel(large), lofi::LARGE_MATMUL_TILES.threads);
-    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
-    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
-    const bool short_sums = a.layout.extents(a.layout.rank() - 1) <= lofi::LARGE_MATMUL_TILES.block;
-    if (short_sums || 4 * small_rounds < 5 * large_rounds) {
-        start(small, lofi::SMALL_MATMUL_TILES, active_small);
-    } else {
-        start(large, lofi::LARGE_MATMUL_TILES, active_large);
-    }
+    const auto gemm = [](const cublasHandle_t handle, const cublasOperation_t a_order, const cublasOperation_t b_order,
+                         const int m, const int n, const int k, const float *alpha, const std::bfloat16_t *a,
+                         const int a_stride, const ssize_t a_distance, const std::bfloat16_t *b, const int b_stride,
+                         const ssize_t b_distance, const float *beta, float *out, const int out_stride,
+                         const ssize_t out_distance, const int num) {
+        return cublasGemmStridedBatchedEx(handle, a_order, b_order, m, n, k, alpha, a, CUDA_R_16BF, a_stride,
+                                          a_distance, b, CUDA_R_16BF, b_stride, b_distance, beta, out, CUDA_R_32F,
+                                          out_stride, out_distance, num, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+    };
+    cublas_products(out, a, b, m, n, k, num, before, gemm);
 }
 
 /**

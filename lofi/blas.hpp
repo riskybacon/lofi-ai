@@ -6,10 +6,16 @@
 
 #include <algorithm>
 #include <climits>
+#include <concepts>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <vector>
+
+#if __has_include(<stdfloat>)
+#include <stdfloat>
+#endif
 
 #include <cblas.h>
 
@@ -74,14 +80,40 @@ inline std::optional<BlasMatrix> blas_matrix(const Layout &layout) {
     return std::nullopt;
 }
 
+/**
+ * @brief The element type of a @ b, if a and b have type T
+ *
+ * Sums of products of 16-bit floats would lose many small terms, so they have 32 bits. Tensor cores also compute them
+ * like that.
+ */
+template <typename T>
+struct ProductType {
+    using type = T;
+};
+#ifdef __STDCPP_BFLOAT16_T__
+template <>
+struct ProductType<std::bfloat16_t> {
+    using type = float;
+};
+#endif
+template <typename T>
+using product_type = typename ProductType<T>::type;
+
+/**
+ * @brief What happens to the elements that the result of a matrix product had before
+ */
+enum class Before { Add, Overwrite };
+
 inline void gemm(const BlasMatrix a_as, const BlasMatrix b_as, const int m, const int n, const int k, const float *a,
-                 const float *b, float *out, const int out_stride) {
-    cblas_sgemm(CblasRowMajor, a_as.order, b_as.order, m, n, k, 1, a, a_as.stride, b, b_as.stride, 1, out, out_stride);
+                 const float *b, const float beta, float *out, const int out_stride) {
+    cblas_sgemm(CblasRowMajor, a_as.order, b_as.order, m, n, k, 1, a, a_as.stride, b, b_as.stride, beta, out,
+                out_stride);
 }
 
 inline void gemm(const BlasMatrix a_as, const BlasMatrix b_as, const int m, const int n, const int k, const double *a,
-                 const double *b, double *out, const int out_stride) {
-    cblas_dgemm(CblasRowMajor, a_as.order, b_as.order, m, n, k, 1, a, a_as.stride, b, b_as.stride, 1, out, out_stride);
+                 const double *b, const double beta, double *out, const int out_stride) {
+    cblas_dgemm(CblasRowMajor, a_as.order, b_as.order, m, n, k, 1, a, a_as.stride, b, b_as.stride, beta, out,
+                out_stride);
 }
 
 /**
@@ -97,16 +129,35 @@ struct BlasMatrices {
 };
 
 /**
- * @brief out += a @ b for num matrices, one after the other. The rows of out must not have gaps.
+ * @brief out += a @ b for num matrices, one after the other, or out = a @ b. The rows of out must not have gaps.
  *
  * a has m rows, b has n columns, and k is the size that they share. The version for the GPU is in lofi/cuda.hpp.
  */
-template <typename T>
-void add_products(const BlasMatrices<T, Device::CPU> &out, const BlasMatrices<T, Device::CPU> &a,
-                  const BlasMatrices<T, Device::CPU> &b, const int m, const int n, const int k, const size_t num) {
+template <typename T, typename In>
+void add_products(const BlasMatrices<T, Device::CPU> &out, const BlasMatrices<In, Device::CPU> &a,
+                  const BlasMatrices<In, Device::CPU> &b, const int m, const int n, const int k, const size_t num,
+                  const Before before) {
+    const T beta = before == Before::Add ? 1 : 0;
     for (size_t i = 0; i < num; ++i) {
         const auto matrix = [i](const auto &x) { return x.data + static_cast<ssize_t>(i) * x.distance; };
-        gemm(a.as, b.as, m, n, k, matrix(a), matrix(b), matrix(out), out.as.stride);
+        if constexpr (std::same_as<T, In>) {
+            gemm(a.as, b.as, m, n, k, matrix(a), matrix(b), beta, matrix(out), out.as.stride);
+        } else {
+            // Not every BLAS has products of 16-bit floats, so this converts them first
+            const auto convert = [&](const auto &x, const int rows, const int columns) {
+                const auto n_rows = static_cast<size_t>(x.as.order == CblasNoTrans ? rows : columns);
+                const auto n_columns = static_cast<size_t>(x.as.order == CblasNoTrans ? columns : rows);
+                std::vector<T> values(n_rows * n_columns);
+                for (size_t row = 0; row < n_rows; ++row) {
+                    const In *const from = matrix(x) + row * static_cast<size_t>(x.as.stride);
+                    std::copy_n(from, n_columns, values.data() + row * n_columns);
+                }
+                return std::pair{std::move(values), BlasMatrix{x.as.order, static_cast<int>(n_columns)}};
+            };
+            const auto [a_values, a_as] = convert(a, m, k);
+            const auto [b_values, b_as] = convert(b, k, n);
+            gemm(a_as, b_as, m, n, k, a_values.data(), b_values.data(), beta, matrix(out), out.as.stride);
+        }
     }
 }
 
@@ -139,11 +190,15 @@ inline extent_type matmul_extents(const extent_type &a, const extent_type &b) {
  * The dimensions before the last two are broadcast. If this repeats a matrix of out, all products
  * that belong to it are added up. out must not overlap with a or b.
  *
+ * With Before::Overwrite, this is out = a @ b. Then nothing in out may be repeated, and the sums need at least one
+ * term.
+ *
  * This calls BLAS as few times as it can, because small matrices are slow: each call has a fixed cost,
  * and only uses one core.
  */
-template <typename T, Device D = Device::CPU>
-void add_matmul(const Elements<T, D> &out, const Elements<T, D> &a, const Elements<T, D> &b) {
+template <typename T, typename In, Device D = Device::CPU>
+void add_matmul(const Elements<T, D> &out, const Elements<In, D> &a, const Elements<In, D> &b,
+                const Before before = Before::Add) {
     const extent_type product = matmul_extents(a.layout.extents(), b.layout.extents());
     const extent_type batch = or_throw(broadcast_extents(batch_extents(out.layout.extents()), batch_extents(product)));
     const size_t m = product[product.size() - 2];
@@ -180,8 +235,8 @@ void add_matmul(const Elements<T, D> &out, const Elements<T, D> &a, const Elemen
     for_each_row({outs.firsts, lhs.firsts, rhs.firsts},
                  [&](const auto &offsets, const auto &strides, const size_t num) {
                      const BlasMatrices<T, D> out_i{out.data + offsets[0], outs.as, strides[0]};
-                     const BlasMatrices<T, D> a_i{a.data + offsets[1], lhs.as, strides[1]};
-                     const BlasMatrices<T, D> b_i{b.data + offsets[2], rhs.as, strides[2]};
+                     const BlasMatrices<In, D> a_i{a.data + offsets[1], lhs.as, strides[1]};
+                     const BlasMatrices<In, D> b_i{b.data + offsets[2], rhs.as, strides[2]};
 
                      // Each product has the same b: the rows of all a, one below the other, give the rows of all out
                      const bool join_rows = strides[2] == 0 && lhs.as.continues(CblasNoTrans, m, strides[1]) &&
@@ -191,12 +246,12 @@ void add_matmul(const Elements<T, D> &out, const Elements<T, D> &a, const Elemen
                                             lhs.as.continues(CblasTrans, k, strides[1]) &&
                                             rhs.as.continues(CblasNoTrans, k, strides[2]);
                      if ((join_rows || join_sums) && num * std::max(m, k) <= INT_MAX) {
-                         add_products(out_i, a_i, b_i, join_rows ? m * num : m, n, join_sums ? k * num : k, 1);
+                         add_products(out_i, a_i, b_i, join_rows ? m * num : m, n, join_sums ? k * num : k, 1, before);
                      } else if (outs.as.order == CblasNoTrans) {
-                         add_products(out_i, a_i, b_i, m, n, k, num);
+                         add_products(out_i, a_i, b_i, m, n, k, num, before);
                      } else {
                          // BLAS writes rows, so compute the transposed results: (a @ b).T = b.T @ a.T
-                         add_products(out_i.transpose(), b_i.transpose(), a_i.transpose(), n, m, k, num);
+                         add_products(out_i.transpose(), b_i.transpose(), a_i.transpose(), n, m, k, num, before);
                      }
                  });
 }

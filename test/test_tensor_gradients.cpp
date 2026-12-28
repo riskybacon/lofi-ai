@@ -683,7 +683,54 @@ void test_conversions() {
         is_equal((first.lock()->grad->values<value_type, Device::CPU>()[0]), 1.0);
     }
     is_equal(first.expired(), true);
+
+    // 1 + 2^-8 + 2^-17 is rounded up. If the second gradient was rounded before it is added, the result would be 1.
+    const auto twice = Tensor<std::bfloat16_t>::zeros({1});
+    twice.to<float>().backward(Tensor<float>::ones({1}));
+    twice.to<float>().backward(Tensor<float>::ones({1}) * (0x1p-8f + 0x1p-17f));
+    is_equal(twice.grad().to<float>(), Tensor<float>({1}, {1.0078125f}));
 }
+
+#ifdef __STDCPP_BFLOAT16_T__
+/**
+ * @brief Products of small integers are exact in BF16, so they and their gradients are the same as with float
+ */
+void test_matmul_bf16() {
+    using std::bfloat16_t;
+    const auto integers = [](const extent_type &extents) {
+        return Tensor<size_t>::randint(0, 9, extents, gen).to<float>() - 4;
+    };
+    const auto check = [&](const extent_type &a_extents, const extent_type &b_extents, const auto &product) {
+        const auto a = integers(a_extents);
+        const auto b = integers(b_extents);
+        const auto bias = integers({1});
+        const Tensor<float> expected = product(a, b, bias);
+        const auto weights = integers(expected.extents());
+        expected.backward(weights);
+        const std::array grads = {a.grad().copy(), b.grad().copy(), bias.grad().copy()};
+        expected.zero_grad();
+
+        const Tensor<float> actual = product(a.to<bfloat16_t>(), b.to<bfloat16_t>(), bias);
+        actual.backward(weights);
+        is_equal(actual.copy(), expected);
+        // Gradients of the matrices are also in BF16, but not the one of the bias
+        is_equal(a.grad(), grads[0].to<bfloat16_t>().to<float>());
+        is_equal(b.grad(), grads[1].to<bfloat16_t>().to<float>());
+        is_equal(bias.grad(), grads[2]);
+    };
+    const auto simple = [](const auto &a, const auto &b, const auto &) { return matmul(a, b); };
+    const auto with_bias = [](const auto &a, const auto &b, const auto &bias) { return matmul_add(a, b, bias); };
+    check({3, 4}, {4, 5}, simple);
+    check({3, 4}, {4, 5}, with_bias);
+    check({2, 3, 4}, {4, 5}, with_bias);
+    check({4, 5}, {2, 3, 5, 4}, simple);
+    check({2, 0}, {0, 3}, simple);
+    check({5, 4}, {3, 5}, [](const auto &a, const auto &b, const auto &) { return matmul(a.mT(), b.mT()); });
+    check({6, 7}, {8, 5}, [](const auto &a, const auto &b, const auto &bias) {
+        return matmul_add(a.slice({{1, 4}, {2, 7}}), b.slice({{3, 8}, {0, 4}}), bias);
+    });
+}
+#endif
 
 /**
  * @brief Weights that stay float are trained with math in a type with 16 bits
@@ -732,6 +779,7 @@ int main(int argc, char **argv) {
     test_training_with_16_bits<std::float16_t>();
 #endif
 #ifdef __STDCPP_BFLOAT16_T__
+    test_matmul_bf16();
     test_training_with_16_bits<std::bfloat16_t>();
 #endif
 

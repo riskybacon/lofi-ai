@@ -124,7 +124,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
 - **Nodes have no element type.** A graph can contain several types, for example weights in `float` and
   math with 16 bits. `Buffer` is memory that knows how to free itself, but not what is in it. Only
-  `Tensor<T, D>` knows that. `to()` converts, and nothing else mixes types.
+  `Tensor<T, D>` knows that. `to()` converts, and nothing else mixes types, with one exception: `matmul` of matrices
+  in BF16 gives a result in `float`. Tensor cores add up like that anyway, and nothing is rounded again.
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
   name. A captured result would own itself and never be freed.
 - **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
@@ -146,7 +147,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - **`nvcc` only compiles kernels.** They are in `.cu` files that include `lofi/shared/` and nothing else
   of the library. g++ compiles everything else, and starts the kernels by name with the CUDA runtime
   API (`cudaLibraryLoadFromFile()`, `cudaLibraryGetKernel()`, `cudaLaunchKernel()`). A kernel therefore has to
-  exist for each formula and element type that is used on the GPU. `kernel_names` has all of them, so
+  exist for each formula and element type that is used on the GPU. `kernel_operations` has all of them, so
   using another one doesn't compile. The first kernel that starts loads all of them, and throws if one
   is missing. Everything else of the library is still in headers, but doesn't have to be.
 - **Kernels get layouts as arguments.** This was as fast as reading them from GPU memory, or faster,
@@ -206,6 +207,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
   prepared the next input.
+- Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
+  the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
   tiles have to be known when the kernels are compiled, so compile several and choose one when the program runs.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
@@ -238,7 +241,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `matmul` on the GPU with cuBLAS
 - [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` reads BF16, or rounds `float` to it while it copies
       tiles to shared memory. For the sizes of the GPT, it takes 0.7 to 1.1 of the time of cuBLAS with BF16. For large
-      matrices, cuBLAS is 1.2 times faster. No operation of `Tensor` uses it yet.
+      matrices, cuBLAS is 1.2 times faster.
+- [x] `matmul` of tensors in BF16, with gradients. It uses our kernels for sums with up to 512 terms, and cuBLAS for
+      longer ones. For random sizes, this took 0.90 of the time of cuBLAS on average.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

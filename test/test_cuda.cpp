@@ -90,6 +90,13 @@ void test_conversions() {
     row.broadcast({5000, 2}).backward(Tensor<T, CUDA>::ones({5000, 2}).template to<bfloat16_t>());
     is_equal(row.grad().template to<T>().template to<CPU>(), Tensor<T>({1, 2}, {4992, 4992})); // 5000 with 8 bits
     const auto ones = Tensor<bfloat16_t, CUDA>::ones({3});
+
+    // 1 + 2^-8 + 2^-17 is rounded up. If the second gradient was rounded before it is added, the result would be 1.
+    const auto twice = Tensor<bfloat16_t, CUDA>::zeros({1});
+    twice.template to<T>().backward(Tensor<T, CUDA>::ones({1}));
+    twice.template to<T>().backward(Tensor<T, CUDA>::ones({1}) * (0x1p-8 + 0x1p-17));
+    is_equal(twice.grad().template to<T>().template to<CPU>(), Tensor<T>({1}, {1.0078125}));
+
     is_equal(ones.template to<T>().template to<CPU>(), Tensor<T>::ones({3}));
 }
 
@@ -430,6 +437,75 @@ void test_tensor_cores() {
     is_equal(relative > T(1e-4) && relative < T(4e-3), true);
 }
 
+/**
+ * @brief matmul() of tensors in BF16, which uses our kernels or cuBLAS. Products of small integers are exact.
+ */
+void test_matmul_in_bf16() {
+    using std::bfloat16_t;
+    const auto integers = [](const extent_type &extents) {
+        return Tensor<size_t>::randint(0, 9, extents, gen).to<float>() - 4;
+    };
+    const auto check = [&](const extent_type &a_extents, const extent_type &b_extents, const auto &product) {
+        const auto a = integers(a_extents).to<bfloat16_t>();
+        const auto b = integers(b_extents).to<bfloat16_t>();
+        const Tensor<float> expected = product(a, b);
+        const auto weights = integers(expected.extents());
+        expected.backward(weights);
+        const auto a_grad = a.grad().copy();
+        const auto b_grad = b.grad().copy();
+        expected.zero_grad();
+
+        const Tensor<float, CUDA> actual = product(a.to<CUDA>(), b.to<CUDA>());
+        actual.backward(weights.to<CUDA>());
+        is_equal(actual.to<CPU>(), expected);
+        is_equal(a.grad(), a_grad);
+        is_equal(b.grad(), b_grad);
+    };
+    const auto simple = [](const auto &a, const auto &b) { return matmul(a, b); };
+    const auto transposed_a = [](const auto &a, const auto &b) { return matmul(a.mT(), b); };
+    const auto transposed_b = [](const auto &a, const auto &b) { return matmul(a, b.mT()); };
+    const auto both_transposed = [](const auto &a, const auto &b) { return matmul(a.mT(), b.mT()); };
+    // Sizes around those of the tiles, with rows whose size is a multiple of 16 bytes and others. More than 512 terms
+    // use cuBLAS.
+    for (const size_t m : {1, 8, 72, 136}) {
+        for (const size_t n : {8, 13, 128, 200}) {
+            for (const size_t k : {1, 8, 40, 64, 75, 600}) {
+                check({m, k}, {k, n}, simple);
+                check({k, m}, {k, n}, transposed_a);
+                check({m, k}, {n, k}, transposed_b);
+            }
+        }
+    }
+    check({1000, 136}, {136, 1016}, simple); // With large tiles
+    check({136, 1000}, {136, 1016}, transposed_a);
+    check({1000, 136}, {1016, 136}, transposed_b);
+    check({40, 72}, {24, 40}, both_transposed);
+
+    // A linear layer, whose weight gets the sum over all texts
+    check({3, 24, 16}, {16, 32}, [](const auto &x, const auto &weight) {
+        return matmul_add(x, weight, std::remove_cvref_t<decltype(matmul(x, weight))>::ones({32}));
+    });
+    // Attention
+    check({4, 48, 2, 32}, {4, 48, 2, 32},
+          [](const auto &x, const auto &y) { return matmul(x.transpose(1, 2), y.transpose(1, 2).mT()); });
+    check({3, 2, 40, 64}, {3, 2, 64, 24}, simple);
+    check({16, 40}, {3, 2, 40, 8}, simple);
+    // Views with gaps between their rows
+    check({80, 96}, {80, 96}, [](const auto &x, const auto &y) {
+        return matmul(x.slice({{1, 70}, {8, 72}}), y.slice({{3, 67}, {0, 40}}));
+    });
+    check({80, 96}, {80, 96}, [](const auto &x, const auto &y) {
+        return matmul(x.slice({{1, 70}, {3, 67}}), y.slice({{3, 67}, {5, 40}}));
+    });
+    check({2, 0}, {0, 3}, simple);
+    check({0, 4}, {4, 3}, simple);
+
+    // The same errors as for other types
+    const auto x = Tensor<bfloat16_t, CUDA>::ones({4, 4, 2});
+    throws_exception(std::invalid_argument, matmul(x.select(2, 0), x.select(2, 1)));
+    throws_exception(std::invalid_argument, matmul(x, x));
+}
+
 void test_layers() {
     const auto make_model = []<Device D>(std::integral_constant<Device, D>) {
         std::mt19937 model_gen(5);
@@ -680,6 +756,7 @@ int main(int, char **argv) {
     test_matmul<double>();
     test_tensor_cores<float>();
     test_tensor_cores<double>();
+    test_matmul_in_bf16();
     test_layers();
     test_rows<float>();
     test_rows<double>();
