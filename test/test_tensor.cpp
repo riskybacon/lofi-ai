@@ -603,6 +603,30 @@ void test_rows() {
             const auto [values, mean, stddev] = y.standardize(axis, 0.1);
             is_close(mean, y.mean(axis, KeepDim::True));
             is_close(values * stddev + mean, y);
+
+            // Several columns are computed at once, also if they aren't next to each other. This has to give the same
+            // as for a copy where they are.
+            const auto check = [&](const auto &func, const auto &view_of) {
+                const auto expected = func(view_of(y).copy());
+                // The gradient that comes in can be a view, too
+                const auto weights = Tensor<double>::randn(expected.mT().extents(), gen).mT();
+                expected.backward(weights);
+                const auto expected_grad = y.grad().copy();
+                y.zero_grad();
+                const auto actual = func(view_of(y));
+                actual.backward(weights);
+                is_close(actual, expected);
+                is_close(y.grad(), expected_grad);
+                y.zero_grad();
+            };
+            const auto check_views = [&](const auto &func) {
+                check(func, [](const auto &y) { return y.transpose(0, 2); });
+                check(func, [](const auto &y) { return y.transpose(0, 1); });
+                check(func, [n](const auto &y) { return y.slice({{0, n}, {1, 2}}).broadcast({n, 5, n}); });
+            };
+            check_views([axis](const auto &x) { return x.softmax(axis); });
+            check_views([axis](const auto &x) { return x.log_softmax(axis); });
+            check_views([axis](const auto &x) { return x.standardize(axis, 0.1).values; });
             is_close((values * values).mean(axis) * stddev.pow(2).squeeze({axis}), stddev.pow(2).squeeze({axis}) - 0.1);
         }
     }

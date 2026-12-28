@@ -57,6 +57,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   `pip install "cuda-toolkit[nvcc,cudart,cccl]"` is enough, with `-DNVCC=...` for its path.
 - `build/benchmark/training_step` measures a training step of `mlp` and its parts, and
   `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
+- `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
+  views. Run it before and after a change to their formulas or to `compute_rows()`.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   2.056 and 2.070. Changes to the code must not make it worse. It depends on the random numbers: with
   other seeds, both get between 2.03 and 2.07, and 2.05 on average. If a change draws other random
@@ -75,6 +77,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
 | `lofi/shared/row_functions.hpp` | Formulas for a row, like softmax, that need a sum over it |
+| `lofi/simd.hpp` | `Simd`: several numbers that the CPU computes at once, for formulas along columns |
 | `lofi/shared/tensor_view.hpp` | `TensorView`: what a kernel gets instead of a `Tensor` |
 | `lofi/shared/tiles/` | `Layout`: extents, strides and offset, with views and broadcasting. `Tiles`: parts of an array for fast loops and kernels. Without any data. Will become `lofi-tiles`. |
 | `lofi/layout.hpp` | The same layouts on the CPU: `or_throw()` makes exceptions from their errors. Printing. |
@@ -150,6 +153,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   many temporary tensors, and this takes 1.3 µs instead of 270 µs or more with `cudaMalloc`. Unified
   memory made a kernel almost 3 times slower on the Orin. Pinned memory is for what the CPU and the GPU exchange, like tokens and predictions. Tensors on the
   CPU and the GPU never share memory, because one could change it while the other reads it.
+- **A change for the GPU must not make the CPU slower.** Measure both, also with other sizes and layouts than the
+  ones in the examples. The first shared formulas for rows made batch norm up to 5 times slower on the CPU.
 - **One thread by default.** Only add threads where a measurement shows that they help.
 
 ## Adding an operation
@@ -174,7 +179,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - An element-wise formula needs a name in `lofi/shared/functions.hpp`. For the GPU, add it to `KERNELS` in
   `lofi/cuda/kernels.cu`, to `kernel_operations` in `lofi/cuda.hpp` and to `test/test_cuda.cpp`.
 - A formula that needs a sum or a maximum over a row, like softmax, is in `lofi/shared/row_functions.hpp`. The
-  same code runs as a loop on the CPU, and with several threads for each row on the GPU.
+  same code runs as a loop on the CPU, and with several threads for each row on the GPU. Along columns, the CPU
+  computes 16 of them at once: a number in the formula is then a `Simd`.
 - In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
   memory. This made the first version of these kernels 3 times slower.
 - A kernel with only a few hundred threads leaves most of the GPU idle. If there are few results, like in a sum

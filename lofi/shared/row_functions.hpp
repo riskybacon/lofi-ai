@@ -11,6 +11,11 @@
  *  - axis.for_each(f) calls f(i) for each element. A thread can only read what it has written itself, but the next
  *    sum can use all of it.
  *  - axis.once(f) calls f() once for the row, to write a result for all of it
+ *
+ * The first num_results arguments are results, and the others are only read.
+ *
+ * On the CPU, a number can also be a Simd, with the numbers of several neighboring rows. Formulas therefore use auto,
+ * and exp(x) after `using std::exp` instead of std::exp(x).
  */
 #pragma once
 
@@ -33,11 +38,13 @@ struct Row {
 
 struct Softmax {
     static constexpr const char *name = "softmax";
+    static constexpr size_t num_results = 1;
 
     constexpr void operator()(const auto &axis, const auto out, const auto x) const {
+        using std::exp;
         // Subtracting this doesn't change the result, but the largest exponent is 0, so that it can't overflow
         const auto max = axis.max([&](const size_t i) { return x[i]; });
-        axis.for_each([&](const size_t i) { out[i] = std::exp(x[i] - max); });
+        axis.for_each([&](const size_t i) { out[i] = exp(x[i] - max); });
         const auto sum = axis.sum([&](const size_t i) { return out[i]; });
         axis.for_each([&](const size_t i) { out[i] /= sum; });
     }
@@ -45,6 +52,7 @@ struct Softmax {
 
 struct SoftmaxGradient {
     static constexpr const char *name = "softmax_gradient";
+    static constexpr size_t num_results = 1;
 
     constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y) const {
         const auto sum = axis.sum([&](const size_t i) { return y_grad[i] * y[i]; });
@@ -54,20 +62,25 @@ struct SoftmaxGradient {
 
 struct LogSoftmax {
     static constexpr const char *name = "log_softmax";
+    static constexpr size_t num_results = 1;
 
     constexpr void operator()(const auto &axis, const auto out, const auto x) const {
+        using std::exp;
+        using std::log;
         const auto max = axis.max([&](const size_t i) { return x[i]; });
-        const auto log_sum = std::log(axis.sum([&](const size_t i) { return std::exp(x[i] - max); }));
+        const auto log_sum = log(axis.sum([&](const size_t i) { return exp(x[i] - max); }));
         axis.for_each([&](const size_t i) { out[i] = x[i] - max - log_sum; });
     }
 };
 
 struct LogSoftmaxGradient {
     static constexpr const char *name = "log_softmax_gradient";
+    static constexpr size_t num_results = 1;
 
     constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y) const {
+        using std::exp;
         const auto sum = axis.sum([&](const size_t i) { return y_grad[i]; });
-        axis.for_each([&](const size_t i) { x_grad[i] = y_grad[i] - std::exp(y[i]) * sum; });
+        axis.for_each([&](const size_t i) { x_grad[i] = y_grad[i] - exp(y[i]) * sum; });
     }
 };
 
@@ -77,17 +90,19 @@ struct LogSoftmaxGradient {
 template <typename T>
 struct Standardize {
     static constexpr const char *name = "standardize";
+    static constexpr size_t num_results = 3;
 
     T eps; //< Prevents a division by zero
 
     constexpr void operator()(const auto &axis, const auto out, const auto mean, const auto stddev,
                               const auto x) const {
-        const T row_mean = axis.mean([&](const size_t i) { return x[i]; });
-        const T variance = axis.mean([&](const size_t i) {
-            const T distance = x[i] - row_mean;
+        using std::sqrt;
+        const auto row_mean = axis.mean([&](const size_t i) { return x[i]; });
+        const auto variance = axis.mean([&](const size_t i) {
+            const auto distance = x[i] - row_mean;
             return distance * distance;
         });
-        const T row_stddev = std::sqrt(variance + eps);
+        const auto row_stddev = sqrt(variance + eps);
         axis.for_each([&](const size_t i) { out[i] = (x[i] - row_mean) / row_stddev; });
         axis.once([&] {
             mean[0] = row_mean;
@@ -98,6 +113,7 @@ struct Standardize {
 
 struct StandardizeGradient {
     static constexpr const char *name = "standardize_gradient";
+    static constexpr size_t num_results = 1;
 
     constexpr void operator()(const auto &axis, const auto x_grad, const auto y_grad, const auto y,
                               const auto stddev) const {

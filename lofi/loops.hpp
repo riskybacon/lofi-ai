@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <omp.h>
 
@@ -14,6 +15,7 @@
 #include <lofi/layout.hpp>
 #include <lofi/shared/functions.hpp>
 #include <lofi/shared/row_functions.hpp>
+#include <lofi/simd.hpp>
 
 using lofi::Row;
 
@@ -274,6 +276,22 @@ void for_each_selected(Func func, const Elements<Y> &y, const Elements<X> &x, co
 }
 
 /**
+ * @brief The same elements of N neighboring rows, see compute_rows()
+ */
+template <typename T, size_t N>
+struct SimdRow {
+    T *data;
+    ssize_t stride;
+
+    Simd<T, N> &operator[](const size_t i) const { return Simd<T, N>::at(data + static_cast<ssize_t>(i) * stride); }
+};
+
+template <typename T>
+constexpr T larger(const T &x, const T &max) {
+    return lofi::is_new_max(x, max) ? x : max;
+}
+
+/**
  * @brief How a formula in lofi/shared/row_functions.hpp works along a row on the CPU
  */
 struct RowLoop {
@@ -292,12 +310,13 @@ struct RowLoop {
     }
 
     /**
-     * @brief Adds up 8 sums at the same time, so that the compiler can use vector instructions
+     * @brief Adds up 8 sums at the same time, so that the compiler can use vector instructions. A Simd has several
+     *        numbers already.
      */
     template <typename Func>
     auto sum(const Func &func) const {
         using T = std::remove_cvref_t<decltype(func(0))>;
-        constexpr size_t num_sums = 8;
+        constexpr size_t num_sums = std::is_arithmetic_v<T> ? 8 : 1;
         std::array<T, num_sums> sums{};
         size_t i = 0;
         for (; i + num_sums <= n; i += num_sums) {
@@ -323,10 +342,9 @@ struct RowLoop {
 
     template <typename Func>
     auto max(const Func &func) const {
-        auto max = func(0);
+        std::remove_cvref_t<decltype(func(0))> max = func(0);
         for (size_t i = 1; i < n; ++i) {
-            const auto x = func(i);
-            max = lofi::is_new_max(x, max) ? x : max;
+            max = larger(func(i), max);
         }
         return max;
     }
@@ -346,30 +364,90 @@ bool has_gaps_along(const size_t axis, const Elements<T, D> &x) {
 }
 
 /**
+ * @brief The rows of an array along an axis, where the next row is always at the same distance
+ */
+template <typename T>
+struct Rows {
+    T *data;
+    ssize_t next_row;
+    ssize_t stride;
+    size_t size; //< Of a row. Can be 1 for values that belong to the whole row.
+
+    T *first(const size_t row) const { return data + static_cast<ssize_t>(row) * next_row; }
+};
+
+/**
+ * @brief Call a formula from lofi/shared/row_functions.hpp for N rows at once, as often as possible
+ *
+ * The rows of all results have to be next to each other. For inputs where they aren't, like in a transposed matrix,
+ * this first copies the elements of the N rows to a buffer.
+ *
+ * @return The first row that is left
+ */
+template <size_t N, typename Func, typename T, size_t NumArrays>
+size_t compute_neighboring_rows(const Func &func, const size_t n, size_t row, const size_t num_rows,
+                                const std::array<Rows<T>, NumArrays> &arrays) {
+    std::vector<T> buffer;
+    for (; row + N <= num_rows; row += N) {
+        const auto neighbors = [&](const size_t k) -> SimdRow<T, N> {
+            const Rows<T> &x = arrays[k];
+            if (x.next_row == 1) {
+                return {x.first(row), x.stride};
+            }
+            buffer.resize(NumArrays * n * N);
+            T *const copy = buffer.data() + k * n * N;
+            for (size_t i = 0; i < x.size; ++i) {
+                const T *const from = x.first(row) + static_cast<ssize_t>(i) * x.stride;
+                for (size_t j = 0; j < N; ++j) {
+                    copy[i * N + j] = from[static_cast<ssize_t>(j) * x.next_row];
+                }
+            }
+            return {copy, N};
+        };
+        [&]<size_t... K>(std::index_sequence<K...>) {
+            func(RowLoop{n}, neighbors(K)...);
+        }(std::make_index_sequence<NumArrays>{});
+    }
+    return row;
+}
+
+/**
  * @brief Call a formula from lofi/shared/row_functions.hpp for each row along an axis
+ *
+ * If the elements of a row are next to each other, this computes one row after the other. If they aren't, like in the
+ * columns of a matrix, it computes several rows at once. One after the other would go through the whole memory for
+ * each row, and could not use vector instructions. This was up to 5 times slower.
  *
  * @param arrays The arguments of the formula. They have the same extents, but can have only one element along
  *               the axis, for values that belong to the whole row.
  */
 template <typename Func, typename T, std::same_as<Elements<T>>... Others>
 void compute_rows(const Func &func, const size_t axis, const Elements<T> &out, const Others &...others) {
-    const size_t n = out.layout.extents(axis);
     if (out.layout.size() == 0) {
         return;
     }
-    const auto compute = [&](const auto &...arrays) {
-        const bool has_gaps = (has_gaps_along(axis, arrays) || ...);
-        for_each_element(
-            [&](auto &...firsts) {
-                if (has_gaps) {
-                    func(RowLoop{n}, Row<T>{&firsts, arrays.layout.strides(axis)}...);
-                } else {
-                    func(RowLoop{n}, &firsts...);
-                }
-            },
-            first_of_rows(axis, arrays)...);
+    const auto compute = [&]<size_t... K>(std::index_sequence<K...>, const auto &...x) {
+        const size_t n = out.layout.extents(axis);
+        const bool has_gaps = (has_gaps_along(axis, x) || ...);
+        for_each_row({first_of_rows(axis, x).layout...},
+                     [&](const auto &offsets, const auto &next_row, const size_t num_rows) {
+                         const std::array arrays{Rows<T>{x.data + offsets[K], next_row[K], x.layout.strides(axis),
+                                                         x.layout.extents(axis)}...};
+                         size_t row = 0;
+                         if (has_gaps && ((K >= Func::num_results || next_row[K] == 1) && ...)) {
+                             row = compute_neighboring_rows<16>(func, n, row, num_rows, arrays);
+                             row = compute_neighboring_rows<4>(func, n, row, num_rows, arrays);
+                         }
+                         for (; row < num_rows; ++row) {
+                             if (has_gaps) {
+                                 func(RowLoop{n}, Row<T>{arrays[K].first(row), arrays[K].stride}...);
+                             } else {
+                                 func(RowLoop{n}, arrays[K].first(row)...);
+                             }
+                         }
+                     });
     };
-    compute(out, others...);
+    compute(std::index_sequence_for<T, Others...>{}, out, others...);
 }
 
 /**
