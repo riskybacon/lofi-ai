@@ -32,6 +32,12 @@ ctest --test-dir build -LE pytorch --output-on-failure  # Before every commit
 ctest --test-dir build -L pytorch --output-on-failure   # Before every push, needs torch and numpy
 ```
 
+- On an Arm computer with Linux, like a Jetson Orin, `pixi.toml` adds what Ubuntu 24.04 doesn't have:
+  an `nvcc` with C++23, PyTorch and numpy. Start each command with `pixi run`, and add
+  `-DCMAKE_CXX_COMPILER=g++-14` to the first one. The compiler, OpenBLAS, CMake and clang-format still
+  come from Ubuntu: `sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format`.
+- If you call this `nvcc` yourself for code that runs on an Orin, add `-arch=sm_87`. Without it, the
+  driver of JetPack 7.2 can't start the kernel, and only `cudaGetLastError()` tells you.
 - Needs g++ 13 or newer, and `libopenblas-openmp-dev` on Ubuntu. The default OpenBLAS of Ubuntu has
   its own threads, which compete with OpenMP and can make training several times slower.
 - The `format` test fails if clang-format would change a file. To fix it, run `clang-format -i` on

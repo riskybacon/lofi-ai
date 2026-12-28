@@ -1,0 +1,21 @@
+[workspace]
+channels = ["conda-forge"]
+name = "lofi-ai"
+platforms = ["linux-aarch64"]
+
+[activation.env]
+# For kernels that CMake builds, once there are any. By default, nvcc 13.3 and newer also
+# create PTX that the CUDA 13.2 driver of JetPack 7.2 rejects, so choose the GPU of the Orin.
+CUDAARCHS = "87"
+
+# g++ 14, OpenBLAS, CMake and clang-format come from Ubuntu. This adds what is missing
+# there: an nvcc with C++23, which needs CUDA 13.3 or newer, and PyTorch for the tests.
+[dependencies]
+"cuda-cccl_linux-aarch64" = "*"
+"cuda-crt-dev_linux-aarch64" = ">=13.3,<14"
+cuda-cudart-dev = ">=13.3,<14"
+"cuda-nvcc-dev_linux-aarch64" = ">=13.3,<14"
+cuda-nvcc-tools = ">=13.3,<14"
+numpy = "*"
+python = "3.12.*"
+pytorch-cpu = "*"
