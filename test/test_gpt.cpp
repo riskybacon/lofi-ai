@@ -1,6 +1,11 @@
 #include <algorithm>
+#include <concepts>
 #include <random>
 #include <vector>
+
+#if __has_include(<stdfloat>)
+#include <stdfloat>
+#endif
 
 #include <examples/gpt.hpp>
 #include <lofi/optim.hpp>
@@ -63,10 +68,13 @@ void test_causal() {
 
 /**
  * @brief The model and Adam together can learn a few sentences by heart
+ *
+ * @tparam InProducts The element type of matrix products
  */
+template <std::floating_point InProducts>
 void test_training() {
     std::mt19937 gen(3);
-    const Gpt<float> model(tiny, gen);
+    const Gpt<float, Device::CPU, InProducts> model(tiny, gen);
     const Tensor<size_t> tokens({2, 4}, {0, 1, 2, 3, 4, 3, 2, 1});
     const Tensor<size_t> next_tokens({2, 4}, {1, 2, 3, 4, 3, 2, 1, 0});
     Adam<float> adam(model.parameters());
@@ -85,7 +93,10 @@ void test_training() {
 int main(int, char **argv) {
     test_gradients();
     test_causal();
-    test_training();
+    test_training<float>();
+#ifdef __STDCPP_BFLOAT16_T__
+    test_training<std::bfloat16_t>();
+#endif
 
     return report_results(argv[0]);
 }

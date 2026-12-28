@@ -81,7 +81,8 @@ This takes about 20 minutes on 2 CPU cores, and prints a sample every 2 minutes.
 any other text.
 
 With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu input.txt` do the same on the GPU. On a
-Jetson AGX Orin, Shakespeare then takes about 3 minutes.
+Jetson AGX Orin, Shakespeare then takes about 1.5 minutes. `./names_gpt_on_gpu_bf16` and `./gpt_on_gpu_bf16` multiply
+matrices with 16-bit floats, which is faster for larger models and just as accurate.
 
 4. Test, from the `build` directory
 ```bash

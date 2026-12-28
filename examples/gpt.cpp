@@ -101,7 +101,7 @@ Batch make_batch(const std::span<const size_t> text, const std::span<const size_
 /**
  * @brief The mean loss over a whole text
  */
-float evaluate(const Gpt<float, device> &model, const std::span<const size_t> text) {
+float evaluate(const Gpt<float, device, InProducts> &model, const std::span<const size_t> text) {
     no_grad ng_;
     const size_t num_pieces = (text.size() - 1) / context_size;
     const size_t pieces_per_batch = 64;
@@ -121,8 +121,8 @@ float evaluate(const Gpt<float, device> &model, const std::span<const size_t> te
 /**
  * @brief Let the model continue a text
  */
-std::string write_text(Predictor<float, device> &predict, const Vocabulary &vocabulary, const std::string_view start,
-                       const size_t length, std::mt19937 &gen) {
+std::string write_text(Predictor<float, device, InProducts> &predict, const Vocabulary &vocabulary,
+                       const std::string_view start, const size_t length, std::mt19937 &gen) {
     std::string out(start);
     std::vector<size_t> text = vocabulary.encode(start);
     for (size_t i = 0; i < length; ++i) {
@@ -141,7 +141,8 @@ void run(const std::string &text, const size_t num_steps) {
     const auto validation = std::span(all).subspan(training.size());
 
     std::mt19937 init_gen(42);
-    const Gpt<float, device> model({.vocab_size = vocabulary.size(), .context_size = context_size}, init_gen);
+    const Gpt<float, device, InProducts> model({.vocab_size = vocabulary.size(), .context_size = context_size},
+                                               init_gen);
     const auto parameters = model.parameters();
     Adam<float, device> adam(parameters, {.beta2 = 0.99});
 
@@ -153,7 +154,7 @@ void run(const std::string &text, const size_t num_steps) {
                              num_parameters)
               << std::format("untrained: validation loss {:.4f}", evaluate(model, validation)) << std::endl;
 
-    Predictor<float, device> predict(model, 0.8);
+    Predictor<float, device, InProducts> predict(model, 0.8);
     std::mt19937 gen(1337);
     std::uniform_int_distribution<size_t> random_start(0, training.size() - context_size - 1);
     std::vector<size_t> starts(batch_size);

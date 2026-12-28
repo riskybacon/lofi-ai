@@ -506,6 +506,34 @@ void test_matmul_in_bf16() {
     throws_exception(std::invalid_argument, matmul(x, x));
 }
 
+/**
+ * @brief Attention with products in BF16 is almost the same as in float, and so are the gradients
+ */
+void test_layers_in_bf16() {
+    const auto x = Tensor<float>::randn({3, 20, 32}, gen);
+    const auto weights = Tensor<float>::randn({3, 20, 32}, gen);
+    const auto run = [&]<std::floating_point InProducts>(InProducts) {
+        std::mt19937 model_gen(8);
+        const CausalSelfAttention<float, CUDA, InProducts> attention(32, 4, model_gen);
+        const auto out = attention(x.to<CUDA>(), Tensor<float, CUDA>::zeros({20, 20}));
+        x.grad() = 0;
+        out.backward(weights.to<CUDA>());
+        const std::vector<Tensor<float, CUDA>> on_gpu = {out, attention.projection.weight.grad(),
+                                                         attention.queries_keys_values.weight.grad()};
+        std::vector<Tensor<float>> results = {x.grad().copy()};
+        for (const auto &result : on_gpu) {
+            results.push_back(result.to<CPU>());
+        }
+        return results;
+    };
+    const auto expected = run(float(0));
+    const auto actual = run(std::bfloat16_t(0));
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto error = (actual[i] - expected[i]).pow(2).sum().item() / expected[i].pow(2).sum().item();
+        is_equal(error > 0 && std::sqrt(error) < 0.02f, true);
+    }
+}
+
 void test_layers() {
     const auto make_model = []<Device D>(std::integral_constant<Device, D>) {
         std::mt19937 model_gen(5);
@@ -758,6 +786,7 @@ int main(int, char **argv) {
     test_tensor_cores<double>();
     test_matmul_in_bf16();
     test_layers();
+    test_layers_in_bf16();
     test_rows<float>();
     test_rows<double>();
     test_graph();

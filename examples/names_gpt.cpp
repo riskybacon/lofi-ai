@@ -61,7 +61,7 @@ Batch make_batch(const std::span<const std::string> names) {
             Tensor<size_t>({n}, next_tokens).to<device>()};
 }
 
-Tensor<float, device> compute_loss(const Gpt<float, device> &model, const Batch &batch) {
+Tensor<float, device> compute_loss(const Gpt<float, device, InProducts> &model, const Batch &batch) {
     const auto logits = model(batch.tokens).view({batch.tokens.size(), num_tokens});
     return cross_entropy(logits[batch.positions], batch.next_tokens);
 }
@@ -69,12 +69,12 @@ Tensor<float, device> compute_loss(const Gpt<float, device> &model, const Batch 
 /**
  * @brief The mean loss over all characters of the names
  */
-float evaluate(const Gpt<float, device> &model, const std::span<const std::string> names) {
+float evaluate(const Gpt<float, device, InProducts> &model, const std::span<const std::string> names) {
     no_grad ng_;
     return compute_loss(model, make_batch(names)).item();
 }
 
-std::string write_name(Predictor<float, device> &predict, const size_t context_size, std::mt19937 &gen) {
+std::string write_name(Predictor<float, device, InProducts> &predict, const size_t context_size, std::mt19937 &gen) {
     std::string name;
     std::vector<size_t> tokens = {encode('.')};
     while (tokens.size() <= context_size) {
@@ -94,7 +94,7 @@ void run(const size_t num_steps, const unsigned seed) {
     const auto names = split_names(gen);
     const size_t longest = std::ranges::max(read_names(), {}, &std::string::size).size();
 
-    const Gpt<float, device> model(
+    const Gpt<float, device, InProducts> model(
         {.vocab_size = num_tokens, .context_size = longest + 1, .channels = 96, .heads = 4, .layers = 1}, gen);
     const auto parameters = model.parameters();
     Adam<float, device> adam(parameters, {.beta2 = 0.99});
@@ -132,7 +132,7 @@ void run(const size_t num_steps, const unsigned seed) {
     }
     std::cout << std::format("test loss {:.4f}", evaluate(model, names.test)) << std::endl;
 
-    Predictor<float, device> predict(model);
+    Predictor<float, device, InProducts> predict(model);
     for (int i = 0; i < 20; ++i) {
         std::cout << write_name(predict, model.config.context_size, gen) << "\n";
     }

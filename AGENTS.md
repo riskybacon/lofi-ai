@@ -71,6 +71,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   after all steps is about 1.56.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same.
+- `gpt_on_gpu_bf16` and `names_gpt_on_gpu_bf16` multiply matrices in BF16. The weights and everything else stay `float`.
+  The losses are about the same again.
 
 ## Where things are
 
@@ -99,7 +101,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
-| `examples/device.hpp` | The device of a program. CMake compiles the GPTs a second time for the GPU. |
+| `examples/device.hpp` | The device of a program, and the type for its matrix products. CMake compiles the GPTs again for the GPU, with `float` and with BF16. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/test_cuda.cpp` | Tensors on the GPU. Only built if there are an `nvcc` with C++23 and cuBLAS. |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
@@ -247,8 +249,11 @@ CPU first, then CUDA. Update this list when a step is done.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
-- [ ] The same with 16-bit floats. The weights stay `float` in training. `matmul` doesn't support 16-bit
-      floats yet, and the `eps` of `Adam` is 0 in FP16.
+- [x] The same with matrix products in BF16, and weights that stay `float`. On an Orin, a training step with
+      Shakespeare takes 7.0 instead of 7.6 ms, and a character 0.48 instead of 0.54 ms. With 384 channels, 6 layers and
+      a context of 256, a character takes 2.5 instead of 4.3 ms. The GPT for names is too small to gain anything.
+- [ ] Weights in BF16 for writing text, because each run of the graph converts them again. FP16 needs more: the `eps`
+      of `Adam` is 0 in it.
 - [x] Fused kernels for softmax, layer norm and `Adam`. A training step with Shakespeare takes 7.6 instead of
       11.9 ms on the GPU, and 119 instead of 192 ms on 2 CPU cores.
 - [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for

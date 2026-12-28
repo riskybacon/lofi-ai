@@ -219,8 +219,11 @@ enum class Bias { True, False };
 
 /**
  * @brief x @ weight + bias. The start values are small, like in GPT-2.
+ *
+ * @tparam InProducts The type that the inputs of the matrix product are converted to. std::bfloat16_t is faster on the
+ *         GPU. The weights stay in T, because training changes them in small steps, which 16 bits would lose.
  */
-template <std::floating_point T, Device D = Device::CPU>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
 struct Linear : Module {
     Tensor<T, D> weight;
     std::optional<Tensor<T, D>> bias;
@@ -236,7 +239,9 @@ struct Linear : Module {
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 
     Tensor<T, D> operator()(const Tensor<T, D> &x) const {
-        return bias ? matmul_add(x, weight, *bias) : matmul(x, weight);
+        const auto x_in = x.template to<InProducts>();
+        const auto weight_in = weight.template to<InProducts>();
+        return bias ? matmul_add(x_in, weight_in, *bias) : matmul(x_in, weight_in);
     }
 };
 
@@ -315,12 +320,14 @@ struct BatchNorm : Module {
  * Each token has a query (what it looks for), a key (what it offers) and a value (what it tells the
  * others). A token gets the average of the values, weighted by how well its query fits to their keys.
  * Each head does this with its own part of the channels.
+ *
+ * @tparam InProducts See Linear
  */
-template <std::floating_point T, Device D = Device::CPU>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
 struct CausalSelfAttention : Module {
     size_t heads;
-    Linear<T, D> queries_keys_values;
-    Linear<T, D> projection;
+    Linear<T, D, InProducts> queries_keys_values;
+    Linear<T, D, InProducts> projection;
 
     CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen)
         : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen) {}
@@ -337,13 +344,17 @@ struct CausalSelfAttention : Module {
 
         // For each head, all queries, then all keys, then all values. After the copy, the matrices of all heads
         // have the same distance, so that BLAS needs only one call for all texts of a batch on the GPU.
-        const auto all = queries_keys_values(x).view({batch, tokens, 3, heads, head_size}).transpose(1, 3).copy();
+        const auto all = queries_keys_values(x)
+                             .view({batch, tokens, 3, heads, head_size})
+                             .transpose(1, 3)
+                             .copy()
+                             .template to<InProducts>();
         const auto queries = all.select(2, 0); // (batch, heads, tokens, head_size)
         const auto keys = all.select(2, 1);
         const auto values = all.select(2, 2);
 
         const auto scores = matmul(queries, keys.mT()) / std::sqrt(static_cast<T>(head_size));
-        const auto collected = matmul((scores + mask).softmax(3), values);
+        const auto collected = matmul((scores + mask).softmax(3).template to<InProducts>(), values);
         return projection(collected.transpose(1, 2).copy().view({batch, tokens, channels}));
     }
 

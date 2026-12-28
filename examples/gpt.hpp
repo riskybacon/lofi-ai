@@ -16,13 +16,13 @@
 /**
  * @brief Tokens first collect information from each other, then each one works on its own
  */
-template <std::floating_point T, Device D = Device::CPU>
+template <std::floating_point T, Device D, std::floating_point InProducts>
 struct Block : Module {
     LayerNorm<T, D> attention_norm;
-    CausalSelfAttention<T, D> attention;
+    CausalSelfAttention<T, D, InProducts> attention;
     LayerNorm<T, D> mlp_norm;
-    Linear<T, D> expand;
-    Linear<T, D> shrink;
+    Linear<T, D, InProducts> expand;
+    Linear<T, D, InProducts> shrink;
 
     Block(const size_t channels, const size_t heads, std::mt19937 &gen)
         : attention_norm(channels), attention(channels, heads, gen), mlp_norm(channels),
@@ -46,14 +46,17 @@ struct GptConfig {
     size_t layers = 4;
 };
 
-template <std::floating_point T, Device D = Device::CPU>
+/**
+ * @tparam InProducts The type for matrix products, see Linear
+ */
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
 struct Gpt : Module {
     GptConfig config;
     Embedding<T, D> token_embeddings;
     Tensor<T, D> position_embeddings;
-    std::vector<Block<T, D>> blocks;
+    std::vector<Block<T, D, InProducts>> blocks;
     LayerNorm<T, D> norm;
-    Linear<T, D> head;
+    Linear<T, D, InProducts> head;
     Tensor<T, D> mask;
 
     Gpt(const GptConfig &config, std::mt19937 &gen)
@@ -98,8 +101,8 @@ struct Gpt : Module {
     }
 
   private:
-    static std::vector<Block<T, D>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
-        std::vector<Block<T, D>> blocks;
+    static std::vector<Block<T, D, InProducts>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
+        std::vector<Block<T, D, InProducts>> blocks;
         for (size_t i = 0; i < config.layers; ++i) {
             blocks.emplace_back(config.channels, config.heads, gen);
         }
