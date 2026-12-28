@@ -335,15 +335,12 @@ struct CausalSelfAttention : Module {
         const size_t channels = x.extents(2);
         const size_t head_size = channels / heads;
 
-        const auto all = queries_keys_values(x);
-        const auto split_heads = [&](const size_t part) { // To (batch, heads, tokens, head_size)
-            return all.slice({{0, batch}, {0, tokens}, {part * channels, (part + 1) * channels}})
-                .view({batch, tokens, heads, head_size})
-                .transpose(1, 2);
-        };
-        const auto queries = split_heads(0);
-        const auto keys = split_heads(1);
-        const auto values = split_heads(2);
+        // For each head, all queries, then all keys, then all values. After the copy, the matrices of all heads
+        // have the same distance, so that BLAS needs only one call for all texts of a batch on the GPU.
+        const auto all = queries_keys_values(x).view({batch, tokens, 3, heads, head_size}).transpose(1, 3).copy();
+        const auto queries = all.select(2, 0); // (batch, heads, tokens, head_size)
+        const auto keys = all.select(2, 1);
+        const auto values = all.select(2, 2);
 
         const auto scores = matmul(queries, keys.mT()) / std::sqrt(static_cast<T>(head_size));
         const auto collected = matmul((scores + mask).softmax(3), values);
