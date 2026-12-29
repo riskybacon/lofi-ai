@@ -180,7 +180,18 @@ class Tensor {
          * @brief Add g to the elements of the gradient that index selects
          */
         void add_grad(const Tensor &g, const size_t axis, const Tensor<size_t, D> &index) const {
-            scatter_add_elements(grad().elements(), g.elements(), axis, index.elements());
+            if constexpr (std::same_as<product_type<T>, T>) {
+                scatter_add_elements(grad().elements(), g.elements(), axis, index.elements());
+            } else {
+                // 16 bits would lose many small terms, and the GPU can't add them from several threads. The sums have
+                // the same layout as the gradient, so that repeated elements don't need more memory.
+                using Sums = Tensor<product_type<T>, D>;
+                const Sums sums(node_.grad_layout, nullptr, node_.grad->size());
+                scatter_add_elements(sums.elements(), g.template to<product_type<T>>().elements(), axis,
+                                     index.elements());
+                const Layout all = or_throw(Layout::create({node_.grad->size()}));
+                node_.grad->template add<T>(all, Elements<product_type<T>, D>{sums.values(), all});
+            }
             node_.grad->mark_changed();
         }
 
@@ -1092,6 +1103,51 @@ class Tensor {
         return record(
             "gelu", elementwise_parallel(lofi::Gelu{}, x),
             [](auto out, auto x) { x.add_grad(elementwise_parallel(lofi::GeluGradient{}, out.grad(), x.data())); }, x);
+    }
+
+    /**
+     * @brief x * sigmoid(x), like F.silu(x). Similar to gelu(), and also called swish.
+     */
+    friend Tensor silu(const Tensor &x)
+        requires std::floating_point<T>
+    {
+        return record(
+            "silu", elementwise_parallel(lofi::Silu{}, x),
+            [](auto out, auto x) { x.add_grad(elementwise_parallel(lofi::SiluGradient{}, out.grad(), x.data())); }, x);
+    }
+
+    /**
+     * @brief Rotate pairs of numbers in the last dimension: number i of its first half with number i of the second one
+     *
+     * This is how a rotary position embedding (https://arxiv.org/abs/2104.09864) tells a model where a token is.
+     *
+     * @param cos, sin The cosine and sine of the angle for each pair, or fewer that are broadcast. They have no
+     * gradient.
+     */
+    friend Tensor rotate(const Tensor &x, const Tensor &cos, const Tensor &sin)
+        requires std::floating_point<T>
+    {
+        if (x.rank() == 0 || x.extents(x.rank() - 1) % 2 != 0) {
+            throw std::invalid_argument("rotate: the last dimension needs an even size");
+        }
+        const auto rotated = [](const Tensor &x, const Tensor &cos, const Tensor &sin) {
+            const auto out = empty(x.extents());
+            const size_t axis = x.rank() - 1;
+            const auto half = [axis](const Tensor &x, const size_t i) { return x.elements().part(axis, i, 2); };
+            const extent_type extents = half(x, 0).layout.extents();
+            for_each_element(lofi::Rotate{}, half(out, 0), half(out, 1), half(x, 0), half(x, 1),
+                             cos.elements().broadcast(extents), sin.elements().broadcast(extents));
+            return out;
+        };
+        return record(
+            "rotate", rotated(x, cos, sin),
+            [rotated, cos, sin, cos_version = cos.node_->data->version(),
+             sin_version = sin.node_->data->version()](auto out, auto x) {
+                cos.node_->data->check_version(cos_version);
+                sin.node_->data->check_version(sin_version);
+                x.add_grad(rotated(out.grad(), cos, sin * T(-1))); // Back by the same angle
+            },
+            x);
     }
 
     Tensor pow(const T &p) const

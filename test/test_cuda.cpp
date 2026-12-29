@@ -91,6 +91,14 @@ void test_conversions() {
     is_equal(row.grad().template to<T>().template to<CPU>(), Tensor<T>({1, 2}, {4992, 4992})); // 5000 with 8 bits
     const auto ones = Tensor<bfloat16_t, CUDA>::ones({3});
 
+    // Rows of a matrix in BF16, where 1000 gradients are added to the same one
+    const Tensor<size_t> index({1000});
+    const auto table = Tensor<bfloat16_t>::randn({5, 7}, gen);
+    const auto rows = table.template to<CUDA>()[index.template to<CUDA>()];
+    is_equal(rows.template to<CPU>().template to<T>(), table[index].template to<T>());
+    rows.backward(Tensor<T, CUDA>::ones({1000, 7}).template to<bfloat16_t>());
+    is_equal(table.grad().select(0, 0).template to<T>(), Tensor<T>::ones({7}) * 1000);
+
     // 1 + 2^-8 + 2^-17 is rounded up. If the second gradient was rounded before it is added, the result would be 1.
     const auto twice = Tensor<bfloat16_t, CUDA>::zeros({1});
     twice.template to<T>().backward(Tensor<T, CUDA>::ones({1}));
@@ -189,6 +197,15 @@ void test_elementwise() {
     check([](const auto &x, const auto &y) { return x.exp() + y.log(); });
     check([](const auto &x, const auto &y) { return x.tanh() - y.erf(); });
     check([](const auto &x, const auto &y) { return gelu(x - y); });
+    check([](const auto &x, const auto &y) { return silu(x - y); });
+    // Different numbers for each row instead of a cosine and a sine. They aren't part of the graph.
+    check([](const auto &x, const auto &y) {
+        const auto halves = [&] {
+            no_grad ng_;
+            return std::pair{y * T(0.4), y * T(-0.3)};
+        }();
+        return rotate(x, halves.first, halves.second) * y;
+    });
     check([](const auto &x, const auto &y) { return x.transpose(0, 2).copy().transpose(0, 2) * y; });
     check([](const auto &x, const auto &y) { return x.standardize(2, T(0.01)).values * y.mean(); });
 }

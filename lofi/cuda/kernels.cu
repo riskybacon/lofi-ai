@@ -813,6 +813,10 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                             size_t n, ssize_t stride, unsigned team_size) {                                            \
         sum(out, first, part, part_size, n, stride, team_size);                                                        \
     }                                                                                                                  \
+    __global__ void gather_##T(TensorView<T> out, TensorView<const T> first, TensorView<const size_t> index, size_t n, \
+                               ssize_t stride, IndexError *error) {                                                    \
+        gather(out, first, index, n, stride, error);                                                                   \
+    }                                                                                                                  \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     __global__ void to_float_##T(TensorView<float> out, TensorView<const T> x) { convert(out, x); }                    \
     __global__ void to_double_##T(TensorView<double> out, TensorView<const T> x) { convert(out, x); }                  \
@@ -825,10 +829,6 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                                unsigned team_size) {                                                                   \
         argmax(out, first, n, stride, team_size);                                                                      \
     }                                                                                                                  \
-    __global__ void gather_##T(TensorView<T> out, TensorView<const T> first, TensorView<const size_t> index, size_t n, \
-                               ssize_t stride, IndexError *error) {                                                    \
-        gather(out, first, index, n, stride, error);                                                                   \
-    }                                                                                                                  \
     __global__ void scatter_add_##T(TensorView<T> first, TensorView<const T> g, TensorView<const size_t> index,        \
                                     size_t n, ssize_t stride, IndexError *error) {                                     \
         scatter_add(first, g, index, n, stride, error);                                                                \
@@ -836,6 +836,10 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     __global__ void adam_step_##T(TensorView<T> parameter, TensorView<T> mean, TensorView<T> square,                   \
                                   TensorView<T> grad, lofi::AdamStep<T> func) {                                        \
         update(func, parameter, mean, square, grad);                                                                   \
+    }                                                                                                                  \
+    __global__ void rotate_##T(TensorView<T> out_x, TensorView<T> out_y, TensorView<T> x, TensorView<T> y,             \
+                               TensorView<T> cos, TensorView<T> sin, lofi::Rotate func) {                              \
+        update(func, out_x, out_y, x, y, cos, sin);                                                                    \
     }                                                                                                                  \
     MATMUL_KERNEL(matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, false)                                                  \
     MATMUL_KERNEL(aligned_matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, true)                                           \
@@ -858,11 +862,13 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     KERNEL_1(tanh, T, lofi::Tanh)                                                                                      \
     KERNEL_1(erf, T, lofi::Erf)                                                                                        \
     KERNEL_1(gelu, T, lofi::Gelu)                                                                                      \
+    KERNEL_1(silu, T, lofi::Silu)                                                                                      \
     KERNEL_2(add, T, lofi::Add)                                                                                        \
     KERNEL_2(subtract, T, lofi::Subtract)                                                                              \
     KERNEL_2(multiply, T, lofi::Multiply)                                                                              \
     KERNEL_2(divide, T, lofi::Divide)                                                                                  \
     KERNEL_2(gelu_gradient, T, lofi::GeluGradient)                                                                     \
+    KERNEL_2(silu_gradient, T, lofi::SiluGradient)                                                                     \
     ROW_KERNEL_2(softmax, T, lofi::Softmax)                                                                            \
     ROW_KERNEL_3(softmax_gradient, T, lofi::SoftmaxGradient)                                                           \
     ROW_KERNEL_2(log_softmax, T, lofi::LogSoftmax)                                                                     \

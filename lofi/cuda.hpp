@@ -133,7 +133,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 45> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 48> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -158,6 +158,9 @@ inline constexpr std::array<std::string_view, 45> kernel_operations = {"accumula
                                                                        "erf",
                                                                        "gelu",
                                                                        "gelu_gradient",
+                                                                       "silu",
+                                                                       "silu_gradient",
+                                                                       "rotate",
                                                                        "softmax",
                                                                        "softmax_gradient",
                                                                        "log_softmax",
@@ -182,8 +185,8 @@ inline constexpr std::array<std::string_view, 45> kernel_operations = {"accumula
 /**
  * @brief The ones that also have a kernel for BF16. Only matrices and their gradients need this type.
  */
-inline constexpr std::array<std::string_view, 9> bf16_kernel_operations = {
-    "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "fill", "copy",
+inline constexpr std::array<std::string_view, 10> bf16_kernel_operations = {
+    "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "gather", "fill", "copy",
     "to_float",         "to_double",         "to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;

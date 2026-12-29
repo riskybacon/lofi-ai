@@ -200,6 +200,22 @@ t2 [label="{x | [2,3]}", shape=record];
 }
 
 /**
+ * @brief RmsNorm, and layers with numbers that exist already
+ */
+void test_given_weights() {
+    const RmsNorm<float> norm(Tensor<float>({2}, {1, 10}), 1);
+    is_close(norm(Tensor<float>({2, 2}, {1, 7, 0, 0})),
+             Tensor<float>({2, 2}, {1 / std::sqrt(26.f), 70 / std::sqrt(26.f), 0, 0}));
+    is_equal(norm.parameters().size(), 1);
+
+    const Tensor<float> weight({2, 3}, {1, 2, 3, 4, 5, 6});
+    const Linear<float> layer(weight.mT());
+    is_equal(layer(Tensor<float>({1, 3}, {1, 0, -1})), Tensor<float>({1, 2}, {-2, -2}));
+    is_equal(layer.parameters().size(), 1);
+    is_equal(Embedding<float>(weight)(Tensor<size_t>({1}, {1})), Tensor<float>({1, 3}, {4, 5, 6}));
+}
+
+/**
  * @brief A model gets the parameters of another one, also with another element type
  */
 void test_copy_parameters() {
@@ -231,6 +247,7 @@ int main(int, char **argv) {
 #endif
     test_one_hot();
     test_module();
+    test_given_weights();
     test_copy_parameters();
     test_sequential();
     test_batch_norm();

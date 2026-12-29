@@ -340,6 +340,25 @@ void test_gelu() {
              Tensor<T>({5}, {-0.00404969409489031, -0.15865525393145702, 0, 0.34573123063700656, 1.9544997361036416}));
 }
 
+template <typename T>
+void test_silu() {
+    // From PyTorch
+    is_close(silu(Tensor<T>({5}, {-3, -1, 0, 0.5, 2})),
+             Tensor<T>({5}, {-0.14227761953270035, -0.2689414213699951, 0, 0.3112296656009273, 1.7615941559557646}));
+}
+
+template <typename T>
+void test_rotate() {
+    // The points (1, 3) and (2, 4), by 90 degrees and by one with a sine of 0.6
+    const Tensor<T> cos({2}, {0, 0.8});
+    const Tensor<T> sin({2}, {1, 0.6});
+    const Tensor<T> x({2, 4}, {1, 2, 3, 4, 0, 0, 0, 0});
+    is_close(rotate(x, cos, sin), Tensor<T>({2, 4}, {-3, -0.8, 1, 4.4, 0, 0, 0, 0}));
+    is_close(rotate(x.transpose(0, 1).copy().transpose(0, 1), cos.view({1, 2}), sin), rotate(x, cos, sin));
+    throws_exception(std::invalid_argument, rotate(Tensor<T>({2, 3}), cos, sin));
+    throws_exception(std::invalid_argument, rotate(Tensor<T>({2, 6}), cos, sin));
+}
+
 /**
  * @brief exp() of a Simd against std::exp() with double, for floats of all sizes, infinity and NaN
  */
@@ -697,6 +716,10 @@ int main(int argc, char **argv) {
     test_add_matmul<double>();
     test_gelu<float>();
     test_gelu<double>();
+    test_silu<float>();
+    test_silu<double>();
+    test_rotate<float>();
+    test_rotate<double>();
     test_fast_exp();
     test_softmax<float>();
     test_softmax<double>();

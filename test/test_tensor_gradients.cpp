@@ -396,6 +396,11 @@ void test_functions() {
     check_gradient({a}, [&]() { return a.erf(); });
     check_gradient({a}, [&]() { return view_of((a - 1).mT()).erf(); });
     check_gradient({a}, [&]() { return gelu(view_of((a - 1).mT())); });
+    check_gradient({a}, [&]() { return silu(view_of((a - 1).mT())); });
+    const auto angles = input({3, 2});
+    const auto cos = elementwise([](const value_type x) { return std::cos(x); }, angles);
+    const auto sin = elementwise([](const value_type x) { return std::sin(x); }, angles);
+    check_gradient({a}, [&]() { return rotate(view_of(a.mT()), cos, sin); });
     check_gradient({a}, [&]() { return a.pow(3); });
     check_gradient({a}, [&]() { return a.pow(-1); });
     check_gradient({a}, [&]() { return -a; });

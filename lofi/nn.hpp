@@ -219,19 +219,24 @@ struct Tanh : Module {
 /**
  * @brief A learned row of numbers for each token
  */
-template <std::floating_point T, Device D = Device::CPU>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InWeight = T>
 struct Embedding : Module {
-    Tensor<T, D> weight;
+    Tensor<InWeight, D> weight;
+
+    /**
+     * @brief Use existing numbers, for example from a file
+     */
+    explicit Embedding(Tensor<InWeight, D> weight) : weight(std::move(weight)) {}
 
     Embedding(const size_t num_tokens, const size_t channels, std::mt19937 &gen, const T stddev = 1)
-        : weight(Tensor<T, D>::randn({num_tokens, channels}, gen, stddev)) {}
+        : weight(Tensor<InWeight, D>::randn({num_tokens, channels}, gen, static_cast<InWeight>(stddev))) {}
 
     auto members(this auto &self) { return std::tie(self.weight); }
 
     /**
      * @brief The rows for tokens with any extents. The result has one more dimension.
      */
-    Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const { return weight[tokens]; }
+    Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const { return weight[tokens].template to<T>(); }
 };
 
 enum class Bias { True, False };
@@ -249,6 +254,12 @@ template <std::floating_point T, Device D = Device::CPU, std::floating_point InP
 struct Linear : Module {
     Tensor<InWeight, D> weight;
     std::optional<Tensor<T, D>> bias;
+
+    /**
+     * @brief Use existing numbers, for example from a file
+     */
+    explicit Linear(Tensor<InWeight, D> weight, std::optional<Tensor<T, D>> bias = std::nullopt)
+        : weight(std::move(weight)), bias(std::move(bias)) {}
 
     Linear(const size_t in, const size_t out, std::mt19937 &gen, const T stddev = 0.02,
            const Bias use_bias = Bias::True)
@@ -283,6 +294,25 @@ struct LayerNorm : Module {
     }
 
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+};
+
+/**
+ * @brief Divides the channels of each token by the root of their mean square, then scales each with a learned number
+ *
+ * Like layer norm, but it doesn't change the mean. See https://arxiv.org/abs/1910.07467
+ */
+template <std::floating_point T, Device D = Device::CPU>
+struct RmsNorm : Module {
+    Tensor<T, D> weight;
+    T eps; //< Prevents a division by zero
+
+    explicit RmsNorm(Tensor<T, D> weight, const T eps = 1e-6) : weight(std::move(weight)), eps(eps) {}
+
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
+        return weight * (x / ((x * x).mean(x.rank() - 1, KeepDim::True) + eps).pow(0.5));
+    }
+
+    auto members(this auto &self) { return std::tie(self.weight); }
 };
 
 /**

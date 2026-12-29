@@ -185,6 +185,43 @@ struct GeluGradient {
     }
 };
 
+struct Silu {
+    static constexpr const char *name = "silu";
+
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return x / (1 + std::exp(-x));
+    }
+};
+
+/**
+ * @brief The gradient of x, from the gradient of y = Silu(x)
+ */
+struct SiluGradient {
+    static constexpr const char *name = "silu_gradient";
+
+    template <std::floating_point T>
+    constexpr T operator()(const T y_grad, const T x) const {
+        const T sigmoid = 1 / (1 + std::exp(-x));
+        return y_grad * sigmoid * (1 + x * (1 - sigmoid));
+    }
+};
+
+/**
+ * @brief Rotates the point (x, y) around (0, 0), by an angle with this cosine and sine
+ */
+struct Rotate {
+    static constexpr const char *name = "rotate";
+
+    template <std::floating_point T>
+    constexpr void operator()(T &out_x, T &out_y, const T &x, const T &y, const T &cos, const T &sin) const {
+        const T rotated_x = x * cos - y * sin;
+        const T rotated_y = y * cos + x * sin;
+        out_x = rotated_x;
+        out_y = rotated_y;
+    }
+};
+
 /**
  * @brief One step of Adam for one element, see lofi/optim.hpp
  */

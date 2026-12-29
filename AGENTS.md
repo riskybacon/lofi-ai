@@ -43,6 +43,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   the `.hpp` and `.cpp` files that you changed.
 - To check each commit of a branch, starting after `BASE`:
   `git rebase --exec 'cmake --build build -j && ctest --test-dir build -LE pytorch' BASE`
+- `ctest --test-dir build -L qwen` compares Qwen3 with the version of Hugging Face. It needs the model and the outputs of
+  that version, in a folder that `-DQWEN_ORACLE=...` gives to CMake, and is skipped without it. `test/qwen/compare_qwen.cpp`
+  says what is in it.
 - For memory errors, compile one test with sanitizers:
 
   ```bash
@@ -102,6 +105,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
+| `examples/qwen.hpp` | Qwen3, a language model whose weights come from Hugging Face |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
 | `examples/device.hpp` | The device of a program, and the type for its matrix products. CMake compiles the GPTs again for the GPU, with `float` and with BF16. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
@@ -109,6 +113,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
+| `test/qwen/compare_qwen.cpp` | Each layer of Qwen3, and the text that it writes, compared with Hugging Face |
 
 ## Design decisions
 

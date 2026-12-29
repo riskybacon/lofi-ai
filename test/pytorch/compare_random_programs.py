@@ -219,6 +219,9 @@ class Program:
     def gelu(self, x):
         return F.gelu(x), ""
 
+    def silu(self, x):
+        return F.silu(x), ""
+
     # Conversions to another element type and back
     def through_float(self, x):
         return x.to(torch.float32).to(torch.float64), ""
@@ -360,7 +363,7 @@ class Program:
 # The names are also the names of the instructions. Views and matmul are more likely, because they are the hardest.
 VIEWS = ["slice", "view", "broadcast", "squeeze", "select", "transpose"]
 OPERATIONS = VIEWS * 3 + ["matmul"] * 5 + ["matmul_add"] * 3
-OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "gelu", "copy"]
+OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "gelu", "silu", "copy"]
 OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtract", "number_divide"]
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]

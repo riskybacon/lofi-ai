@@ -63,4 +63,5 @@ if(TARGET lofi_cuda)
 endif()
 
 add_subdirectory(pytorch)
+add_subdirectory(qwen)
 add_subdirectory(shared)
