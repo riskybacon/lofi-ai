@@ -1126,12 +1126,12 @@ __device__ void normalize_row(To *out, const float *x, const float *weight, cons
         sum += sum_of_squares(Loaded(x + i, true));
     }
     sum = Team(blockDim.x).combine(sum, [](const float x, const float y) { return x + y; });
-    const float size = sqrtf(sum / static_cast<float>(n) + eps);
+    const float inverse_size = 1 / sqrtf(sum / static_cast<float>(n) + eps);
 
     const auto write = [&](const unsigned i, const Loaded &x, const Loaded &weight) {
 #pragma unroll
         for (unsigned k = 0; k < Loaded::size; ++k) {
-            out[i + k] = static_cast<To>(x[k] / size * weight[k]);
+            out[i + k] = static_cast<To>(x[k] * inverse_size * weight[k]);
         }
     };
     if (begin < n) {
@@ -1281,10 +1281,12 @@ __device__ RowPart<In> normalize_and_rotate(RowPart<In> x, const RowPart<In> &we
     for (const float element : x) {
         sum += element * element;
     }
-    const float size = sqrtf(sum_of_lanes<group_size>(sum) / static_cast<float>(lofi::ATTENTION_HEAD_SIZE) + eps);
+    // Dividing each element took a third of the time that attention needs for a new token without earlier ones
+    constexpr float inverse_n = 1 / static_cast<float>(lofi::ATTENTION_HEAD_SIZE);
+    const float inverse_size = 1 / sqrtf(sum_of_lanes<group_size>(sum) * inverse_n + eps);
 #pragma unroll
     for (unsigned i = 0; i < x.size(); ++i) {
-        const float normed = x[i] / size * weight[i];
+        const float normed = x[i] * inverse_size * weight[i];
         const float other = __shfl_xor_sync(group_mask<group_size>(), normed, group_size / 2); // In the other half
         const float rotated = first_half ? normed * cos[i] - other * sin[i] : normed * cos[i] + other * sin[i];
         x[i] = static_cast<float>(static_cast<In>(rotated));

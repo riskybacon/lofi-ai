@@ -235,6 +235,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   results in squares and not in rows made large matmuls up to 1.1 times faster.
 - If several products have the same input, join their weights, and use slices of the result. One product for the queries,
   keys and values of Qwen3 took 0.9 of the time of three on an Orin, for up to 64 rows.
+- Divide once, and then multiply with the reciprocal. A division in a kernel is a call of a slow function. Dividing each
+  element by the same root took a third of the time that attention needs for a new token without earlier ones.
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
   Eight BF16 numbers also have to be put together first. This made `gated_matmul()` up to 1.5 times faster.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has

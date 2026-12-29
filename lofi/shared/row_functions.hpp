@@ -136,8 +136,8 @@ struct RmsNormalize {
 
     constexpr void operator()(const auto &axis, const auto out, const auto x, const auto weight) const {
         using std::sqrt;
-        const auto size = sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
-        axis.for_each([&](const size_t i) { out[i] = x[i] / size * weight[i]; });
+        const auto inverse_size = 1 / sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
+        axis.for_each([&](const size_t i) { out[i] = x[i] * inverse_size * weight[i]; });
     }
 };
 
@@ -156,8 +156,8 @@ struct RmsNormalizeAndRotate {
     constexpr void operator()(const auto &axis, const auto out, const auto x, const auto weight, const auto cos,
                               const auto sin) const {
         using std::sqrt;
-        const auto size = sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
-        const auto normed = [&](const size_t i) { return x[i] / size * weight[i]; };
+        const auto inverse_size = 1 / sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
+        const auto normed = [&](const size_t i) { return x[i] * inverse_size * weight[i]; };
         const size_t half = axis.n / 2;
         axis.for_each([&](const size_t i) {
             if (i < half) {
