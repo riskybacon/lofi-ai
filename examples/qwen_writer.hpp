@@ -25,18 +25,24 @@
  */
 template <std::floating_point T, Device D, std::floating_point InProducts>
 class QwenWriter {
+    struct Prediction {
+        Tensor<T, D> logits;
+        Tensor<size_t, D> most_likely;
+    };
+
     const Qwen<T, D, InProducts> &model_;
     size_t context_size_;
     size_t num_tokens_ = 0; //< So far
     QwenPositions<T, D> rotations_;
     std::vector<QwenCache<D, InProducts>> caches_;
+    std::optional<Prediction> next_; //< After the text so far
 
     // For the graph: the next token and its position
     Tensor<size_t, D> token_{extent_type{1, 1}};
     Tensor<size_t, D> position_{extent_type{1}};
-    std::optional<Tensor<T, D>> logits_;
 #ifdef RUN_ON_GPU
     std::optional<CudaGraph> graph_;
+    std::optional<Prediction> graph_result_;
 #endif
 
     void check_size(const size_t count) const {
@@ -45,11 +51,12 @@ class QwenWriter {
         }
     }
 
-    Tensor<T, D> compute(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &rows, const Tensor<T, D> &mask) {
+    Prediction compute(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &rows, const Tensor<T, D> &mask) {
         const auto h = model_(tokens, {rotations_.cos[rows], rotations_.sin[rows], mask, rows}, caches_);
         // There are many different tokens, so this is only for the last one of the text
         const auto last = h.slice({{0, 1}, {tokens.size() - 1, tokens.size()}});
-        return model_.logits(last).view({model_.config.vocab_size});
+        const auto logits = model_.logits(last).view({model_.config.vocab_size});
+        return {logits, logits.argmax(0)};
     }
 
   public:
@@ -63,7 +70,7 @@ class QwenWriter {
         }
 #ifdef RUN_ON_GPU
         no_grad ng_;
-        graph_.emplace([&] { logits_ = compute(token_, position_, {}); });
+        graph_.emplace([&] { graph_result_ = compute(token_, position_, {}); });
 #endif
     }
 
@@ -83,7 +90,8 @@ class QwenWriter {
             position_.copy_from(Tensor<size_t>({1}, {num_tokens_}));
             graph_->run();
             ++num_tokens_;
-            return *logits_;
+            next_ = graph_result_;
+            return next_->logits;
         }
 #endif
         const size_t n = tokens.size();
@@ -92,13 +100,26 @@ class QwenWriter {
             rows.elements().data[i] = num_tokens_ + i;
         }
         const Tensor<size_t> all({1, n}, {tokens.begin(), tokens.end()});
-        const auto logits = compute(all.template to<D>(), rows.template to<D>(), make_mask<T, D>(n, num_tokens_));
+        next_ = compute(all.template to<D>(), rows.template to<D>(), make_mask<T, D>(n, num_tokens_));
         num_tokens_ += n;
-        return logits;
+        return next_->logits;
+    }
+
+    /**
+     * @brief The token that most likely comes next. The graph already finds it, so this is faster than argmax().
+     */
+    size_t most_likely() const {
+        if (!next_) {
+            throw std::logic_error("QwenWriter: there is no text yet");
+        }
+        return next_->most_likely.item();
     }
 
     /**
      * @brief Forget the text, to start a new one
      */
-    void clear() { num_tokens_ = 0; }
+    void clear() {
+        num_tokens_ = 0;
+        next_.reset();
+    }
 };

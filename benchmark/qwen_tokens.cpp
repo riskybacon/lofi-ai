@@ -42,7 +42,8 @@ void measure(const std::filesystem::path &folder, const std::string_view name) {
     const double read_time = median_time(
         [&] {
             writer.clear();
-            writer.read(prompt).argmax(0).item();
+            writer.read(prompt);
+            writer.most_likely();
         },
         10);
     std::cout << std::format("{:<5} prompt of {} tokens: {:5.1f} ms", name, prompt.size(), read_time) << std::endl;
@@ -55,7 +56,12 @@ void measure(const std::filesystem::path &folder, const std::string_view name) {
             writer.read(std::span(prompt).first(std::min(left, prompt.size())));
         }
         size_t token = 1000;
-        const double write_time = median_time([&] { token = writer.read({&token, 1}).argmax(0).item(); }, num_tokens);
+        const double write_time = median_time(
+            [&] {
+                writer.read({&token, 1});
+                token = writer.most_likely();
+            },
+            num_tokens);
         std::cout << std::format(
                          "{:<5} at the end of a text with {:4} tokens: {:5.2f} ms per token, {:3.0f} tokens per "
                          "second",

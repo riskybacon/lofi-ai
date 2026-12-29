@@ -43,7 +43,8 @@ void write_text(const std::filesystem::path &folder, const std::string &text, co
     auto after_prompt = start;
     size_t num_written = 0;
     for (std::vector<size_t> next = prompt; num_written < count;) {
-        const size_t token = writer.read(next).argmax(0).item();
+        writer.read(next);
+        const size_t token = writer.most_likely();
         if (num_written++ == 0) {
             after_prompt = Clock::now();
         }

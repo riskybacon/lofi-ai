@@ -142,7 +142,8 @@ std::vector<size_t> write_tokens(QwenWriter<T, D, InProducts> &writer, const std
     std::vector<size_t> out;
     auto logits = writer.read(tokens);
     while (true) {
-        out.push_back(logits.argmax(0).item());
+        out.push_back(writer.most_likely());
+        is_equal(out.back(), logits.argmax(0).item());
         if (out.size() == count) {
             return out;
         }
@@ -165,6 +166,7 @@ void test_writer(const Model &model, const std::vector<size_t> &tokens) {
     throws_exception(std::length_error, writer.read(all.first(1)));
     writer.clear();
     throws_exception(std::length_error, writer.read({}));
+    throws_exception(std::logic_error, writer.most_likely());
     writer.read(all.first(3));
     writer.read(all.subspan(3, 1));
     writer.read(all.subspan(4, 1));
@@ -175,7 +177,7 @@ void test_writer(const Model &model, const std::vector<size_t> &tokens) {
 }
 
 /**
- * @brief Tokens one by one give the same as all at once, also for a long text, whose graph changes several times
+ * @brief Tokens one by one give the same as all at once, also for a long text
  */
 template <typename Model>
 void test_long_text(const Model &model, const std::vector<size_t> &tokens) {
@@ -185,7 +187,7 @@ void test_long_text(const Model &model, const std::vector<size_t> &tokens) {
     }
     QwenWriter writer(model, text.size());
     QwenWriter at_once(model, text.size());
-    for (int round = 0; round < 2; ++round) { // The second time, the graph is the one for a long text at first
+    for (int round = 0; round < 2; ++round) { // The second time, the cache has another text
         for (size_t i = 0; i < text.size(); ++i) {
             const auto logits = writer.read({&text[i], 1});
             if (i == 0 || (i >= 254 && i <= 257) || i == 512 || i + 1 == text.size()) {

@@ -317,6 +317,8 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Attention for a single token is one operation that reads the keys and values once, products add the residual, and
       `argmax` uses the whole GPU. A token of Qwen3 at the end of a text with 1,024 tokens takes 8.3 instead of 9.8 ms.
       One graph works for all lengths of the text.
+- [x] The products of Qwen3 and attention normalize and rotate their inputs themselves, and the graph chooses the most
+      likely token. This is 176 kernels for a token instead of 261, and 8.1 instead of 8.3 ms with 1,024 tokens.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
