@@ -98,6 +98,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |
 | `lofi/cuda/kernels.cu` | The kernels, the only code that `nvcc` compiles |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
+| `lofi/json.hpp`, `lofi/safetensors.hpp` | Read the files of a model from Hugging Face |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |

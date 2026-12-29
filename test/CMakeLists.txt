@@ -49,6 +49,11 @@ target_include_directories(test_gpt PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(test_gpt PRIVATE ${OpenBLAS_LIBRARIES})
 add_test(NAME test_gpt COMMAND test_gpt)
 
+add_executable(test_safetensors test_safetensors.cpp)
+target_include_directories(test_safetensors PRIVATE ${INCLUDE_DIRS})
+target_link_libraries(test_safetensors PRIVATE ${OpenBLAS_LIBRARIES})
+add_test(NAME test_safetensors COMMAND test_safetensors)
+
 if(TARGET lofi_cuda)
     add_executable(test_cuda test_cuda.cpp)
     target_include_directories(test_cuda PRIVATE ${INCLUDE_DIRS})
