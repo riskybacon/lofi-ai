@@ -112,6 +112,17 @@ struct MatrixTimesVector {
 };
 
 /**
+ * @brief A row that a kernel normalizes before it multiplies it, see RmsNormalize
+ */
+struct RowToNormalize {
+    static constexpr size_t max_size = 4096; //< Each block of threads keeps it in shared memory
+
+    const float *data; //< This and the weight start at multiples of 16 bytes
+    const float *weight;
+    float eps;
+};
+
+/**
  * @brief How attention for a single token is divided, see attention_parts() in kernels.cu
  *
  * These are compiled into the kernels, because loops with a fixed size are faster. They fit all sizes of Qwen3.

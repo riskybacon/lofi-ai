@@ -246,6 +246,11 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   `sum_of_lanes()`.
 - Look at the number of blocks in a profile: `nsys profile --trace=cuda --cuda-graph-trace=node`. A kernel with one block
   uses one core. `argmax` of the logits had only one, and took 415 instead of 27 us.
+- A block can compute a small input itself, like the norm of a row, while its first weights are on their way. This took
+  less than 1 us, and a kernel for it 3.4 us. Ask for the small things first, because they would wait behind the
+  weights, see `with_row()`.
+- Measure kernels with random numbers and not with zeros, which take a slow path in divisions. Zeros made the kernels for
+  small rows look up to 1.5 times slower than they are.
 - Don't write intermediate results that only the next kernel needs. Attention for one token reads each key and value once
   and keeps the scores in registers, see `attention_parts()`. This was 1.3 to 1.5 times faster than two products and
   a softmax. A kernel can read numbers that change, like a position, from GPU memory. A graph then works for all of them.

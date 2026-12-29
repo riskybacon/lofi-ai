@@ -135,7 +135,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 70> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 73> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -183,6 +183,9 @@ inline constexpr std::array<std::string_view, 70> kernel_operations = {"accumula
                                                                        "masked_softmax_to_bf16",
                                                                        "aligned_rms_normalize",
                                                                        "aligned_rms_normalize_to_bf16",
+                                                                       "normalize_and_multiply",
+                                                                       "normalize_and_gated_multiply",
+                                                                       "normalize_and_gated_multiply_to_bf16",
                                                                        "prepare_attention",
                                                                        "prepare_attention_of_bf16",
                                                                        "attention_parts",
@@ -216,9 +219,17 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 8> float_kernel_operations = {
-    "aligned_rms_normalize", "aligned_rms_normalize_to_bf16", "prepare_attention", "prepare_attention_of_bf16",
-    "attention_parts",       "attention_parts_of_bf16",       "combine_attention", "combine_attention_of_bf16"};
+inline constexpr std::array<std::string_view, 11> float_kernel_operations = {"aligned_rms_normalize",
+                                                                             "aligned_rms_normalize_to_bf16",
+                                                                             "normalize_and_multiply",
+                                                                             "normalize_and_gated_multiply",
+                                                                             "normalize_and_gated_multiply_to_bf16",
+                                                                             "prepare_attention",
+                                                                             "prepare_attention_of_bf16",
+                                                                             "attention_parts",
+                                                                             "attention_parts_of_bf16",
+                                                                             "combine_attention",
+                                                                             "combine_attention_of_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -712,10 +723,12 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<In, Device
 
 /**
  * @brief x @ b, where x is a single row, with the numbers that a kernel needs
+ *
+ * @tparam In The type of x. It is float if the kernel normalizes x first.
  */
-template <typename T>
+template <typename T, typename In>
 struct VectorProduct {
-    const std::bfloat16_t *x;
+    const In *x;
     size_t n; //< Of x
     lofi::MatrixTimesVector<T, std::bfloat16_t> matrix;
 };
@@ -727,11 +740,10 @@ struct VectorProduct {
  *
  * @param out One element for each column of b
  */
-template <typename T>
-std::optional<VectorProduct<T>> times_vector(T *out, const std::bfloat16_t *x, const BlasMatrix &x_as,
-                                             const std::bfloat16_t *b, const BlasMatrix &b_as, const size_t n,
-                                             const size_t columns) {
-    const auto is_aligned = [](const std::bfloat16_t *data) { return reinterpret_cast<uintptr_t>(data) % 16 == 0; };
+template <typename T, typename In>
+std::optional<VectorProduct<T, In>> times_vector(T *out, const In *x, const BlasMatrix &x_as, const std::bfloat16_t *b,
+                                                 const BlasMatrix &b_as, const size_t n, const size_t columns) {
+    const auto is_aligned = [](const auto *data) { return reinterpret_cast<uintptr_t>(data) % 16 == 0; };
     // A warp computes each result, so with short sums, most of it is idle. For 40 sizes on an Orin, this rule was at
     // most 1.2 times slower than cuBLAS and our other kernels, and up to 4 times faster.
     const bool is_fast = n >= 512 || (n >= 64 && columns <= 1024);
@@ -739,24 +751,53 @@ std::optional<VectorProduct<T>> times_vector(T *out, const std::bfloat16_t *x, c
         !is_aligned(x) || !is_aligned(b)) {
         return std::nullopt;
     }
-    return VectorProduct<T>{x, n, {out, b, columns, static_cast<size_t>(b_as.stride)}};
+    return VectorProduct<T, In>{x, n, {out, b, columns, static_cast<size_t>(b_as.stride)}};
 }
 
 /**
  * @brief The same for arrays that fit together. If x has more than one row, or b is more than one matrix, there is
  *        also nothing.
  */
-template <typename T>
-std::optional<VectorProduct<T>> times_vector(const Elements<T, Device::CUDA> &out,
-                                             const Elements<std::bfloat16_t, Device::CUDA> &x,
-                                             const Elements<std::bfloat16_t, Device::CUDA> &b) {
+template <typename T, typename In>
+std::optional<VectorProduct<T, In>> times_vector(const Elements<T, Device::CUDA> &out,
+                                                 const Elements<In, Device::CUDA> &x,
+                                                 const Elements<std::bfloat16_t, Device::CUDA> &b) {
     const auto x_as = blas_matrix(x.layout);
     const auto b_as = blas_matrix(b.layout);
     if (!x_as || !b_as || b.layout.rank() != 2 || x.layout.size() != b.layout.extents(0) || out.layout.size() == 0) {
         return std::nullopt;
     }
-    return times_vector(out.data + out.layout.offset(), x.data + x.layout.offset(), *x_as, b.data + b.layout.offset(),
-                        *b_as, b.layout.extents(0), b.layout.extents(1));
+    return times_vector(out.data + out.layout.offset(), static_cast<const In *>(x.data + x.layout.offset()), *x_as,
+                        b.data + b.layout.offset(), *b_as, b.layout.extents(0), b.layout.extents(1));
+}
+
+/**
+ * @brief x of a product, for a kernel that normalizes it first. Nothing if there is no kernel for this.
+ */
+template <typename T>
+std::optional<lofi::RowToNormalize> row_to_normalize(const VectorProduct<T, float> &product,
+                                                     const Elements<float, Device::CUDA> &weight, const float eps) {
+    const float *const first = weight.data + weight.layout.offset();
+    if (product.n > lofi::RowToNormalize::max_size || weight.layout.size() != product.n ||
+        !weight.layout.is_compact() || reinterpret_cast<uintptr_t>(first) % 16 != 0) {
+        return std::nullopt;
+    }
+    return lofi::RowToNormalize{product.x, first, eps};
+}
+
+/**
+ * @brief Start a kernel for up to three products with the same row
+ */
+template <typename T, typename In, typename Row>
+void launch_products(const size_t kernel, const std::vector<std::optional<VectorProduct<T, In>>> &products,
+                     const Row row) {
+    std::array<lofi::MatrixTimesVector<T, std::bfloat16_t>, 3> matrices{};
+    size_t rows = 0;
+    for (size_t i = 0; i < products.size(); ++i) {
+        matrices.at(i) = products[i]->matrix;
+        rows += matrices[i].rows;
+    }
+    launch(kernel, rows * 32, matrices[0], matrices[1], matrices[2], row, products[0]->n);
 }
 
 /**
@@ -765,33 +806,56 @@ std::optional<VectorProduct<T>> times_vector(const Elements<T, Device::CUDA> &ou
  * @return Whether this was possible. Nothing happens if one of the products is missing.
  */
 template <typename T>
-bool multiply_with_vector(const std::vector<std::optional<VectorProduct<T>>> &products) {
-    std::array<lofi::MatrixTimesVector<T, std::bfloat16_t>, 3> matrices{};
-    size_t rows = 0;
-    for (size_t i = 0; i < products.size(); ++i) {
-        if (!products[i]) {
-            return false;
-        }
-        matrices.at(i) = products[i]->matrix;
-        rows += matrices[i].rows;
+bool multiply_with_vector(const std::vector<std::optional<VectorProduct<T, std::bfloat16_t>>> &products) {
+    if (!std::ranges::all_of(products, [](const auto &product) { return product.has_value(); })) {
+        return false;
     }
-    launch(find_kernel<T>("multiply_with_vector"), rows * 32, matrices[0], matrices[1], matrices[2], products[0]->x,
-           products[0]->n);
+    launch_products(find_kernel<T>("multiply_with_vector"), products, products[0]->x);
     return true;
 }
 
 /**
- * @brief The same for silu(x @ gate) * (x @ b). Both have the same extents, and out of the gate gets the result.
+ * @brief The same after normalizing x, see RmsNormalize. x must not be too long for the shared memory of a block.
+ */
+inline bool multiply_with_vector(const std::vector<std::optional<VectorProduct<float, float>>> &products,
+                                 const Elements<float, Device::CUDA> &weight, const float eps) {
+    if (!std::ranges::all_of(products, [](const auto &product) { return product.has_value(); })) {
+        return false;
+    }
+    const auto row = row_to_normalize(*products[0], weight, eps);
+    if (row) {
+        launch_products(find_kernel<float>("normalize_and_multiply"), products, *row);
+    }
+    return row.has_value();
+}
+
+/**
+ * @brief silu(x @ gate) * (x @ b) in one kernel. Both have the same extents, and out of the gate gets the result.
  */
 template <typename T, typename To>
-bool gated_multiply_with_vector(const std::optional<VectorProduct<To>> &gate,
-                                const std::optional<VectorProduct<To>> &b) {
+bool gated_multiply_with_vector(const std::optional<VectorProduct<To, std::bfloat16_t>> &gate,
+                                const std::optional<VectorProduct<To, std::bfloat16_t>> &b) {
     if (!gate || !b) {
         return false;
     }
     launch(find_kernel<T, To>("gated_multiply_with_vector"), gate->matrix.rows * 32, gate->matrix, b->matrix, gate->x,
            gate->n);
     return true;
+}
+
+/**
+ * @brief The same after normalizing x, see multiply_with_vector()
+ */
+template <typename T, typename To>
+bool gated_multiply_with_vector(const std::optional<VectorProduct<To, float>> &gate,
+                                const std::optional<VectorProduct<To, float>> &b,
+                                const Elements<float, Device::CUDA> &weight, const float eps) {
+    const auto row = gate && b ? row_to_normalize(*gate, weight, eps) : std::nullopt;
+    if (row) {
+        launch(find_kernel<T, To>("normalize_and_gated_multiply"), gate->matrix.rows * 32, gate->matrix, b->matrix,
+               *row, gate->n);
+    }
+    return row.has_value();
 }
 
 /**
@@ -817,9 +881,10 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
     const bool transposed_a = a.as.order == CblasTrans;
     const bool transposed_b = b.as.order == CblasTrans;
 
+    const std::bfloat16_t *const row = a.data;
     if (m == 1 && num == 1 && before == Before::Overwrite &&
         multiply_with_vector<float>(
-            {times_vector(out.data, a.data, a.as, b.data, b.as, static_cast<size_t>(k), static_cast<size_t>(n))})) {
+            {times_vector(out.data, row, a.as, b.data, b.as, static_cast<size_t>(k), static_cast<size_t>(n))})) {
         return;
     }
 

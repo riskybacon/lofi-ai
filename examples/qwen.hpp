@@ -195,11 +195,11 @@ struct QwenAttention : Module {
      * Only possible inside of no_grad, because it uses operations from lofi/fused.hpp.
      *
      * @param before Is added to the result
-     * @param x (batch, tokens, channels), after the norm
+     * @param x (batch, tokens, channels), after the norm. Can be RmsNormed, so that the first products compute it.
      * @param cache Gets the keys and values of these tokens, and has those of the tokens before them. Without it, the
      *        text starts with these tokens.
      */
-    Tensor<T, D> operator()(const Tensor<T, D> &before, const Tensor<InProducts, D> &x,
+    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
                             const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
         const auto new_heads = matmul_each(x, queries.weight, keys.weight, values.weight);
         const auto collected = cache && x.extents(0) == 1 && x.extents(1) == 1
@@ -294,8 +294,9 @@ struct QwenMlp : Module {
 
     /**
      * @param before Is added to the result
+     * @param x After the norm. Can be RmsNormed, so that the first products compute it.
      */
-    Tensor<T, D> operator()(const Tensor<T, D> &before, const Tensor<InProducts, D> &x) const {
+    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x) const {
         return matmul_add(gated_matmul_to<InProducts>(x, gate.weight, expand.weight), shrink.weight, before);
     }
 
@@ -318,7 +319,7 @@ struct QwenBlock : Module {
     Tensor<T, D> operator()(const Tensor<T, D> &x, const QwenPositions<T, D> &positions,
                             QwenCache<D, InProducts> *cache = nullptr) const {
         const auto norm = [](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
-            return rms_norm_to<InProducts>(x, norm.weight, norm.eps);
+            return RmsNormed<T, D>{x, norm.weight, norm.eps};
         };
         const auto h = attention(x, norm(x, attention_norm), positions, cache);
         return mlp(h, norm(h, mlp_norm));
@@ -369,18 +370,18 @@ struct Qwen : Module {
     }
 
     /**
-     * @brief The same for tokens that continue a text. Only inside of no_grad.
+     * @brief The same for tokens that continue a text, for logits(). Only inside of no_grad.
      *
      * @param tokens (1, tokens)
      * @param caches One for each layer
      */
-    Tensor<T, D> operator()(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,
-                            std::vector<QwenCache<D, InProducts>> &caches) const {
+    Tensor<InProducts, D> operator()(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,
+                                     std::vector<QwenCache<D, InProducts>> &caches) const {
         auto h = embeddings(tokens);
         for (size_t i = 0; i < blocks.size(); ++i) {
             h = blocks[i](h, positions, &caches[i]);
         }
-        return norm(h);
+        return rms_norm_to<InProducts>(h, norm.weight, norm.eps);
     }
 
     /**
@@ -388,7 +389,8 @@ struct Qwen : Module {
      *
      * There are many different tokens, so only call this for the rows that are needed.
      */
-    Tensor<T, D> logits(const Tensor<T, D> &h) const {
+    template <std::floating_point In>
+    Tensor<T, D> logits(const Tensor<In, D> &h) const {
         return matmul(h.template to<InProducts>(), embeddings.weight.mT());
     }
 

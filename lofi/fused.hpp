@@ -29,30 +29,6 @@ inline void check_no_grad(const std::string_view name) {
 }
 
 /**
- * @brief matmul(x, weight) for up to three weights
- *
- * With BF16 and a single row, like the next token of a text, this is one kernel on the GPU. The weights then have to be
- * transposed, like the ones of Linear in a model from Hugging Face.
- */
-template <typename In, Device D, std::same_as<Tensor<In, D>>... Weights>
-    requires(sizeof...(Weights) <= 3)
-std::array<Tensor<product_type<In>, D>, sizeof...(Weights)> matmul_each(const Tensor<In, D> &x,
-                                                                        const Weights &...weights) {
-    check_no_grad("matmul_each");
-    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
-        using T = product_type<In>;
-        const std::array outs{Tensor<T, D>::empty(matmul_extents(x.extents(), weights.extents()))...};
-        const auto products = [&]<size_t... I>(std::index_sequence<I...>) {
-            return std::vector{times_vector(outs[I].elements(), x.elements(), weights.elements())...};
-        }(std::index_sequence_for<Weights...>{});
-        if (multiply_with_vector(products)) {
-            return outs;
-        }
-    }
-    return {matmul(x, weights)...};
-}
-
-/**
  * @brief x.copy().to<To>(), and always a copy without gaps. This one also has a gradient.
  */
 template <std::floating_point To, std::floating_point T, Device D>
@@ -152,25 +128,101 @@ Tensor<To, D> silu_multiply_to(const Tensor<T, D> &x, const Tensor<T, D> &y) {
 }
 
 /**
+ * @brief rms_norm(x, weight, eps), which the operation that gets this can compute together with its own result
+ */
+template <std::floating_point T, Device D>
+struct RmsNormed {
+    Tensor<T, D> x;
+    Tensor<T, D> weight;
+    T eps;
+
+    extent_type extents() const { return x.extents(); }
+    size_t extents(const size_t axis) const { return x.extents(axis); }
+
+    /**
+     * @brief The normalized tensor, if there is nothing to compute it together with
+     */
+    template <std::floating_point To>
+    Tensor<To, D> to() const {
+        return rms_norm_to<To>(x, weight, eps);
+    }
+};
+
+/**
+ * @brief What can be multiplied with a weight that has elements of the type In
+ */
+template <typename X, typename In, Device D>
+concept ProductInput = std::same_as<X, Tensor<In, D>> || std::same_as<X, RmsNormed<product_type<In>, D>>;
+
+/**
+ * @brief Calls func(x), or func(x, weight, eps) with the parts of RmsNormed
+ */
+auto with_parts(const auto &x, const auto func) {
+    if constexpr (requires { x.eps; }) {
+        return func(x.x.elements(), x.weight.elements(), x.eps);
+    } else {
+        return func(x.elements());
+    }
+}
+
+/**
+ * @brief matmul(x, weight) for up to three weights
+ *
+ * With BF16 and a single row, like the next token of a text, this is one kernel on the GPU. The weights then have to be
+ * transposed, like the ones of Linear in a model from Hugging Face.
+ *
+ * @param x A tensor, or RmsNormed. The same kernel then also computes the norm.
+ */
+template <typename In, Device D, ProductInput<In, D> X, std::same_as<Tensor<In, D>>... More>
+    requires(sizeof...(More) <= 2)
+std::array<Tensor<product_type<In>, D>, 1 + sizeof...(More)> matmul_each(const X &x, const Tensor<In, D> &weight,
+                                                                         const More &...more) {
+    check_no_grad("matmul_each");
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
+        using Out = Tensor<product_type<In>, D>;
+        const std::array outs{Out::empty(matmul_extents(x.extents(), weight.extents())),
+                              Out::empty(matmul_extents(x.extents(), more.extents()))...};
+        const bool done = with_parts(x, [&](const auto &row, const auto &...norm) {
+            return [&]<size_t... I>(std::index_sequence<I...>) {
+                return multiply_with_vector(std::vector{times_vector(outs[0].elements(), row, weight.elements()),
+                                                        times_vector(outs[1 + I].elements(), row, more.elements())...},
+                                            norm...);
+            }(std::index_sequence_for<More...>{});
+        });
+        if (done) {
+            return outs;
+        }
+    }
+    const auto x_in_products = x.template to<In>();
+    return {matmul(x_in_products, weight), matmul(x_in_products, more)...};
+}
+
+/**
  * @brief (silu(matmul(x, gate)) * matmul(x, weight)).to<To>(), the first part of an MLP with a gate
  *
  * With BF16 and a single row, this is one kernel on the GPU, see matmul_each().
+ *
+ * @param x A tensor, or RmsNormed
  */
-template <std::floating_point To, typename In, Device D>
-Tensor<To, D> gated_matmul_to(const Tensor<In, D> &x, const Tensor<In, D> &gate, const Tensor<In, D> &weight) {
+template <std::floating_point To, typename In, Device D, ProductInput<In, D> X>
+Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate, const Tensor<In, D> &weight) {
     check_no_grad("gated_matmul_to");
     if (gate.extents() != weight.extents()) {
         throw std::invalid_argument("gated_matmul_to: the gate needs the same extents as the weight");
     }
     if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
         const auto out = Tensor<To, D>::empty(matmul_extents(x.extents(), weight.extents()));
-        if (gated_multiply_with_vector<product_type<In>>(
-                times_vector(out.elements(), x.elements(), gate.elements()),
-                times_vector(out.elements(), x.elements(), weight.elements()))) {
+        const bool done = with_parts(x, [&](const auto &row, const auto &...norm) {
+            return gated_multiply_with_vector<product_type<In>>(times_vector(out.elements(), row, gate.elements()),
+                                                                times_vector(out.elements(), row, weight.elements()),
+                                                                norm...);
+        });
+        if (done) {
             return out;
         }
     }
-    return silu_multiply_to<To>(matmul(x, gate), matmul(x, weight));
+    const auto x_in_products = x.template to<In>();
+    return silu_multiply_to<To>(matmul(x_in_products, gate), matmul(x_in_products, weight));
 }
 
 /**

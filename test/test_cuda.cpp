@@ -814,6 +814,45 @@ void test_products_with_vector() {
 }
 
 /**
+ * @brief Products that normalize their row first give the same as a norm and then a product
+ */
+void test_normalized_products() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen).to<CUDA>(); };
+    const auto check = [](const RmsNormed<float, CUDA> &x, const Tensor<Bf16, CUDA> &a, const Tensor<Bf16, CUDA> &b) {
+        const auto normed = x.to<Bf16>();
+        const auto [xa, xb, xc] = matmul_each(x, a, b, a);
+        const auto [ya, yb, yc] = matmul_each(normed, a, b, a);
+        is_equal(xa.to<CPU>(), ya.to<CPU>());
+        is_equal(xb.to<CPU>(), yb.to<CPU>());
+        is_equal(xc.to<CPU>(), yc.to<CPU>());
+        is_equal(gated_matmul_to<Bf16>(x, a, a).to<CPU>(), gated_matmul_to<Bf16>(normed, a, a).to<CPU>());
+        is_equal(gated_matmul_to<float>(x, b, b).to<CPU>(), gated_matmul_to<float>(normed, b, b).to<CPU>());
+    };
+    // Rows with more than 4,096 elements are too long for this kernel, and the last sizes aren't a multiple of 8
+    for (const size_t n : {8, 64, 512, 1000, 1024, 1032, 2048, 2560, 4096, 4104, 8192, 63, 1020}) {
+        const auto a = randn({41, n}).to<Bf16>().mT();
+        const auto b = randn({7, n}).to<Bf16>().mT();
+        for (const size_t rows : {1, 3}) {
+            check({randn({1, rows, n}), randn({n}), 0.01f}, a, b);
+        }
+        check({randn({1, n}) * 0, randn({n}), 1e-6f}, a, b);
+    }
+    // Views that start at a multiple of 16 bytes or not, and the wrong number of weights
+    const auto a = randn({41, 1024}).to<Bf16>().mT();
+    const auto numbers = randn({3000});
+    for (const size_t first : {4, 5}) {
+        const auto part = numbers.slice({{first, first + 1024}});
+        check({part.view({1, 1024}), randn({1024}), 0.01f}, a, a);
+        check({randn({1, 1024}), part, 0.01f}, a, a);
+    }
+    const RmsNormed<float, CUDA> wrong{randn({1, 1024}), randn({512}), 0.01f};
+    throws_exception(std::invalid_argument, matmul_each(wrong, a));
+    throws_exception(std::invalid_argument, gated_matmul_to<Bf16>(wrong, a, a));
+}
+
+/**
  * @brief A few long rows are divided into parts. The result must not depend on where the largest element is.
  */
 void test_argmax_of_long_rows() {
@@ -1109,6 +1148,7 @@ int main(int, char **argv) {
     test_fused<float>();
     test_fused<double>();
     test_products_with_vector();
+    test_normalized_products();
     test_argmax_of_long_rows();
     test_attend_with_cache<float>();
     test_attend_with_cache<std::bfloat16_t>();

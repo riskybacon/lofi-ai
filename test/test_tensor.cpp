@@ -396,6 +396,11 @@ void test_fused() {
     is_equal(xx, matmul(x, x));
     is_equal(xy, matmul(x, x.mT()));
     is_equal(gated_matmul_to<Bf16>(x, x, x.mT()), (silu(xx) * xy).to<Bf16>());
+    // A norm that belongs to the product
+    const RmsNormed<float, Device::CPU> normed{x, one, 0.5f};
+    const auto [nx] = matmul_each(normed, x);
+    is_equal(nx, matmul(rms_norm(x, one, 0.5f), x));
+    is_equal(gated_matmul_to<Bf16>(normed, x, x.mT()), gated_matmul_to<Bf16>(rms_norm(x, one, 0.5f), x, x.mT()));
     is_equal(copy_to<float>(x.mT()), Tensor<float>({2, 2}, {3, 0, 4, 1}));
     throws_exception(std::invalid_argument, masked_softmax_to<float>(one, 1.f, x));
 

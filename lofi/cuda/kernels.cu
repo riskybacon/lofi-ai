@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -896,35 +897,132 @@ __device__ float sum_of_lanes(float x) {
 }
 
 /**
+ * @brief Four times 16 bytes of a row, which a thread asks for at once
+ *
+ * A warp reads the row in steps of this size. On an Orin, four loads were faster than one or two. The indexes have 32
+ * bits, because then the threads need fewer registers, and more of them can work at the same time.
+ */
+class Loads {
+    static constexpr unsigned count = 4;
+    static constexpr unsigned warp = 32;
+    using Loaded = Neighbors<bf16>;
+    std::array<Loaded, count> loaded_;
+
+    template <unsigned... I>
+    __device__ Loads(const bf16 *x, const unsigned first, const unsigned n, std::integer_sequence<unsigned, I...>)
+        : loaded_{Loaded(x + first + I * warp * Loaded::size, first + I * warp * Loaded::size < n)...} {}
+
+  public:
+    static constexpr unsigned step = count * warp * Loaded::size;
+
+    /**
+     * @brief Where this thread starts in a row
+     */
+    static __device__ unsigned begin() { return threadIdx.x % warp * Loaded::size; }
+
+    /**
+     * @param x A row that starts at a multiple of 16 bytes
+     * @param n Its size. Elements behind it are 0.
+     */
+    __device__ Loads(const bf16 *x, const unsigned first, const unsigned n)
+        : Loads(x, first, n, std::make_integer_sequence<unsigned, count>{}) {}
+
+    __device__ float sum_of_products(const Loads &y) const {
+        float sum = 0;
+#pragma unroll
+        for (unsigned i = 0; i < count; ++i) {
+#pragma unroll
+            for (unsigned j = 0; j < Loaded::size; ++j) {
+                sum += loaded_[i][j] * y.loaded_[i][j];
+            }
+        }
+        return sum;
+    }
+};
+
+/**
  * @brief The sum of x[i] * y[i], which a warp computes together. All of its threads get the result.
  *
  * With a single row, tensor cores have little to do, and reading the matrix from memory takes almost all of the time.
  *
  * @param x, y Start at multiples of 16 bytes
  * @param n A multiple of 8
+ * @param first, sum Where this thread continues, and what it has so far
  */
-__device__ float dot_product(const bf16 *x, const bf16 *y, const size_t n) {
-    // Each thread starts this many loads of 16 bytes before it uses the first one. On an Orin, 4 were faster than 1
-    // or 2.
-    constexpr size_t num_loads = 4;
-    constexpr size_t warp = 32;
-    using Loaded = Neighbors<bf16>;
-    float sum = 0;
-    for (size_t first = threadIdx.x % warp * Loaded::size; first < n; first += num_loads * warp * Loaded::size) {
-        const auto load = [&]<size_t... I>(const bf16 *from, std::index_sequence<I...>) {
-            return std::array{Loaded(from + first + I * warp * Loaded::size, first + I * warp * Loaded::size < n)...};
-        };
-        const auto x_loaded = load(x, std::make_index_sequence<num_loads>{});
-        const auto y_loaded = load(y, std::make_index_sequence<num_loads>{});
-#pragma unroll
-        for (size_t i = 0; i < num_loads; ++i) {
-#pragma unroll
-            for (unsigned j = 0; j < Loaded::size; ++j) {
-                sum += x_loaded[i][j] * y_loaded[i][j];
-            }
-        }
+__device__ float dot_product(const bf16 *x, const bf16 *y, const unsigned n, unsigned first = Loads::begin(),
+                             float sum = 0) {
+    for (; first < n; first += Loads::step) {
+        const Loads x_loaded(x, first, n);
+        const Loads y_loaded(y, first, n);
+        sum += x_loaded.sum_of_products(y_loaded);
     }
     return sum_of_lanes(sum);
+}
+
+/**
+ * @brief The same as RmsNormalize for a row without gaps, on which a block of threads works together
+ *
+ * @param x, weight Start at multiples of 16 bytes
+ * @param n A multiple of 4
+ * @param after_first_loads Is called when the first elements are on their way, to start other loads
+ */
+template <typename To>
+__device__ void normalize_row(To *out, const float *x, const float *weight, const unsigned n, const float eps,
+                              const auto after_first_loads) {
+    using Loaded = Neighbors<float>;
+    const unsigned begin = threadIdx.x * Loaded::size;
+    const unsigned step = blockDim.x * Loaded::size;
+    const Loaded first_x(x + begin, begin < n);
+    const Loaded first_weight(weight + begin, begin < n);
+    after_first_loads();
+
+    const auto sum_of_squares = [](const Loaded &x) { return x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]; };
+    float sum = sum_of_squares(first_x);
+    for (unsigned i = begin + step; i < n; i += step) {
+        sum += sum_of_squares(Loaded(x + i, true));
+    }
+    sum = Team(blockDim.x).combine(sum, [](const float x, const float y) { return x + y; });
+    const float size = sqrtf(sum / static_cast<float>(n) + eps);
+
+    const auto write = [&](const unsigned i, const Loaded &x, const Loaded &weight) {
+#pragma unroll
+        for (unsigned k = 0; k < Loaded::size; ++k) {
+            out[i + k] = static_cast<To>(x[k] / size * weight[k]);
+        }
+    };
+    if (begin < n) {
+        write(begin, first_x, first_weight);
+    }
+    for (unsigned i = begin + step; i < n; i += step) {
+        write(i, Loaded(x + i, true), Loaded(weight + i, true));
+    }
+}
+
+/**
+ * @brief Calls func with the row x, and its dot_product() with y
+ *
+ * @param n The size of x
+ * @param size The same, or 0 if there is no y for this warp
+ */
+__device__ void with_row(const bf16 *x, const unsigned, const bf16 *y, const unsigned size, const auto func) {
+    func(x, dot_product(x, y, size));
+}
+
+/**
+ * @brief The same for a row that has to be normalized first. All threads of the block have to call this.
+ *
+ * Every block computes the norm again. That is faster than another kernel that does it once, because the memory isn't
+ * idle: the first elements of y are already on their way. They come after the ones for the norm, which would otherwise
+ * wait behind them. On an Orin, this order saved 2 us of 53.
+ */
+__device__ void with_row(const lofi::RowToNormalize &x, const unsigned n, const bf16 *y, const unsigned size,
+                         const auto func) {
+    __shared__ __align__(16) bf16 normalized[lofi::RowToNormalize::max_size];
+    std::optional<Loads> first_of_y;
+    normalize_row(normalized, x.data, x.weight, n, x.eps, [&] { first_of_y.emplace(y, Loads::begin(), size); });
+    __syncthreads();
+    const float sum = Loads(normalized, Loads::begin(), size).sum_of_products(*first_of_y);
+    func(static_cast<const bf16 *>(normalized), dot_product(normalized, y, size, Loads::begin() + Loads::step, sum));
 }
 
 /**
@@ -942,7 +1040,7 @@ __device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
                                      const lofi::MatrixTimesVector<T, bf16> &c, const bf16 *x, const size_t n) {
     size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
     const auto compute = [&](const lofi::MatrixTimesVector<T, bf16> &product) {
-        const float sum = dot_product(product.matrix + row * product.stride, x, n);
+        const float sum = dot_product(x, product.matrix + row * product.stride, n);
         if (threadIdx.x % 32 == 0) {
             product.out[row] = static_cast<T>(product.addend ? product.addend[row] + sum : sum);
         }
@@ -957,67 +1055,44 @@ __device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
 }
 
 /**
- * @brief Multiply two matrices with the same vector, and then out = silu(gate) * y for each pair of results
+ * @brief The same for a vector that has to be normalized first, without an addend
+ *
+ * Here, a warp first chooses its matrix, because all warps of the block have to normalize together.
  */
-template <typename T, typename To>
-__device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf16> &gate,
-                                           const lofi::MatrixTimesVector<To, bf16> &y, const bf16 *x, const size_t n) {
-    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
-    if (row < gate.rows) {
-        const T gate_sum = dot_product(gate.matrix + row * gate.stride, x, n);
-        const T y_sum = dot_product(y.matrix + row * y.stride, x, n);
-        if (threadIdx.x % 32 == 0) {
-            gate.out[row] = static_cast<To>(lofi::SiluMultiply{}(gate_sum, y_sum));
-        }
+__device__ void normalize_and_multiply(const lofi::MatrixTimesVector<float, bf16> &a,
+                                       const lofi::MatrixTimesVector<float, bf16> &b,
+                                       const lofi::MatrixTimesVector<float, bf16> &c, const lofi::RowToNormalize &x,
+                                       const size_t n) {
+    size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+    lofi::MatrixTimesVector<float, bf16> product{};
+    if (row < a.rows) {
+        product = a;
+    } else if (row -= a.rows; row < b.rows) {
+        product = b;
+    } else if (row -= b.rows; row < c.rows) {
+        product = c;
     }
+    const bool exists = row < product.rows; // The last block can have too many threads
+    with_row(x, n, product.matrix + row * product.stride, exists ? n : 0, [&](const bf16 *, const float sum) {
+        if (exists && threadIdx.x % 32 == 0) {
+            product.out[row] = sum;
+        }
+    });
 }
 
 /**
- * @brief The same as RmsNormalize for rows without gaps, whose threads read four neighbors at once. A block of threads
- *        works on each row.
- *
- * @param x, weight Start at multiples of 16 bytes
- * @param n A multiple of 4
+ * @brief Multiply two matrices with the same vector, and then out = silu(gate) * y for each pair of results
  */
-template <typename To>
-__device__ void aligned_rms_normalize(To *out, const float *x, const float *weight, const size_t n, const float eps) {
-    using Loaded = Neighbors<float>;
-    constexpr size_t num_loads = 2;
-    const size_t step = blockDim.x * Loaded::size;
-    const size_t begin = threadIdx.x * Loaded::size;
-    x += blockIdx.x * n;
-    out += blockIdx.x * n;
-
-    const auto for_each_two = [&](const auto func) {
-        for (size_t first = begin; first < n; first += num_loads * step) {
-            func(first, first + step);
+template <typename T, typename To, typename Row>
+__device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf16> &gate,
+                                           const lofi::MatrixTimesVector<To, bf16> &y, const Row &x, const size_t n) {
+    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+    const unsigned size = row < gate.rows ? n : 0;
+    with_row(x, n, gate.matrix + row * gate.stride, size, [&](const bf16 *x, const float gate_sum) {
+        const float y_sum = dot_product(x, y.matrix + row * y.stride, size);
+        if (size > 0 && threadIdx.x % 32 == 0) {
+            gate.out[row] = static_cast<To>(lofi::SiluMultiply{}(static_cast<T>(gate_sum), static_cast<T>(y_sum)));
         }
-    };
-    const auto sum_of_squares = [](const Loaded &x) { return x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]; };
-    float sum = 0;
-    for_each_two([&](const size_t i, const size_t j) {
-        const Loaded a(x + i, true);
-        const Loaded b(x + j, j < n);
-        sum += sum_of_squares(a) + sum_of_squares(b);
-    });
-    sum = Team(blockDim.x).combine(sum, [](const float x, const float y) { return x + y; });
-    const float size = sqrtf(sum / static_cast<float>(n) + eps);
-
-    const auto write = [&](const size_t i, const Loaded &x, const Loaded &weight) {
-        if (i < n) {
-#pragma unroll
-            for (unsigned k = 0; k < Loaded::size; ++k) {
-                out[i + k] = static_cast<To>(x[k] / size * weight[k]);
-            }
-        }
-    };
-    for_each_two([&](const size_t i, const size_t j) {
-        const Loaded x_i(x + i, true);
-        const Loaded x_j(x + j, j < n);
-        const Loaded weight_i(weight + i, true);
-        const Loaded weight_j(weight + j, j < n);
-        write(i, x_i, weight_i);
-        write(j, x_j, weight_j);
     });
 }
 
@@ -1294,9 +1369,9 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
     }
 
 // Products of matrices with one vector
-#define GATED_MULTIPLY_KERNEL(NAME, T, TO)                                                                             \
-    __global__ void NAME##_##T(lofi::MatrixTimesVector<TO, bf16> gate, lofi::MatrixTimesVector<TO, bf16> y,            \
-                               const bf16 *x, size_t n) {                                                              \
+#define GATED_MULTIPLY_KERNEL(NAME, T, TO, ROW)                                                                        \
+    __global__ void NAME##_##T(lofi::MatrixTimesVector<TO, bf16> gate, lofi::MatrixTimesVector<TO, bf16> y, ROW x,     \
+                               size_t n) {                                                                             \
         gated_multiply_with_vector<T>(gate, y, x, n);                                                                  \
     }
 
@@ -1359,8 +1434,8 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
                                              lofi::MatrixTimesVector<T, bf16> c, const bf16 *x, size_t n) {            \
         multiply_with_vector(a, b, c, x, n);                                                                           \
     }                                                                                                                  \
-    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector, T, T)                                                            \
-    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector_to_bf16, T, bf16)                                                 \
+    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector, T, T, const bf16 *)                                              \
+    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector_to_bf16, T, bf16, const bf16 *)                                   \
     MATMUL_KERNEL(matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, false)                                                  \
     MATMUL_KERNEL(aligned_matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, true)                                           \
     MATMUL_KERNEL(large_matmul_bf16, T, T, lofi::LARGE_MATMUL_TILES, true)                                             \
@@ -1407,7 +1482,7 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
 // Only for float, because they read four neighbors at once. IN is the type of the keys and values.
 #define ALIGNED_RMS_NORMALIZE_KERNEL(NAME, TO)                                                                         \
     __global__ void NAME##_float(TO *out, const float *x, const float *weight, size_t n, float eps) {                  \
-        aligned_rms_normalize(out, x, weight, n, eps);                                                                 \
+        normalize_row(out + blockIdx.x * n, x + blockIdx.x * n, weight, n, eps, [] {});                                \
     }
 #define ATTENTION_KERNELS(OF, IN)                                                                                      \
     __global__ void prepare_attention##OF##_float(lofi::NewToken<float, IN> token, IndexError *error) {                \
@@ -1428,6 +1503,13 @@ KERNELS(double)
 BASIC_KERNELS(bf16)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize, float)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize_to_bf16, bf16)
+__global__ void normalize_and_multiply_float(lofi::MatrixTimesVector<float, bf16> a,
+                                             lofi::MatrixTimesVector<float, bf16> b,
+                                             lofi::MatrixTimesVector<float, bf16> c, lofi::RowToNormalize x, size_t n) {
+    normalize_and_multiply(a, b, c, x, n);
+}
+GATED_MULTIPLY_KERNEL(normalize_and_gated_multiply, float, float, lofi::RowToNormalize)
+GATED_MULTIPLY_KERNEL(normalize_and_gated_multiply_to_bf16, float, bf16, lofi::RowToNormalize)
 ATTENTION_KERNELS(, float)
 ATTENTION_KERNELS(_of_bf16, bf16)
 }
