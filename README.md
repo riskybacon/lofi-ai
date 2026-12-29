@@ -84,6 +84,19 @@ With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu input.txt` do the sam
 Jetson AGX Orin, Shakespeare then takes about 1.5 minutes. `./names_gpt_on_gpu_bf16` and `./gpt_on_gpu_bf16` multiply
 matrices with 16-bit floats, which is faster for larger models and just as accurate.
 
+`./qwen` continues a text with [Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base), a language model with
+600 million parameters. Download it first, which needs 1.2 GB:
+
+```bash
+mkdir qwen3
+for file in config.json tokenizer.json model.safetensors; do
+  curl -L -o qwen3/$file https://huggingface.co/Qwen/Qwen3-0.6B-Base/resolve/main/$file
+done
+./qwen qwen3 "The capital of France is" 50
+```
+
+On a Jetson AGX Orin, `./qwen_on_gpu_bf16` writes 72 tokens per second, `./qwen_on_gpu` 41, and `./qwen` 8 on the CPU.
+
 4. Test, from the `build` directory
 ```bash
 ctest -LE pytorch --output-on-failure

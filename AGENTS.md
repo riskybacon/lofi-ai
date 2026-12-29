@@ -54,6 +54,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
     test/test_tensor_gradients.cpp -lopenblas -o /tmp/test && /tmp/test
   ```
 
+  Code that reads large JSON files is then more than 100 times slower. `ASAN_OPTIONS=detect_stack_use_after_return=0`
+  disables the one check that causes this.
+
 - `compile_kernels` compiles code of `lofi/shared` for the GPU, and `compare_overhead` checks that tiles
   need about as few instructions as code by hand. They are disabled without `nvcc` 13.3, or if the compiler
   isn't g++ 14 or newer, because `nvcc` only supports C++23 with those. They need no GPU:
@@ -109,6 +112,9 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/qwen.hpp` | Qwen3, a language model whose weights come from Hugging Face |
 | `examples/qwen_writer.hpp` | Continues a text with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
+| `examples/qwen_tokenizer.hpp`, `examples/unicode.hpp` | Divides a text into the tokens of Qwen3 |
+| `examples/unicode_tables.hpp` | Kinds of characters. Created by `examples/make_unicode_tables.py`, so don't change it by hand. |
+| `examples/qwen.cpp` | A program that continues a text with Qwen3 |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
 | `examples/device.hpp` | The device of a program, and the type for its matrix products. CMake compiles the GPTs again for the GPU, with `float` and with BF16. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
@@ -117,6 +123,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
 | `test/qwen/compare_qwen.cpp` | Each layer of Qwen3, and the text that it writes, compared with Hugging Face |
+| `test/qwen/compare_tokenizer.cpp` | The tokens of many texts, with every Unicode character, compared with Hugging Face |
 
 ## Design decisions
 
@@ -275,6 +282,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] A cache for the keys and values of attention, for Qwen3. A token takes 13.8 ms with a context of 1,024. The matrix
       products with weights need 7.8 ms of that. The small GPTs don't have one, because they add the position to each
       token, so it would only work until the context is full.
+- [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
       tokens. This took 25 µs in the same test. It needs a cache with a fixed size, and tensors that stay
