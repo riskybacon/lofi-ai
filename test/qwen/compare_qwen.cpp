@@ -22,7 +22,7 @@
 
 #include <examples/device.hpp>
 #include <examples/qwen.hpp>
-#include <examples/qwen_writer.hpp>
+#include <examples/qwen_generator.hpp>
 #include <lofi/safetensors.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -75,7 +75,7 @@ void test_weights(const std::filesystem::path &folder) {
  * @brief The output of each layer, and of the parts of the first one, with the names in the files
  */
 template <typename InProducts>
-Outputs run_layers(const Qwen<float, device, InProducts> &model, const Tensor<size_t, device> &tokens) {
+Outputs run_layers(const QwenModel<float, device, InProducts> &model, const Tensor<size_t, device> &tokens) {
     Outputs out;
     const auto keep = [&out](const std::string &name, const Tensor<float, device> &x) {
         out.emplace_back(name, x.squeeze({0}).template to<Device::CPU>());
@@ -137,17 +137,17 @@ std::vector<size_t> write_tokens(const Model &model, std::vector<size_t> tokens,
  * @brief The same with a cache, where each step only computes the new token
  */
 template <typename T, Device D, typename InProducts>
-std::vector<size_t> write_tokens(QwenWriter<T, D, InProducts> &writer, const std::vector<size_t> &tokens,
+std::vector<size_t> write_tokens(QwenGenerator<T, D, InProducts> &generator, const std::vector<size_t> &tokens,
                                  const size_t count) {
     std::vector<size_t> out;
-    auto logits = writer.read(tokens);
+    auto logits = generator.append(tokens);
     while (true) {
-        out.push_back(writer.most_likely());
+        out.push_back(generator.most_likely());
         is_equal(out.back(), logits.argmax(0).item());
         if (out.size() == count) {
             return out;
         }
-        logits = writer.read({&out.back(), 1});
+        logits = generator.append({&out.back(), 1});
     }
 }
 
@@ -159,21 +159,21 @@ size_t count_same(const std::vector<size_t> &x, const std::vector<size_t> &y) {
  * @brief A text gives the same result if it is read in pieces, and it can't be longer than the context
  */
 template <typename Model>
-void test_writer(const Model &model, const std::vector<size_t> &tokens) {
+void test_generator(const Model &model, const std::vector<size_t> &tokens) {
     const std::span<const size_t> all(tokens);
-    QwenWriter writer(model, all.size());
-    const auto expected = writer.read(all).template to<Device::CPU>().copy();
-    throws_exception(std::length_error, writer.read(all.first(1)));
-    writer.clear();
-    throws_exception(std::length_error, writer.read({}));
-    throws_exception(std::logic_error, writer.most_likely());
-    writer.read(all.first(3));
-    writer.read(all.subspan(3, 1));
-    writer.read(all.subspan(4, 1));
-    writer.read(all.subspan(5, all.size() - 6));
-    const auto in_pieces = writer.read(all.last(1)).template to<Device::CPU>().copy();
+    QwenGenerator generator(model, all.size());
+    const auto expected = generator.append(all).template to<Device::CPU>().copy();
+    throws_exception(std::length_error, generator.append(all.first(1)));
+    generator.clear();
+    throws_exception(std::length_error, generator.append({}));
+    throws_exception(std::logic_error, generator.most_likely());
+    generator.append(all.first(3));
+    generator.append(all.subspan(3, 1));
+    generator.append(all.subspan(4, 1));
+    generator.append(all.subspan(5, all.size() - 6));
+    const auto in_pieces = generator.append(all.last(1)).template to<Device::CPU>().copy();
     is_equal(relative_error(in_pieces, expected) < 1e-4, true);
-    is_equal(writer.size(), all.size());
+    is_equal(generator.size(), all.size());
 }
 
 /**
@@ -185,28 +185,28 @@ void test_long_text(const Model &model, const std::vector<size_t> &tokens) {
     while (text.size() < 700) {
         text.insert(text.end(), tokens.begin(), tokens.end());
     }
-    QwenWriter writer(model, text.size());
-    QwenWriter at_once(model, text.size());
+    QwenGenerator generator(model, text.size());
+    QwenGenerator at_once(model, text.size());
     for (int round = 0; round < 2; ++round) { // The second time, the cache has another text
         for (size_t i = 0; i < text.size(); ++i) {
-            const auto logits = writer.read({&text[i], 1});
+            const auto logits = generator.append({&text[i], 1});
             if (i == 0 || (i >= 254 && i <= 257) || i == 512 || i + 1 == text.size()) {
                 at_once.clear();
-                const auto expected = at_once.read(std::span(text).first(i + 1));
+                const auto expected = at_once.append(std::span(text).first(i + 1));
                 is_equal(relative_error(logits.template to<Device::CPU>().copy(),
                                         expected.template to<Device::CPU>().copy()) < 1e-4,
                          true);
             }
         }
-        writer.clear();
+        generator.clear();
     }
 }
 
 void test_float(const std::filesystem::path &folder, const std::vector<std::string> &texts) {
     no_grad ng_;
     constexpr double max_error = 1e-4;
-    const Qwen<float, device> model(folder / "model");
-    QwenWriter writer(model, 200);
+    const QwenModel<float, device> model(folder / "model");
+    QwenGenerator generator(model, 200);
     for (const auto &text : texts) {
         const SafetensorsFile file(folder / ("float_" + text + ".safetensors"));
         const auto tokens = file.read<int64_t>("tokens").to<size_t>();
@@ -224,7 +224,7 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
             }
         }
         if (tokens.size() > 10) {
-            test_writer(model, to_vector(tokens));
+            test_generator(model, to_vector(tokens));
             if constexpr (device == Device::CUDA) { // Only the GPU uses graphs
                 test_long_text(model, to_vector(tokens));
             }
@@ -234,8 +234,8 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
         const size_t count = device == Device::CPU ? 20 : expected.size();
         const auto written = write_tokens(model, to_vector(tokens), count);
         is_equal(count_same(written, expected) == count, true);
-        writer.clear();
-        const auto with_cache = write_tokens(writer, to_vector(tokens), expected.size());
+        generator.clear();
+        const auto with_cache = write_tokens(generator, to_vector(tokens), expected.size());
         is_equal(with_cache == expected, true);
         std::cout << std::format("{:<8} {:3} tokens: largest relative error {:.2g}, {} of {} written tokens are the "
                                  "same, and {} with a cache",
@@ -251,7 +251,7 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
  */
 void test_bf16(const std::filesystem::path &folder, const std::vector<std::string> &texts) {
     no_grad ng_;
-    const Qwen<float, device, std::bfloat16_t> model(folder / "model");
+    const QwenModel<float, device, std::bfloat16_t> model(folder / "model");
     for (const auto &text : texts) {
         const SafetensorsFile exact(folder / ("float_" + text + ".safetensors"));
         const SafetensorsFile rounded(folder / ("bf16_" + text + ".safetensors"));

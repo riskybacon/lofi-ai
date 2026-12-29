@@ -112,7 +112,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/qwen.hpp` | Qwen3, a language model whose weights come from Hugging Face |
-| `examples/qwen_writer.hpp` | Continues a text with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
+| `examples/qwen_generator.hpp` | Continues a text with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
 | `examples/qwen_tokenizer.hpp`, `examples/unicode.hpp` | Divides a text into the tokens of Qwen3 |
 | `examples/unicode_tables.hpp` | Kinds of characters. Created by `examples/make_unicode_tables.py`, so don't change it by hand. |
 | `examples/qwen.cpp` | A program that continues a text with Qwen3 |

@@ -14,7 +14,7 @@
 #include <vector>
 
 #include <examples/qwen.hpp>
-#include <examples/qwen_writer.hpp>
+#include <examples/qwen_generator.hpp>
 
 /**
  * @brief The median time of func in milliseconds, without the first calls, because the GPU is slow after it was idle
@@ -36,14 +36,14 @@ double median_time(const auto &func, const int num_calls) {
 template <typename InProducts>
 void measure(const std::filesystem::path &folder, const std::string_view name) {
     no_grad ng_;
-    const Qwen<float, Device::CUDA, InProducts> model(folder);
-    QwenWriter writer(model, 4096);
+    const QwenModel<float, Device::CUDA, InProducts> model(folder);
+    QwenGenerator generator(model, 4096);
     const std::vector<size_t> prompt(128, 1000);
     const double read_time = median_time(
         [&] {
-            writer.clear();
-            writer.read(prompt);
-            writer.most_likely();
+            generator.clear();
+            generator.append(prompt);
+            generator.most_likely();
         },
         10);
     std::cout << std::format("{:<5} prompt of {} tokens: {:5.1f} ms", name, prompt.size(), read_time) << std::endl;
@@ -51,15 +51,15 @@ void measure(const std::filesystem::path &folder, const std::string_view name) {
     // A token needs the keys and values of the whole text, so the length of the text matters
     constexpr int num_tokens = 80;
     for (const size_t text_size : {256, 1024, 4096}) {
-        while (writer.size() + 2 * num_tokens < text_size) {
-            const size_t left = text_size - 2 * num_tokens - writer.size();
-            writer.read(std::span(prompt).first(std::min(left, prompt.size())));
+        while (generator.size() + 2 * num_tokens < text_size) {
+            const size_t left = text_size - 2 * num_tokens - generator.size();
+            generator.append(std::span(prompt).first(std::min(left, prompt.size())));
         }
         size_t token = 1000;
         const double write_time = median_time(
             [&] {
-                writer.read({&token, 1});
-                token = writer.most_likely();
+                generator.append({&token, 1});
+                token = generator.most_likely();
             },
             num_tokens);
         std::cout << std::format(

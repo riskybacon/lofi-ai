@@ -18,8 +18,8 @@
 
 #include <examples/device.hpp>
 #include <examples/qwen.hpp>
+#include <examples/qwen_generator.hpp>
 #include <examples/qwen_tokenizer.hpp>
-#include <examples/qwen_writer.hpp>
 
 void write_text(const std::filesystem::path &folder, const std::string &text, const size_t count,
                 const size_t context_size) {
@@ -33,8 +33,8 @@ void write_text(const std::filesystem::path &folder, const std::string &text, co
                                                 prompt.size(), count, context_size));
     }
     const size_t end = tokenizer.special_token("<|endoftext|>");
-    const Qwen<float, device, InProducts> model(folder);
-    QwenWriter writer(model, context_size);
+    const QwenModel<float, device, InProducts> model(folder);
+    QwenGenerator generator(model, context_size);
 
     // Always the most likely token, so the same text always continues in the same way
     using Clock = std::chrono::steady_clock;
@@ -43,8 +43,8 @@ void write_text(const std::filesystem::path &folder, const std::string &text, co
     auto after_prompt = start;
     size_t num_written = 0;
     for (std::vector<size_t> next = prompt; num_written < count;) {
-        writer.read(next);
-        const size_t token = writer.most_likely();
+        generator.append(next);
+        const size_t token = generator.most_likely();
         if (num_written++ == 0) {
             after_prompt = Clock::now();
         }

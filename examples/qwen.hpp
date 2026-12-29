@@ -332,7 +332,7 @@ struct QwenBlock : Module {
  * @tparam InProducts The type for matrix products and for the weights, like std::bfloat16_t. Everything else is in T.
  */
 template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
-struct Qwen : Module {
+struct QwenModel : Module {
     QwenConfig config;
     Embedding<T, D, InProducts> embeddings;
     std::vector<QwenBlock<T, D, InProducts>> blocks;
@@ -341,12 +341,13 @@ struct Qwen : Module {
     /**
      * @param folder With config.json and model.safetensors
      */
-    explicit Qwen(const std::filesystem::path &folder)
-        : Qwen(QwenConfig::read(folder / "config.json"), SafetensorsFile(folder / "model.safetensors")) {}
+    explicit QwenModel(const std::filesystem::path &folder)
+        : QwenModel(QwenConfig::read(folder / "config.json"), SafetensorsFile(folder / "model.safetensors")) {}
 
-    Qwen(const QwenConfig &config, const SafetensorsFile &file) : Qwen(config, QwenWeights<T, D, InProducts>(file)) {}
+    QwenModel(const QwenConfig &config, const SafetensorsFile &file)
+        : QwenModel(config, QwenWeights<T, D, InProducts>(file)) {}
 
-    Qwen(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights)
+    QwenModel(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights)
         : config(config), embeddings(weights.embedding("model.embed_tokens", config.vocab_size, config.channels)),
           norm(weights.norm("model.norm", config.channels, config.norm_eps)) {
         for (size_t i = 0; i < config.layers; ++i) {

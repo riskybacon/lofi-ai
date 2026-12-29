@@ -24,13 +24,13 @@
  * On the GPU, single tokens use a CUDA graph, so that the CPU doesn't have to start each kernel for each token.
  */
 template <std::floating_point T, Device D, std::floating_point InProducts>
-class QwenWriter {
+class QwenGenerator {
     struct Prediction {
         Tensor<T, D> logits;
         Tensor<size_t, D> most_likely;
     };
 
-    const Qwen<T, D, InProducts> &model_;
+    const QwenModel<T, D, InProducts> &model_;
     size_t context_size_;
     size_t num_tokens_ = 0; //< So far
     QwenPositions<T, D> rotations_;
@@ -47,7 +47,7 @@ class QwenWriter {
 
     void check_size(const size_t count) const {
         if (count == 0 || count > context_size_ - num_tokens_) {
-            throw std::length_error("QwenWriter: there are no tokens, or more than fit into the context");
+            throw std::length_error("QwenGenerator: there are no tokens, or more than fit into the context");
         }
     }
 
@@ -63,7 +63,7 @@ class QwenWriter {
     /**
      * @param context_size How many tokens the text can have
      */
-    explicit QwenWriter(const Qwen<T, D, InProducts> &model, const size_t context_size)
+    explicit QwenGenerator(const QwenModel<T, D, InProducts> &model, const size_t context_size)
         : model_(model), context_size_(context_size), rotations_(make_rotations<T, D>(model.config, context_size)) {
         for (size_t i = 0; i < model.config.layers; ++i) {
             caches_.emplace_back(model.config, context_size);
@@ -81,7 +81,7 @@ class QwenWriter {
      *
      * @return How likely each token is to come next, as logits. The next call can change them.
      */
-    Tensor<T, D> read(const std::span<const size_t> tokens) {
+    Tensor<T, D> append(const std::span<const size_t> tokens) {
         check_size(tokens.size());
         no_grad ng_;
 #ifdef RUN_ON_GPU
@@ -110,7 +110,7 @@ class QwenWriter {
      */
     size_t most_likely() const {
         if (!next_) {
-            throw std::logic_error("QwenWriter: there is no text yet");
+            throw std::logic_error("QwenGenerator: there is no text yet");
         }
         return next_->most_likely.item();
     }
