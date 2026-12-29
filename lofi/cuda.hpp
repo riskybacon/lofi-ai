@@ -1022,7 +1022,8 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
     // 10,000 random sizes, this was 5% slower than the best choice on average. With few rows and more than 512 terms,
     // cuBLAS is only slower to start, which doesn't matter in a CudaGraph. For some sizes, it is much slower than for
     // larger ones: 512 x 1024 times 1024 x 3072 took 273 us, and 151 us with our kernels.
-    const bool suits_tiles = k <= 512 || (k <= 1024 && m >= 128);
+    // For more than 64 rows, cuBLAS also was: 96 x 1024 times 1024 x 4096 took 106 us, and 67 us with our kernels.
+    const bool suits_tiles = k <= 512 || (k <= 1024 && (m >= 128 || (m > 64 && n >= 3072)));
     if (suits_tiles && before == Before::Overwrite && prefers_tiled_products() &&
         tiled_products(out, a, b, m, n, k, num)) {
         return;
