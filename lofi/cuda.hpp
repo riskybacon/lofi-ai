@@ -134,11 +134,13 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 60> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 62> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
                                                                        "argmax",
+                                                                       "max_of_parts",
+                                                                       "argmax_of_parts",
                                                                        "gather",
                                                                        "index_copy",
                                                                        "scatter_add",
@@ -846,7 +848,21 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
     const auto [out_view, x_view] = kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts});
     const ssize_t stride = x.layout.strides(axis);
     const size_t n = x.layout.extents(axis);
-    const unsigned team = team_size(stride != 1, out.layout.size(), n);
+
+    // One block for each row would leave most of the GPU idle if there are only a few long ones, like the logits of the
+    // next token. On an Orin, the largest of 151,936 numbers that aren't in a cache then takes 27 instead of 415 us.
+    constexpr size_t threads = lofi::THREADS_PER_BLOCK;
+    const size_t num_rows = out.layout.size();
+    const size_t num_parts = std::min(2 * num_cores() / num_rows, n / threads);
+    if (num_parts > 1) {
+        const auto parts = Memory<Device::CUDA>::allocate<lofi::MaxElement<T>>(num_rows * num_parts);
+        launch(find_kernel<T>("max_of_parts"), num_rows * num_parts * threads, parts.get(), x_view, n, stride,
+               num_parts, (n + num_parts - 1) / num_parts);
+        launch(find_kernel<T>("argmax_of_parts"), num_rows * 32, out_view,
+               static_cast<const lofi::MaxElement<T> *>(parts.get()), num_parts);
+        return;
+    }
+    const unsigned team = team_size(stride != 1, num_rows, n);
     launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, n, stride, team);
 }
 

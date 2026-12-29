@@ -111,6 +111,17 @@ struct MatrixTimesVector {
 };
 
 /**
+ * @brief An element that could be the largest one, and where it is
+ */
+template <typename T>
+struct MaxElement {
+    T value = 0;
+    size_t index = SIZE_MAX; //< This one if there is no element yet
+
+    constexpr bool exists() const { return index != SIZE_MAX; }
+};
+
+/**
  * @brief Where kernels report an index that is out of range, because they can't throw
  */
 struct IndexError {

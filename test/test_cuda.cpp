@@ -808,6 +808,38 @@ void test_products_with_vector() {
 }
 
 /**
+ * @brief A few long rows are divided into parts. The result must not depend on where the largest element is.
+ */
+void test_argmax_of_long_rows() {
+    for (const size_t n : {255, 512, 513, 5000, 151936}) {
+        auto x = Tensor<float>::randn({3, n}, gen);
+        const auto check = [&] {
+            const auto on_gpu = x.to<CUDA>();
+            is_equal(on_gpu.argmax(1).to<CPU>(), x.argmax(1));
+            is_equal(on_gpu.select(0, 1).argmax(0).item(), x.select(0, 1).argmax(0).item());
+            is_equal(on_gpu.mT().copy().argmax(0).to<CPU>(), x.argmax(1)); // With gaps between the elements
+        };
+        check();
+        for (const size_t i : {size_t{0}, n / 3, n / 2, n - 2, n - 1}) {
+            auto one = x.copy();
+            one.at(0, i) = one.at(2, n - 1 - i) = 100;
+            is_equal(one.to<CUDA>().argmax(1).to<CPU>(), one.argmax(1));
+        }
+        // The first one of several counts, in the same part and in different ones
+        x.at(0, 0) = x.at(0, n - 1) = 100;
+        x.at(1, n - 2) = x.at(1, n - 1) = 100;
+        x.at(2, n / 2) = x.at(2, n / 2 + 1) = 100;
+        check();
+        x.at(1, n / 3) = x.at(1, n - 1) = std::numeric_limits<float>::quiet_NaN();
+        check();
+        for (const float number : {-2.f, -std::numeric_limits<float>::infinity()}) {
+            x = Tensor<float>::ones({3, n}) * number;
+            check(); // All are the same
+        }
+    }
+}
+
+/**
  * @brief A graph has to compute the same as the function that was recorded, each time it runs
  */
 void test_graph() {
@@ -996,6 +1028,7 @@ int main(int, char **argv) {
     test_fused<float>();
     test_fused<double>();
     test_products_with_vector();
+    test_argmax_of_long_rows();
     test_graph();
     test_wrong_index();
     test_in_place();

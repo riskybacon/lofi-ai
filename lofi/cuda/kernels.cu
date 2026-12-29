@@ -21,6 +21,7 @@ using lofi::IndexError;
 using lofi::MatmulTiles;
 using lofi::MatrixView;
 using lofi::MAX_RANK;
+using lofi::MaxElement;
 using lofi::TensorRows;
 using lofi::TensorView;
 using lofi::THREADS_PER_BLOCK;
@@ -103,44 +104,55 @@ struct Team {
     }
 
     /**
-     * @brief Combine the values of all members. Only member 0 gets the result. Every thread has to call this.
+     * @brief Combine the values of all members, for example to their sum. All of them get the result.
+     *
+     * Every thread has to call this. The order is always the same, and so is the result.
+     *
+     * @param func func(x, y) has to be the same as func(y, x)
      */
     template <typename Value, typename Func>
     __device__ Value combine(Value value, const Func func) const {
-        __shared__ Value values[THREADS_PER_BLOCK];
-        values[threadIdx.x] = value;
-        __syncthreads();
-        // First in each warp or each team of 8, and then the results of the warps
-        const unsigned first_size = min(size, 32u);
-        if (member % first_size == 0) {
-            for (unsigned i = 1; i < first_size; ++i) {
-                value = func(value, values[threadIdx.x + i * distance]);
+        // The threads of a warp can exchange values without shared memory: first each two neighbors, then two pairs...
+        if (size >= 32) {
+#pragma unroll
+            for (unsigned other = 1; other < 32; other *= 2) {
+                value = func(value, from_lane(value, threadIdx.x % 32 ^ other));
             }
-            values[threadIdx.x] = value;
         }
-        if (size > first_size) {
-            __syncthreads();
-            for (unsigned i = first_size; member == 0 && i < size; i += first_size) {
-                value = func(value, values[threadIdx.x + i]);
+        // What is left are the results of a few warps, or 8 threads in different warps
+        const unsigned count = size >= 32 ? size / 32 : size;
+        if (count > 1) {
+            __shared__ Value values[THREADS_PER_BLOCK];
+            const unsigned first = threadIdx.x - member * distance;
+            const unsigned step = size >= 32 ? 32 : distance;
+            if (size < 32 || member % 32 == 0) {
+                values[threadIdx.x] = value;
             }
+            __syncthreads();
+            value = values[first];
+            for (unsigned i = 1; i < count; ++i) {
+                value = func(value, values[first + i * step]);
+            }
+            __syncthreads(); // Before the next call changes them
         }
         return value;
     }
 
+  private:
     /**
-     * @brief The same, but all members get the result
+     * @brief The value of another thread in the same warp. All 32 of them have to call this.
      */
-    template <typename Value, typename Func>
-    __device__ Value combine_for_all(const Value value, const Func func) const {
-        __shared__ Value results[THREADS_PER_BLOCK];
-        const Value result = combine(value, func);
-        if (member == 0) {
-            results[threadIdx.x] = result;
+    template <typename Value>
+    static __device__ Value from_lane(const Value &value, const unsigned lane) {
+        struct Words {
+            unsigned x[sizeof(Value) / 4];
+        };
+        auto words = std::bit_cast<Words>(value);
+#pragma unroll
+        for (unsigned &word : words.x) {
+            word = __shfl_sync(0xffffffff, word, lane);
         }
-        __syncthreads();
-        const Value shared = results[threadIdx.x - member * distance];
-        __syncthreads(); // Before the next call changes it
-        return shared;
+        return std::bit_cast<Value>(words);
     }
 };
 
@@ -172,7 +184,7 @@ struct RowTeam {
     __device__ auto sum(const Func func) const {
         std::remove_cvref_t<decltype(func(0))> sum = 0;
         for_each([&](const size_t i) { sum += func(i); });
-        return team.combine_for_all(sum, [](const auto x, const auto y) { return x + y; });
+        return team.combine(sum, [](const auto x, const auto y) { return x + y; });
     }
 
     template <typename Func>
@@ -188,7 +200,7 @@ struct RowTeam {
         const auto larger = [](const T x, const T y) { return lofi::is_new_max(y, x) ? y : x; };
         T max = -std::numeric_limits<T>::infinity();
         for_each([&](const size_t i) { max = larger(max, func(i)); });
-        return team.combine_for_all(max, larger);
+        return team.combine(max, larger);
     }
 };
 
@@ -239,28 +251,28 @@ __device__ void sum(const TensorView<T> &out, const TensorView<const T> &first, 
 }
 
 /**
+ * @brief The larger one of two elements, or the first one if they are the same
+ */
+template <typename T>
+__device__ MaxElement<T> larger(const MaxElement<T> &x, const MaxElement<T> &y) {
+    if (!x.exists() || !y.exists()) {
+        return x.exists() ? x : y;
+    }
+    if (lofi::is_new_max(y.value, x.value)) {
+        return y;
+    }
+    const bool is_smaller = lofi::is_new_max(x.value, y.value);
+    return is_smaller || x.index < y.index ? x : y;
+}
+
+/**
  * @brief The index of the largest element along an axis, and of the first one if there are several
  */
 template <typename T>
 __device__ void argmax(const TensorView<size_t> &out, const TensorView<const T> &first, const size_t n,
                        const ssize_t stride, const unsigned team_size) {
-    struct Max {
-        T value;
-        size_t index; //< n if there is none
-    };
-    const auto larger = [n](const Max x, const Max y) {
-        if (x.index == n || y.index == n) {
-            return x.index == n ? y : x;
-        }
-        if (lofi::is_new_max(y.value, x.value)) {
-            return y;
-        }
-        const bool is_smaller = lofi::is_new_max(x.value, y.value);
-        return is_smaller || x.index < y.index ? x : y;
-    };
-
     const Team team(team_size);
-    Max max{0, n};
+    MaxElement<T> max{};
     with_position(out, team.result, [&](const auto... position) {
         const T *x = &first[position...] + static_cast<ssize_t>(team.member) * stride;
         for (size_t i = team.member; i < n; i += team.size) {
@@ -268,7 +280,48 @@ __device__ void argmax(const TensorView<size_t> &out, const TensorView<const T> 
             x += static_cast<ssize_t>(team.size) * stride;
         }
     });
-    max = team.combine(max, larger);
+    max = team.combine(max, larger<T>);
+    if (team.member == 0) {
+        with_position(out, team.result, [&](const auto... position) { out[position...] = max.index; });
+    }
+}
+
+/**
+ * @brief The largest element in each part of a few long rows. A block of threads works on each part.
+ *
+ * @param out num_parts elements for each row
+ */
+template <typename T>
+__device__ void max_of_parts(MaxElement<T> *out, const TensorView<const T> &first, const size_t n, const ssize_t stride,
+                             const size_t num_parts, const size_t part_size) {
+    const Team team(THREADS_PER_BLOCK);
+    MaxElement<T> max{};
+    with_position(first, team.result / num_parts, [&](const auto... position) {
+        const T *const x = &first[position...];
+        const size_t begin = team.result % num_parts * part_size;
+        for (size_t i = begin + team.member; i < begin + part_size && i < n; i += team.size) {
+            max = larger(max, {x[static_cast<ssize_t>(i) * stride], i});
+        }
+    });
+    max = team.combine(max, larger<T>);
+    if (team.member == 0) {
+        out[team.result] = max;
+    }
+}
+
+/**
+ * @brief The index of the largest element of each row, from the results of max_of_parts()
+ */
+template <typename T>
+__device__ void argmax_of_parts(const TensorView<size_t> &out, const MaxElement<T> *parts, const size_t num_parts) {
+    const Team team(32);
+    MaxElement<T> max{};
+    with_position(out, team.result, [&](const auto...) {
+        for (size_t i = team.member; i < num_parts; i += team.size) {
+            max = larger(max, parts[team.result * num_parts + i]);
+        }
+    });
+    max = team.combine(max, larger<T>);
     if (team.member == 0) {
         with_position(out, team.result, [&](const auto... position) { out[position...] = max.index; });
     }
@@ -977,6 +1030,13 @@ __device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf1
     __global__ void argmax_##T(TensorView<size_t> out, TensorView<const T> first, size_t n, ssize_t stride,            \
                                unsigned team_size) {                                                                   \
         argmax(out, first, n, stride, team_size);                                                                      \
+    }                                                                                                                  \
+    __global__ void max_of_parts_##T(MaxElement<T> *out, TensorView<const T> first, size_t n, ssize_t stride,          \
+                                     size_t num_parts, size_t part_size) {                                             \
+        max_of_parts(out, first, n, stride, num_parts, part_size);                                                     \
+    }                                                                                                                  \
+    __global__ void argmax_of_parts_##T(TensorView<size_t> out, const MaxElement<T> *parts, size_t num_parts) {        \
+        argmax_of_parts(out, parts, num_parts);                                                                        \
     }                                                                                                                  \
     __global__ void scatter_add_##T(TensorView<T> first, TensorView<const T> g, TensorView<const size_t> index,        \
                                     size_t n, ssize_t stride, IndexError *error) {                                     \

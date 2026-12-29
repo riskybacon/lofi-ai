@@ -241,6 +241,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   products with the same row are faster in one kernel, because the GPU isn't busy at the end of each one.
 - Give a kernel each pointer as an argument of its own, or in a struct, but not in an array with an index that is only
   known at run time. The compiler then uses `LD` instead of `LDG`, which made loads up to 2 times slower.
+- Look at the number of blocks in a profile: `nsys profile --trace=cuda --cuda-graph-trace=node`. A kernel with one block
+  uses one core. `argmax` of the logits had only one, and took 415 instead of 27 us.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
