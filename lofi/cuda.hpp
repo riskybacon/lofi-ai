@@ -1000,18 +1000,20 @@ inline void check_index_error() {
 }
 
 /**
- * @brief Attention for a new token, with the keys and values of the tokens before it, see attend_with_cache()
+ * @brief Attention for the next token of each text, with the keys and values of the tokens before it, see
+ *        attend_with_cache()
  *
  * The number of keys comes from GPU memory, so a CudaGraph with this works for each token of a text.
  *
  * @param out A row for each query
  */
 template <typename In>
-void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewToken<float, In> &token) {
-    // Two blocks for each core, so that all of the GPU is busy
-    const size_t groups = token.heads / lofi::ATTENTION_QUERIES;
+void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTokens<float, In> &token) {
+    // At least two blocks for each core, so that all of the GPU is busy
+    const size_t queries = out.layout.size() / lofi::ATTENTION_HEAD_SIZE;
+    const size_t groups = queries / lofi::ATTENTION_QUERIES;
     const size_t num_parts = std::max<size_t>(1, 2 * num_cores() / groups);
-    const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(token.heads * num_parts);
+    const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(queries * num_parts);
     const auto *const all_parts = static_cast<const lofi::AttentionPart<float> *>(parts.get());
 
     constexpr bool is_bf16 = std::same_as<In, std::bfloat16_t>;
@@ -1019,7 +1021,7 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
     launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), groups * num_parts,
                   threads, parts.get(), token, num_parts, index_error());
     launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"),
-           token.heads * lofi::ATTENTION_HEAD_SIZE, aligned_pointer(out), all_parts, num_parts, token.heads);
+           queries * lofi::ATTENTION_HEAD_SIZE, aligned_pointer(out), all_parts, num_parts, queries);
 }
 
 /**

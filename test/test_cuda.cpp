@@ -885,7 +885,7 @@ void test_argmax_of_long_rows() {
 }
 
 /**
- * @brief Attention for one token after the other, compared with the separate operations on the CPU
+ * @brief The next tokens of several texts, compared with the CPU
  */
 template <typename To>
 void test_attend_with_cache() {
@@ -893,21 +893,25 @@ void test_attend_with_cache() {
     constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
     constexpr size_t context = 600;
     const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
-    for (const auto &[heads, shared] : {std::pair<size_t, size_t>{16, 8}, {2, 1}, {12, 3}}) {
-        const auto keys = randn({shared, context, n}).template to<To>();
-        const auto values = randn({shared, context, n}).template to<To>();
+    for (const auto &[heads, shared, num_places] :
+         {std::array<size_t, 3>{16, 8, 1}, {16, 8, 5}, {2, 1, 1}, {2, 1, 40}, {12, 3, 2}}) {
+        const auto keys = randn({num_places, shared, context, n}).template to<To>();
+        const auto values = randn(keys.extents()).template to<To>();
         const auto gpu_keys = keys.template to<CUDA>();
         const auto gpu_values = values.template to<CUDA>();
-        const auto check = [&](const size_t position, const float scale) {
-            const TokenHeads<float, CPU> token{.queries = randn({heads, n}),
-                                               .keys = randn({shared, n}),
-                                               .values = randn({shared, n}),
+        const auto check = [&](const std::vector<size_t> &positions, const std::vector<size_t> &places,
+                               const float scale) {
+            const size_t texts = positions.size();
+            const TokenHeads<float, CPU> token{.queries = randn({texts, heads, n}),
+                                               .keys = randn({texts, shared, n}),
+                                               .values = randn({texts, shared, n}),
                                                .query_weight = randn({n}) * scale,
                                                .key_weight = randn({n}),
                                                .eps = 0.01f,
-                                               .cos = randn({n / 2}),
-                                               .sin = randn({n / 2}),
-                                               .position = Tensor<size_t>({1}, {position})};
+                                               .cos = randn({texts, n / 2}),
+                                               .sin = randn({texts, n / 2}),
+                                               .position = Tensor<size_t>({texts}, positions),
+                                               .place = Tensor<size_t>({texts}, places)};
             const TokenHeads<float, CUDA> on_gpu{.queries = token.queries.to<CUDA>(),
                                                  .keys = token.keys.to<CUDA>(),
                                                  .values = token.values.to<CUDA>(),
@@ -916,20 +920,42 @@ void test_attend_with_cache() {
                                                  .eps = token.eps,
                                                  .cos = token.cos.to<CUDA>(),
                                                  .sin = token.sin.to<CUDA>(),
-                                                 .position = token.position.to<CUDA>()};
+                                                 .position = token.position.to<CUDA>(),
+                                                 .place = token.place.to<CUDA>()};
             const auto result = attend_with_cache(on_gpu, gpu_keys, gpu_values).template to<CPU>();
             const auto expected = attend_with_cache(token, keys, values);
+            const auto are_near = [](const Tensor<To> &x, const Tensor<To> &y, const float error,
+                                     const float relative) {
+                return std::ranges::equal(
+                    x.template to<float>(), y.template to<float>(),
+                    [&](const float a, const float b) { return std::abs(a - b) <= error + relative * std::abs(b); });
+            };
             // The CPU also rounds the shares to BF16, so with this type, the results are a bit different
-            const float tolerance = std::same_as<To, float> ? 1e-4 : 0.03;
-            is_equal(std::ranges::equal(result.template to<float>(), expected.template to<float>(),
-                                        [&](const float x, const float y) { return std::abs(x - y) < tolerance; }),
-                     true);
-            is_close(gpu_keys.template to<CPU>().template to<float>(), keys.template to<float>());
+            is_equal(are_near(result, expected, std::same_as<To, float> ? 1e-4 : 0.03, 0), true);
+            // With BF16, a new key can be rounded in the other direction, which is a step of at most 1 / 128
+            is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, std::same_as<To, float> ? 0 : 1.f / 128), true);
             is_equal(gpu_values.template to<CPU>(), values);
         };
-        for (const size_t position : {0, 1, 2, 7, 8, 9, 31, 63, 64, 65, 255, 256, 511, 598, 599}) {
-            check(position, 1);
-            check(position, 30); // One key gets almost everything
+        const std::vector<size_t> interesting = {0, 1, 2, 7, 8, 9, 31, 63, 64, 65, 255, 256, 511, 598, 599};
+        if (num_places == 1) {
+            for (const size_t position : interesting) {
+                check({position}, {0}, 1);
+                check({position}, {0}, 30); // One key gets almost everything
+            }
+            continue;
+        }
+        // Texts of different lengths, in places without any order
+        std::vector<size_t> places(num_places);
+        std::ranges::iota(places, 0);
+        for (size_t texts = 1; texts <= num_places; texts = texts < 5 ? texts + 1 : 2 * texts) {
+            std::ranges::shuffle(places, gen);
+            std::vector<size_t> positions(texts);
+            for (size_t &position : positions) {
+                position = interesting[std::uniform_int_distribution<size_t>(0, interesting.size() - 1)(gen)];
+            }
+            const std::vector<size_t> used(places.begin(), places.begin() + static_cast<ssize_t>(texts));
+            check(positions, used, 1);
+            check(positions, used, 30);
         }
     }
 }
@@ -939,24 +965,32 @@ void test_attend_with_cache() {
  */
 void test_attend_errors() {
     no_grad ng_;
-    const auto attend = [](const size_t heads, const size_t shared, const size_t n, const size_t position) {
+    const auto attend = [](const size_t heads, const size_t shared, const size_t n, const std::vector<size_t> &position,
+                           const std::vector<size_t> &place) {
         const auto zeros = [](const extent_type &extents) { return Tensor<float, CUDA>::zeros(extents); };
-        const TokenHeads<float, CUDA> token{.queries = zeros({heads, n}),
-                                            .keys = zeros({shared, n}),
-                                            .values = zeros({shared, n}),
+        const size_t texts = position.size();
+        const TokenHeads<float, CUDA> token{.queries = zeros({texts, heads, n}),
+                                            .keys = zeros({texts, shared, n}),
+                                            .values = zeros({texts, shared, n}),
                                             .query_weight = zeros({n}),
                                             .key_weight = zeros({n}),
                                             .eps = 1,
-                                            .cos = zeros({n / 2}),
-                                            .sin = zeros({n / 2}),
-                                            .position = Tensor<size_t>({1}, {position}).to<CUDA>()};
-        return attend_with_cache(token, zeros({shared, 20, n}), zeros({shared, 20, n})).to<CPU>();
+                                            .cos = zeros({texts, n / 2}),
+                                            .sin = zeros({texts, n / 2}),
+                                            .position = Tensor<size_t>({texts}, position).to<CUDA>(),
+                                            .place = Tensor<size_t>({place.size()}, place).to<CUDA>()};
+        return attend_with_cache(token, zeros({3, shared, 20, n}), zeros({3, shared, 20, n})).to<CPU>();
     };
-    is_equal(attend(4, 2, 128, 19), Tensor<float>({4, 128}));
-    throws_exception(std::out_of_range, attend(4, 2, 128, 20));
-    throws_exception(std::invalid_argument, attend(4, 2, 64, 0)); // No kernel for this size
-    throws_exception(std::invalid_argument, attend(2, 2, 128, 0));
-    throws_exception(std::invalid_argument, attend(3, 2, 128, 0));
+    is_equal(attend(4, 2, 128, {19}, {2}), Tensor<float>({1, 4, 128}));
+    is_equal(attend(4, 2, 128, {19, 0}, {2, 1}), Tensor<float>({2, 4, 128}));
+    throws_exception(std::out_of_range, attend(4, 2, 128, {20}, {0}));
+    throws_exception(std::out_of_range, attend(4, 2, 128, {3, 20}, {0, 1}));
+    throws_exception(std::out_of_range, attend(4, 2, 128, {0}, {3}));
+    throws_exception(std::out_of_range, attend(4, 2, 128, {19, 19}, {1, SIZE_MAX}));
+    throws_exception(std::invalid_argument, attend(4, 2, 128, {0, 0}, {0}));
+    throws_exception(std::invalid_argument, attend(4, 2, 64, {0}, {0})); // No kernel for this size
+    throws_exception(std::invalid_argument, attend(2, 2, 128, {0}, {0}));
+    throws_exception(std::invalid_argument, attend(3, 2, 128, {0}, {0}));
 }
 
 /**

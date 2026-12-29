@@ -52,7 +52,8 @@ class QwenGenerator {
     }
 
     Prediction compute(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &rows, const Tensor<T, D> &mask) {
-        const auto h = model_(tokens, {rotations_.cos[rows], rotations_.sin[rows], mask, rows}, caches_);
+        const auto places = Tensor<size_t, D>::zeros({tokens.size() == 1 ? 1UZ : 0UZ});
+        const auto h = model_(tokens, {rotations_.cos[rows], rotations_.sin[rows], mask, rows, places}, caches_);
         // There are many different tokens, so this is only for the last one of the text
         const auto last = h.slice({{0, 1}, {tokens.size() - 1, tokens.size()}});
         const auto logits = model_.logits(last).view({model_.config.vocab_size});
@@ -66,7 +67,7 @@ class QwenGenerator {
     explicit QwenGenerator(const QwenModel<T, D, InProducts> &model, const size_t context_size)
         : model_(model), context_size_(context_size), rotations_(make_rotations<T, D>(model.config, context_size)) {
         for (size_t i = 0; i < model.config.layers; ++i) {
-            caches_.emplace_back(model.config, context_size);
+            caches_.emplace_back(model.config, 1, context_size);
         }
 #ifdef RUN_ON_GPU
         no_grad ng_;

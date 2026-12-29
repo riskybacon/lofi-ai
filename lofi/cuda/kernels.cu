@@ -1182,8 +1182,8 @@ __device__ float combine_shares(const size_t num_parts, const auto max, const au
 }
 
 /**
- * @brief Attention for a single token: compare its queries with all keys so far, and collect the values. Also puts its
- *        own keys and values into the cache.
+ * @brief Attention for the next token of each text: compare its queries with all keys so far, and collect the values.
+ *        Also puts its own keys and values into the cache.
  *
  * Like in dot_product(), reading takes almost all of the time. This reads each key and each value once, for
  * ATTENTION_QUERIES queries that share them, and doesn't store the scores. Every block normalizes and rotates its
@@ -1198,7 +1198,7 @@ __device__ float combine_shares(const size_t num_parts, const auto max, const au
  * @param out For each query num_parts parts, each from one block. combine_attention() adds them up.
  */
 template <typename In>
-__device__ void attention_parts(AttentionPart<float> *out, const lofi::NewToken<float, In> &token,
+__device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens<float, In> &token,
                                 const unsigned num_parts, IndexError *error) {
     using Loaded = Neighbors<In>;
     constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
@@ -1210,18 +1210,22 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewToken<
     const unsigned queries_per_key = token.heads / token.key_value_heads;
     const unsigned part = blockIdx.x % num_parts;
     const unsigned first_query = blockIdx.x / num_parts * num_queries;
-    const unsigned head = first_query / queries_per_key;
+    const unsigned head = first_query / queries_per_key; // Of all texts
+    const unsigned text = first_query / static_cast<unsigned>(token.heads);
     const unsigned num_groups = blockDim.x / group_size;
     const unsigned group = threadIdx.x / group_size;
     const unsigned first_element = threadIdx.x % group_size * Loaded::size;
-    const size_t position = *token.position;
-    const unsigned num_earlier = min(position, token.context_size);
-    In *const keys = token.cached_keys + head * token.context_size * n + first_element;
-    In *const values = token.cached_values + head * token.context_size * n + first_element;
+    const size_t position = token.position[text];
+    const size_t place = token.place[text];
+    const unsigned num_earlier = place < token.num_places ? min(position, token.context_size) : 0;
+    const size_t cached_head = place * token.key_value_heads + head % static_cast<unsigned>(token.key_value_heads);
+    const size_t first_cached = cached_head * token.context_size * n + first_element;
+    In *const keys = token.cached_keys + first_cached;
+    In *const values = token.cached_values + first_cached;
 
     // The small things first, because they would have to wait behind the keys and values
-    const auto cos = load_part<In>(token.cos + first_element % (n / 2));
-    const auto sin = load_part<In>(token.sin + first_element % (n / 2));
+    const auto cos = load_part<In>(token.cos + text * (n / 2) + first_element % (n / 2));
+    const auto sin = load_part<In>(token.sin + text * (n / 2) + first_element % (n / 2));
     const auto query_weight = load_part<In>(token.query_weight + first_element);
     const auto new_queries = [&]<unsigned... Q>(std::integer_sequence<unsigned, Q...>) {
         return std::array{load_part<In>(token.queries + (first_query + Q) * n + first_element)...};
@@ -1305,12 +1309,14 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewToken<
         }
         collect(new_key, new_value, std::array{true});
         if (first_query % queries_per_key == 0) {
-            with_selected(position, token.context_size, n, error, [&](const ssize_t cached) {
+            with_selected(place, token.num_places, 0, error, [&](ssize_t) {
+                with_selected(position, token.context_size, n, error, [&](const ssize_t cached) {
 #pragma unroll
-                for (unsigned i = 0; i < Loaded::size; ++i) {
-                    keys[cached + i] = static_cast<In>(new_key[0][i]);
-                    values[cached + i] = static_cast<In>(new_value[0][i]);
-                }
+                    for (unsigned i = 0; i < Loaded::size; ++i) {
+                        keys[cached + i] = static_cast<In>(new_key[0][i]);
+                        values[cached + i] = static_cast<In>(new_value[0][i]);
+                    }
+                });
             });
         }
     }
@@ -1545,7 +1551,7 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
         normalize_row(out + blockIdx.x * n, x + blockIdx.x * n, weight, n, eps, [] {});                                \
     }
 #define ATTENTION_KERNELS(OF, IN)                                                                                      \
-    __global__ void attention_parts##OF##_float(AttentionPart<float> *out, lofi::NewToken<float, IN> token,            \
+    __global__ void attention_parts##OF##_float(AttentionPart<float> *out, lofi::NewTokens<float, IN> token,           \
                                                 size_t num_parts, IndexError *error) {                                 \
         attention_parts(out, token, num_parts, error);                                                                 \
     }                                                                                                                  \

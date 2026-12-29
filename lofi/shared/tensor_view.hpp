@@ -123,7 +123,7 @@ struct RowToNormalize {
 };
 
 /**
- * @brief How attention for a single token is divided, see attention_parts() in kernels.cu
+ * @brief How attention for the next token of a text is divided, see attention_parts() in kernels.cu
  *
  * These are compiled into the kernels, because loops with a fixed size are faster. They fit all sizes of Qwen3.
  */
@@ -131,26 +131,28 @@ inline constexpr size_t ATTENTION_HEAD_SIZE = 128;
 inline constexpr size_t ATTENTION_QUERIES = 2; //< That a block computes for the same keys
 
 /**
- * @brief The queries, keys and values of a new token, and the cache with those of the tokens before it
+ * @brief The queries, keys and values of the next token of each text, and the cache with those of the tokens before
  *
- * Every pointer is the start of rows with ATTENTION_HEAD_SIZE elements, one for each head, that start at multiples of
- * 16 bytes.
+ * Every pointer to numbers in T or In is the start of rows with ATTENTION_HEAD_SIZE elements that start at multiples of
+ * 16 bytes. There is one for each head, first all of the first text.
  */
 template <typename T, typename In>
-struct NewToken {
+struct NewTokens {
     const T *queries;
     const T *keys;
     const T *values;
     const T *query_weight; //< For the norm
     const T *key_weight;
     T eps;
-    const T *cos; //< Of the rotation, for half of a row
+    const T *cos; //< Of the rotation, for half of a row, and then the next text
     const T *sin;
-    const size_t *position; //< Of the token in the text
-    In *cached_keys;        //< A row for each position, and then the next head
+    const size_t *position; //< Of the token in each text
+    const size_t *place;    //< Of each text in the cache
+    In *cached_keys;        //< A row for each position, then the next head, and then the next place
     In *cached_values;
+    size_t num_places;
     size_t context_size; //< The number of positions
-    size_t heads;
+    size_t heads;        //< Of one text
     size_t key_value_heads;
 };
 

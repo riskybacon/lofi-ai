@@ -405,24 +405,28 @@ void test_fused() {
     throws_exception(std::invalid_argument, masked_softmax_to<float>(one, 1.f, x));
 
     // Attention with two tokens in the cache. Two queries share the keys of one head.
-    const Tensor<float> keys({1, 3, 2}, {1, 1, 9, 9, 9, 9});
-    const Tensor<float> values({1, 3, 2}, {5, 6, 9, 9, 9, 9});
-    TokenHeads<float, Device::CPU> token{.queries = Tensor<float>({2, 2}, {1, 1, 2, 0}),
-                                         .keys = Tensor<float>({1, 2}, {3, -3}),
-                                         .values = Tensor<float>({1, 2}, {7, 8}),
+    const Tensor<float> keys({1, 1, 3, 2}, {1, 1, 9, 9, 9, 9});
+    const Tensor<float> values({1, 1, 3, 2}, {5, 6, 9, 9, 9, 9});
+    TokenHeads<float, Device::CPU> token{.queries = Tensor<float>({1, 2, 2}, {1, 1, 2, 0}),
+                                         .keys = Tensor<float>({1, 1, 2}, {3, -3}),
+                                         .values = Tensor<float>({1, 1, 2}, {7, 8}),
                                          .query_weight = one,
                                          .key_weight = one,
                                          .eps = 0,
-                                         .cos = Tensor<float>({1}, {1}),
-                                         .sin = zero,
-                                         .position = Tensor<size_t>({1}, {1})};
+                                         .cos = Tensor<float>({1, 1}, {1}),
+                                         .sin = zero.view({1, 1}),
+                                         .position = Tensor<size_t>({1}, {1}),
+                                         .place = Tensor<size_t>({1}, {0})};
     const auto collected = attend_with_cache(token, keys, values);
-    is_equal(keys, Tensor<float>({1, 3, 2}, {1, 1, 1, -1, 9, 9}));
-    is_equal(values, Tensor<float>({1, 3, 2}, {5, 6, 7, 8, 9, 9}));
+    is_equal(keys, Tensor<float>({1, 1, 3, 2}, {1, 1, 1, -1, 9, 9}));
+    is_equal(values, Tensor<float>({1, 1, 3, 2}, {5, 6, 7, 8, 9, 9}));
     // The scores are 2 and 0 for the first query, and the same for the second one, each divided by sqrt(2)
     const float share = 1 / (1 + std::exp(-std::sqrt(2.f)));
-    is_close(collected, Tensor<float>({2, 2}, {5 * share + 7 * (1 - share), 6 * share + 8 * (1 - share), 6, 7}));
+    is_close(collected, Tensor<float>({1, 2, 2}, {5 * share + 7 * (1 - share), 6 * share + 8 * (1 - share), 6, 7}));
     token.position = Tensor<size_t>({1}, {3});
+    throws_exception(std::out_of_range, attend_with_cache(token, keys, values));
+    token.position = Tensor<size_t>({1}, {1});
+    token.place = Tensor<size_t>({1}, {1});
     throws_exception(std::out_of_range, attend_with_cache(token, keys, values));
     token.query_weight = x;
     throws_exception(std::invalid_argument, attend_with_cache(token, keys, values));
