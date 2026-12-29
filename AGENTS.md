@@ -67,6 +67,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   views. Run it before and after a change to their formulas or to `compute_rows()`.
 - `build/benchmark/qwen_tokens` measures how fast Qwen3 reads a prompt and writes tokens on the GPU. It needs the folder
   of the model. With `8 64` after it, it also writes 8 and then 64 texts at once.
+- `build/benchmark/qwen_requests` measures Qwen3 while texts of different lengths come and go, like in a server. It needs the
+  folder of the model, and a file that says when each text comes and how long it is.
 - `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
   compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
@@ -319,6 +321,9 @@ CPU first, then CUDA. Update this list when a step is done.
       One graph works for all lengths of the text.
 - [x] The products of Qwen3 and attention normalize and rotate their inputs themselves, and the graph chooses the most
       likely token. This is 176 kernels for a token instead of 261, and 8.1 instead of 8.3 ms with 1,024 tokens.
+- [x] Several texts at once with Qwen3, which come and go at any time, with long prompts in parts. 64 texts with 1,024 tokens
+      get 1,275 tokens per second together, and a single one 123. Each prompt still needs its own pass through the model,
+      about 10 ms and 0.1 ms per token, and other texts wait for it.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

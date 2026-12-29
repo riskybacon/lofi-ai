@@ -15,10 +15,12 @@ if(TARGET lofi_cuda)
     target_include_directories(tensor_cores PRIVATE ${INCLUDE_DIRS})
     target_link_libraries(tensor_cores PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
 
-    add_executable(qwen_tokens qwen_tokens.cpp)
-    target_include_directories(qwen_tokens PRIVATE ${INCLUDE_DIRS})
-    target_link_libraries(qwen_tokens PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
-    target_compile_definitions(qwen_tokens PRIVATE RUN_ON_GPU)
+    foreach(BENCHMARK qwen_tokens qwen_requests)
+        add_executable(${BENCHMARK} ${BENCHMARK}.cpp)
+        target_include_directories(${BENCHMARK} PRIVATE ${INCLUDE_DIRS})
+        target_link_libraries(${BENCHMARK} PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+        target_compile_definitions(${BENCHMARK} PRIVATE RUN_ON_GPU)
+    endforeach()
 
     set(TILE_KERNELS ${CMAKE_CURRENT_BINARY_DIR}/matmul_tiles.fatbin)
     add_kernels(tile_kernels ${CMAKE_CURRENT_SOURCE_DIR}/matmul_tiles.cu ${TILE_KERNELS}
