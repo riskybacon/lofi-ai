@@ -74,7 +74,8 @@ float evaluate(const Gpt<float, device, InProducts> &model, const std::span<cons
     return compute_loss(model, make_batch(names)).item();
 }
 
-std::string write_name(Predictor<float, device, InProducts> &predict, const size_t context_size, std::mt19937 &gen) {
+std::string write_name(Predictor<float, device, InProducts, InProducts> &predict, const size_t context_size,
+                       std::mt19937 &gen) {
     std::string name;
     std::vector<size_t> tokens = {encode('.')};
     while (tokens.size() <= context_size) {
@@ -132,7 +133,11 @@ void run(const size_t num_steps, const unsigned seed) {
     }
     std::cout << std::format("test loss {:.4f}", evaluate(model, names.test)) << std::endl;
 
-    Predictor<float, device, InProducts> predict(model);
+    // Writes text with weights in the type for matrix products, so that they aren't converted for each token
+    std::mt19937 unused_gen;
+    const Gpt<float, device, InProducts, InProducts> writer(model.config, unused_gen);
+    writer.copy_parameters(model);
+    Predictor<float, device, InProducts, InProducts> predict(writer);
     for (int i = 0; i < 20; ++i) {
         std::cout << write_name(predict, model.config.context_size, gen) << "\n";
     }

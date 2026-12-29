@@ -84,6 +84,25 @@ struct Module {
     }
 
     /**
+     * @brief Copy the values of all parameters from a model with the same layers
+     *
+     * The two models can have different element types and be on different devices. All parameters of `from` need the
+     * same type. What isn't a parameter isn't copied, like the averages of BatchNorm.
+     */
+    void copy_parameters(this const auto &self, const auto &from) {
+        no_grad ng_;
+        const auto values = from.parameters();
+        size_t count = 0;
+        self.for_each_parameter([&count](const auto &) { ++count; });
+        if (count != values.size()) {
+            throw std::invalid_argument("copy_parameters: the models have different numbers of parameters");
+        }
+        size_t i = 0;
+        self.for_each_parameter(
+            [&]<typename T, Device D>(Tensor<T, D> parameter) { parameter.copy_from(values[i++].template to<T>()); });
+    }
+
+    /**
      * @brief Some layers, like BatchNorm, do something else in training than afterwards. This changes all of them.
      */
     void train(this auto &self, const bool training = true) {
@@ -221,16 +240,19 @@ enum class Bias { True, False };
  * @brief x @ weight + bias. The start values are small, like in GPT-2.
  *
  * @tparam InProducts The type that the inputs of the matrix product are converted to. std::bfloat16_t is faster on the
- *         GPU. The weights stay in T, because training changes them in small steps, which 16 bits would lose.
+ *         GPU.
+ * @tparam InWeight The type of the weight. Training needs T, because it changes the weight in small steps, which 16
+ * bits would lose. Without training, InProducts is faster, because the weight isn't converted for each product.
  */
-template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T,
+          std::floating_point InWeight = T>
 struct Linear : Module {
-    Tensor<T, D> weight;
+    Tensor<InWeight, D> weight;
     std::optional<Tensor<T, D>> bias;
 
     Linear(const size_t in, const size_t out, std::mt19937 &gen, const T stddev = 0.02,
            const Bias use_bias = Bias::True)
-        : weight(Tensor<T, D>::randn({in, out}, gen, stddev)) {
+        : weight(Tensor<InWeight, D>::randn({in, out}, gen, static_cast<InWeight>(stddev))) {
         if (use_bias == Bias::True) {
             bias = Tensor<T, D>::zeros({out});
         }
@@ -321,13 +343,14 @@ struct BatchNorm : Module {
  * others). A token gets the average of the values, weighted by how well its query fits to their keys.
  * Each head does this with its own part of the channels.
  *
- * @tparam InProducts See Linear
+ * @tparam InProducts, InWeight See Linear
  */
-template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T,
+          std::floating_point InWeight = T>
 struct CausalSelfAttention : Module {
     size_t heads;
-    Linear<T, D, InProducts> queries_keys_values;
-    Linear<T, D, InProducts> projection;
+    Linear<T, D, InProducts, InWeight> queries_keys_values;
+    Linear<T, D, InProducts, InWeight> projection;
 
     CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen)
         : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen) {}

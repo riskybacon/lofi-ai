@@ -90,12 +90,29 @@ void test_training() {
     is_equal(model(tokens).argmax(2), next_tokens);
 }
 
+/**
+ * @brief Weights in the type of the matrix products give the same predictions as weights that are converted
+ */
+#ifdef __STDCPP_BFLOAT16_T__
+void test_weights_in_bf16() {
+    using std::bfloat16_t;
+    std::mt19937 gen(4);
+    const Gpt<float, Device::CPU, bfloat16_t> model(tiny, gen);
+    const Gpt<float, Device::CPU, bfloat16_t, bfloat16_t> writer(tiny, gen);
+    const auto tokens = random_tokens({2, 4}, gen);
+    is_equal((writer(tokens) - model(tokens)).pow(2).sum().item() > 0, true);
+    writer.copy_parameters(model);
+    is_equal(writer(tokens), model(tokens));
+}
+#endif
+
 int main(int, char **argv) {
     test_gradients();
     test_causal();
     test_training<float>();
 #ifdef __STDCPP_BFLOAT16_T__
     test_training<std::bfloat16_t>();
+    test_weights_in_bf16();
 #endif
 
     return report_results(argv[0]);

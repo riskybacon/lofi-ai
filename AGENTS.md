@@ -70,9 +70,10 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.56.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
-  of rounding errors, the losses are only about the same.
-- `gpt_on_gpu_bf16` and `names_gpt_on_gpu_bf16` multiply matrices in BF16. The weights and everything else stay `float`.
-  The losses are about the same again.
+  of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
+  little: threads add up the gradient of the token embeddings in a random order.
+- `gpt_on_gpu_bf16` and `names_gpt_on_gpu_bf16` multiply matrices in BF16. In training, the weights and everything
+  else stay `float`. To write text, they copy the weights to BF16. The losses are about the same again.
 
 ## Where things are
 
@@ -250,10 +251,11 @@ CPU first, then CUDA. Update this list when a step is done.
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
 - [x] The same with matrix products in BF16, and weights that stay `float`. On an Orin, a training step with
-      Shakespeare takes 7.0 instead of 7.6 ms, and a character 0.48 instead of 0.54 ms. With 384 channels, 6 layers and
-      a context of 256, a character takes 2.5 instead of 4.3 ms. The GPT for names is too small to gain anything.
-- [ ] Weights in BF16 for writing text, because each run of the graph converts them again. FP16 needs more: the `eps`
-      of `Adam` is 0 in it.
+      Shakespeare takes 7.0 instead of 7.6 ms.
+- [x] Weights in BF16 for writing text, so that they aren't converted for each token. A character of Shakespeare takes
+      0.42 ms, instead of 0.53 ms with `float`. With 768 channels, 12 layers and a context of 256, it takes 8.3 instead
+      of 19.9 ms.
+- [ ] FP16, whose range is smaller. The `eps` of `Adam` is 0 in it.
 - [x] Fused kernels for softmax, layer norm and `Adam`. A training step with Shakespeare takes 7.6 instead of
       11.9 ms on the GPU, and 119 instead of 192 ms on 2 CPU cores.
 - [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for

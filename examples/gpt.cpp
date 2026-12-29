@@ -121,7 +121,7 @@ float evaluate(const Gpt<float, device, InProducts> &model, const std::span<cons
 /**
  * @brief Let the model continue a text
  */
-std::string write_text(Predictor<float, device, InProducts> &predict, const Vocabulary &vocabulary,
+std::string write_text(Predictor<float, device, InProducts, InProducts> &predict, const Vocabulary &vocabulary,
                        const std::string_view start, const size_t length, std::mt19937 &gen) {
     std::string out(start);
     std::vector<size_t> text = vocabulary.encode(start);
@@ -154,7 +154,10 @@ void run(const std::string &text, const size_t num_steps) {
                              num_parameters)
               << std::format("untrained: validation loss {:.4f}", evaluate(model, validation)) << std::endl;
 
-    Predictor<float, device, InProducts> predict(model, 0.8);
+    // Writes text with weights in the type for matrix products, so that they aren't converted for each token
+    std::mt19937 unused_gen;
+    const Gpt<float, device, InProducts, InProducts> writer(model.config, unused_gen);
+    Predictor<float, device, InProducts, InProducts> predict(writer, 0.8);
     std::mt19937 gen(1337);
     std::uniform_int_distribution<size_t> random_start(0, training.size() - context_size - 1);
     std::vector<size_t> starts(batch_size);
@@ -174,6 +177,7 @@ void run(const std::string &text, const size_t num_steps) {
         loss_sum += loss.item();
         if ((step + 1) % steps_per_report == 0) {
             const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start_time;
+            writer.copy_parameters(model);
             std::mt19937 text_gen(1);
             std::cout << std::format("step {}: training loss {:.4f}, validation loss {:.4f}, {:.0f} s\n", step + 1,
                                      loss_sum / static_cast<float>(steps_per_report), evaluate(model, validation),
@@ -184,6 +188,7 @@ void run(const std::string &text, const size_t num_steps) {
         }
     }
 
+    writer.copy_parameters(model);
     std::cout << "----------------" << write_text(predict, vocabulary, "\n", 2000, gen) << std::endl;
 }
 

@@ -199,6 +199,31 @@ t2 [label="{x | [2,3]}", shape=record];
     is_equal(to_dot(z, "TB"), expected);
 }
 
+/**
+ * @brief A model gets the parameters of another one, also with another element type
+ */
+void test_copy_parameters() {
+    std::mt19937 gen(1);
+    const Everything from(gen);
+    const Everything to(gen);
+    to.copy_parameters(from);
+    const auto expected = from.parameters();
+    const auto actual = to.parameters();
+    for (size_t i = 0; i < expected.size(); ++i) {
+        is_equal(actual[i].copy(), expected[i]);
+        is_equal(actual[i].node() != expected[i].node(), true);
+    }
+
+    const Linear<float> layer(4, 3, gen);
+    const Linear<double> in_double(4, 3, gen);
+    in_double.copy_parameters(layer);
+    is_equal(in_double.weight.copy(), layer.weight.to<double>());
+
+    throws_exception(std::invalid_argument, to.copy_parameters(layer)); // Fewer parameters
+    const Linear<float> wider(5, 3, gen);
+    throws_exception(std::invalid_argument, wider.copy_parameters(layer)); // Other extents
+}
+
 int main(int, char **argv) {
     test_random();
 #ifdef __STDCPP_FLOAT16_T__
@@ -206,6 +231,7 @@ int main(int, char **argv) {
 #endif
     test_one_hot();
     test_module();
+    test_copy_parameters();
     test_sequential();
     test_batch_norm();
     test_batch_norm_gradient();

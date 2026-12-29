@@ -465,11 +465,12 @@ class Tensor {
     }
 
     /**
-     * @brief Replace all elements by those of a tensor on the CPU, like copy_() in PyTorch
+     * @brief Replace all elements by those of another tensor, on any device, like copy_() in PyTorch
      *
      * The address stays the same, which a CudaGraph needs. This tensor must not have gaps.
      */
-    void copy_from(const Tensor<T> &x) {
+    template <Device From>
+    void copy_from(const Tensor<T, From> &x) {
         if (x.extents() != extents() || !layout().is_compact()) {
             std::stringstream ss;
             ss << "copy_from: can't copy extents `" << x.extents() << "` to `" << extents() << "`"
@@ -480,9 +481,10 @@ class Tensor {
             throw std::logic_error("copy_from: changing the result of an operation is only possible inside of no_grad");
         }
         const Elements<T, D> elements{values() + layout().offset(), layout().compact()};
-        if constexpr (D == Device::CPU) {
+        if constexpr (From == D) {
             // x can be a view of the same elements in another order
-            copy_elements(elements, x.values() == values() ? x.copy().elements() : x.elements());
+            const auto source = x.values() == values() ? x.copy() : x;
+            compute_elements(lofi::Copy{}, elements, source.elements());
         } else {
             copy_elements(elements, x.elements());
         }

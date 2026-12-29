@@ -534,6 +534,39 @@ void test_layers_in_bf16() {
     }
 }
 
+/**
+ * @brief Parameters are copied between types and devices, also after a graph has been recorded
+ */
+void test_copy_parameters() {
+    using std::bfloat16_t;
+    std::mt19937 model_gen(9);
+    const Linear<float, CUDA, bfloat16_t> trained(20, 30, model_gen);
+    const Linear<float, CUDA, bfloat16_t, bfloat16_t> writer(20, 30, model_gen);
+    const Linear<float, CPU> on_cpu(20, 30, model_gen);
+    const auto x = Tensor<float>::randn({7, 20}, gen).to<CUDA>();
+    std::optional<Tensor<float, CUDA>> out;
+    std::optional<CudaGraph> graph;
+    {
+        no_grad ng_;
+        graph.emplace([&] { out = writer(x); });
+    }
+    writer.copy_parameters(trained);
+    graph->run();
+    is_equal(out->to<CPU>(), trained(x).to<CPU>());
+
+    writer.copy_parameters(on_cpu);
+    is_equal(writer.weight.to<CPU>().to<float>(), on_cpu.weight.to<bfloat16_t>().to<float>());
+    on_cpu.copy_parameters(trained);
+    is_equal(on_cpu.weight.copy(), trained.weight.to<CPU>());
+
+    // Another view of the same elements
+    const auto square = Tensor<float>::randn({9, 9}, gen);
+    auto on_gpu = square.to<CUDA>() + 0;
+    no_grad ng_;
+    on_gpu.copy_from(on_gpu.transpose(0, 1));
+    is_equal(on_gpu.to<CPU>(), square.transpose(0, 1).copy());
+}
+
 void test_layers() {
     const auto make_model = []<Device D>(std::integral_constant<Device, D>) {
         std::mt19937 model_gen(5);
@@ -786,6 +819,7 @@ int main(int, char **argv) {
     test_tensor_cores<double>();
     test_matmul_in_bf16();
     test_layers();
+    test_copy_parameters();
     test_layers_in_bf16();
     test_rows<float>();
     test_rows<double>();

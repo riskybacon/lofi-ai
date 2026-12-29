@@ -16,13 +16,13 @@
 /**
  * @brief Tokens first collect information from each other, then each one works on its own
  */
-template <std::floating_point T, Device D, std::floating_point InProducts>
+template <std::floating_point T, Device D, std::floating_point InProducts, std::floating_point InWeight>
 struct Block : Module {
     LayerNorm<T, D> attention_norm;
-    CausalSelfAttention<T, D, InProducts> attention;
+    CausalSelfAttention<T, D, InProducts, InWeight> attention;
     LayerNorm<T, D> mlp_norm;
-    Linear<T, D, InProducts> expand;
-    Linear<T, D, InProducts> shrink;
+    Linear<T, D, InProducts, InWeight> expand;
+    Linear<T, D, InProducts, InWeight> shrink;
 
     Block(const size_t channels, const size_t heads, std::mt19937 &gen)
         : attention_norm(channels), attention(channels, heads, gen), mlp_norm(channels),
@@ -47,16 +47,17 @@ struct GptConfig {
 };
 
 /**
- * @tparam InProducts The type for matrix products, see Linear
+ * @tparam InProducts, InWeight The types for matrix products and for their weights, see Linear
  */
-template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T>
+template <std::floating_point T, Device D = Device::CPU, std::floating_point InProducts = T,
+          std::floating_point InWeight = T>
 struct Gpt : Module {
     GptConfig config;
     Embedding<T, D> token_embeddings;
     Tensor<T, D> position_embeddings;
-    std::vector<Block<T, D, InProducts>> blocks;
+    std::vector<Block<T, D, InProducts, InWeight>> blocks;
     LayerNorm<T, D> norm;
-    Linear<T, D, InProducts> head;
+    Linear<T, D, InProducts, InWeight> head;
     Tensor<T, D> mask;
 
     Gpt(const GptConfig &config, std::mt19937 &gen)
@@ -101,8 +102,8 @@ struct Gpt : Module {
     }
 
   private:
-    static std::vector<Block<T, D, InProducts>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
-        std::vector<Block<T, D, InProducts>> blocks;
+    static std::vector<Block<T, D, InProducts, InWeight>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
+        std::vector<Block<T, D, InProducts, InWeight>> blocks;
         for (size_t i = 0; i < config.layers; ++i) {
             blocks.emplace_back(config.channels, config.heads, gen);
         }

@@ -19,16 +19,16 @@
 /**
  * @brief Computes how likely each token is to come next. The model must exist as long as this is used.
  */
-template <std::floating_point T, Device D, std::floating_point InProducts = T>
+template <std::floating_point T, Device D, std::floating_point InProducts = T, std::floating_point InWeight = T>
 class Predictor {
-    const Gpt<T, D, InProducts> &model_;
+    const Gpt<T, D, InProducts, InWeight> &model_;
     T temperature_;
 
   public:
     /**
      * @param temperature Below 1, it prefers likely tokens even more
      */
-    explicit Predictor(const Gpt<T, D, InProducts> &model, const T temperature = 1)
+    explicit Predictor(const Gpt<T, D, InProducts, InWeight> &model, const T temperature = 1)
         : model_(model), temperature_(temperature) {}
 
     /**
@@ -49,8 +49,8 @@ class Predictor {
  * The extents in a graph can't change, so this always uses the whole context. The tokens after a short text
  * don't matter, because the GPT only looks back.
  */
-template <std::floating_point T, std::floating_point InProducts>
-class Predictor<T, Device::CUDA, InProducts> {
+template <std::floating_point T, std::floating_point InProducts, std::floating_point InWeight>
+class Predictor<T, Device::CUDA, InProducts, InWeight> {
     size_t context_size_;
     Tensor<size_t, Device::CUDA> tokens_;
     Tensor<size_t, Device::CUDA> last_{extent_type{1}}; //< The position of the last token of the text
@@ -58,7 +58,7 @@ class Predictor<T, Device::CUDA, InProducts> {
     std::optional<CudaGraph> graph_;
 
   public:
-    explicit Predictor(const Gpt<T, Device::CUDA, InProducts> &model, const T temperature = 1)
+    explicit Predictor(const Gpt<T, Device::CUDA, InProducts, InWeight> &model, const T temperature = 1)
         : context_size_(model.config.context_size), tokens_(extent_type{1, context_size_}) {
         no_grad ng_;
         graph_.emplace([&] {

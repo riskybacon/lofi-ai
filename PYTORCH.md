@@ -85,7 +85,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a[1:3, 0:2]` | `a.slice({{1, 3}, {0, 2}})` |
 | `a[1]` | `a.select(0, 1)` |
 | `a[1] = 7` | `a.select(0, 1) = 7` |
-| `a.copy_(b)`, if `b` is on the CPU | `a.copy_from(b)`. `a` must not have gaps, and the extents must be the same. |
+| `a.copy_(b)` | `a.copy_from(b)`, also from another device. `a` must not have gaps, and the extents and types must be the same. |
 | `a @ b` | `matmul(a, b)` |
 | `a @ b + c`, or `F.linear(a, b.mT, c)` | `matmul_add(a, b, c)`, which is faster than `matmul(a, b) + c` |
 | `a.mT` | `a.mT()` |
