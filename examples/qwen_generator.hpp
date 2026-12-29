@@ -11,7 +11,6 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 #include <examples/device.hpp>
@@ -60,19 +59,10 @@ class QwenGenerator {
     struct Text {
         size_t size = 0;             //< The number of tokens that the model has read
         std::vector<size_t> waiting; //< The ones after them, which it still has to read
-        size_t most_likely = 0;      //< The next one after all of them, if it isn't in results_
+        size_t most_likely = 0;      //< The next one after all of them, if none are waiting
     };
     std::vector<std::optional<Text>> texts_; //< The text in each place, if there is one
-
-    /**
-     * @brief What the GPU has computed last, or is still computing
-     */
-    struct Result {
-        std::vector<size_t> texts;
-        Tensor<size_t, D> most_likely; //< For each of these texts
-    };
-    std::vector<Result> results_; //< Until the CPU needs them
-    std::vector<size_t> waiting_; //< The texts with waiting tokens, in the order in which they came
+    std::vector<size_t> prompts_;            //< The texts with several waiting tokens, in the order in which they came
 
     struct Prediction {
         Tensor<T, D> logits;           //< A row for each text
@@ -106,15 +96,24 @@ class QwenGenerator {
     }
 
     /**
-     * @brief Add one token to each of these texts
-     *
-     * @return The logits, with a row for each text
+     * @brief What the GPU computes for some texts
      */
-    Tensor<T, D> add_one_each(const std::vector<size_t> &texts, std::vector<size_t> tokens) {
+    struct Result {
+        std::vector<size_t> texts;
+        Prediction prediction; //< With a row for each text, and maybe more
+    };
+
+    /**
+     * @brief Read the only waiting token of each of these texts
+     */
+    Result read_one_each(const std::vector<size_t> &texts) {
         std::vector<size_t> places = texts;
         std::vector<size_t> positions;
+        std::vector<size_t> tokens;
         for (const size_t text : texts) {
-            positions.push_back(texts_[text]->size);
+            positions.push_back(texts_[text]->size++);
+            tokens.push_back(texts_[text]->waiting.front());
+            texts_[text]->waiting.clear();
         }
         const auto to_tensor = [](const std::vector<size_t> &x) { return Tensor<size_t>({x.size()}, x); };
 #ifdef RUN_ON_GPU
@@ -132,33 +131,22 @@ class QwenGenerator {
         graph.positions.copy_from(to_tensor(positions));
         graph.places.copy_from(to_tensor(places));
         graph.graph->run();
-        const Prediction prediction = graph.prediction;
+        return {texts, graph.prediction};
 #else
-        const Prediction prediction = read_one_each(to_tensor(tokens), to_tensor(positions), to_tensor(places));
+        return {texts, read_one_each(to_tensor(tokens), to_tensor(positions), to_tensor(places))};
 #endif
-        for (const size_t text : texts) {
-            ++texts_[text]->size;
-        }
-        results_.push_back({texts, prediction.most_likely});
-        return prediction.logits.slice({{0, texts.size()}});
     }
 
     /**
-     * @brief Add the next `count` waiting tokens of a text
+     * @brief Read the next `count` waiting tokens of a text
      *
-     * @return The logits after the last one, or nothing if there are more
+     * @return Nothing if there are more
      */
-    Tensor<T, D> read_waiting(const size_t text, const size_t count) {
+    std::optional<Result> read_part(const size_t text, const size_t count) {
         auto &[before, waiting, most_likely] = *texts_[text];
-        const std::vector<size_t> tokens(waiting.begin(), waiting.begin() + static_cast<ssize_t>(count));
-        waiting.erase(waiting.begin(), waiting.begin() + static_cast<ssize_t>(count));
-        if (waiting.empty()) {
-            std::erase(waiting_, text);
-        }
-        if (count == 1) {
-            fetch_results(); // The graph replaces its last ones
-            return add_one_each({text}, tokens).select(0, 0);
-        }
+        const auto end = waiting.begin() + static_cast<ssize_t>(count);
+        const std::vector<size_t> tokens(waiting.begin(), end);
+        waiting.erase(waiting.begin(), end);
         const Tensor<size_t> cpu_rows({count});
         std::ranges::iota(cpu_rows.elements().data, cpu_rows.elements().data + count, before);
         const auto rows = cpu_rows.template to<D>();
@@ -174,37 +162,58 @@ class QwenGenerator {
             return {};
         }
         // There are many different tokens, so this is only for the last one of the text
-        const auto prediction = predict(h.slice({{0, 1}, {count - 1, count}}));
-        results_.push_back({{text}, prediction.most_likely});
-        return prediction.logits.select(0, 0);
+        return Result{{text}, predict(h.slice({{0, 1}, {count - 1, count}}))};
     }
 
     /**
-     * @brief Wait for the last results and give each text its most likely token
-     *
-     * If a text was removed and there is another one in its place, that one first gets the old token, and then its own.
+     * @brief Wait for the GPU, and give each text its most likely token
      */
-    void fetch_results() {
-        for (const auto &[texts, most_likely] : std::exchange(results_, {})) {
-            const auto tokens = most_likely.template to<Device::CPU>();
-            for (size_t i = 0; i < texts.size(); ++i) {
-                if (auto &text = texts_[texts[i]]) {
-                    text->most_likely = tokens.at(i);
-                }
+    void finish(const Result &result) {
+        const auto tokens = result.prediction.most_likely.template to<Device::CPU>();
+        for (size_t i = 0; i < result.texts.size(); ++i) {
+            texts_[result.texts[i]]->most_likely = tokens.at(i);
+        }
+    }
+
+    /**
+     * @brief Read all waiting tokens of a text
+     *
+     * @return How likely each token is to come next, as logits
+     */
+    Tensor<T, D> read_all(const size_t text) {
+        std::erase(prompts_, text);
+        const size_t count = texts_[text]->waiting.size();
+        const Result result = count == 1 ? read_one_each({text}) : *read_part(text, count);
+        finish(result);
+        return result.prediction.logits.select(0, 0);
+    }
+
+    /**
+     * @brief Read one token of each text that waits with one, and the next parts of the prompts
+     */
+    void read_next() {
+        std::vector<size_t> texts;
+        for (size_t i = 0; i < texts_.size(); ++i) {
+            if (texts_[i] && texts_[i]->waiting.size() == 1) {
+                texts.push_back(i);
             }
         }
-    }
-
-    /**
-     * @brief Read the next part of the waiting prompts, up to the limit for all of them
-     */
-    void read_prompts() {
-        for (size_t left = limits_.prompt_tokens; left > 0 && !waiting_.empty();) {
-            const size_t text = waiting_.front();
+        std::vector<Result> results;
+        if (!texts.empty()) {
+            results.push_back(read_one_each(texts));
+        }
+        for (size_t left = limits_.prompt_tokens; left > 0 && !prompts_.empty();) {
+            const size_t text = prompts_.front();
             const size_t count = std::min(left, texts_[text]->waiting.size());
-            read_waiting(text, count);
+            if (const auto result = read_part(text, count)) {
+                results.push_back(*result);
+            }
+            if (texts_[text]->waiting.size() <= 1) {
+                prompts_.erase(prompts_.begin());
+            }
             left -= count;
         }
+        std::ranges::for_each(results, [&](const Result &result) { finish(result); });
     }
 
     /**
@@ -212,10 +221,10 @@ class QwenGenerator {
      */
     void add_waiting(const size_t text, const std::span<const size_t> tokens) {
         auto &waiting = texts_[text]->waiting;
-        if (waiting.empty()) {
-            waiting_.push_back(text);
-        }
         waiting.insert(waiting.end(), tokens.begin(), tokens.end());
+        if (waiting.size() > 1 && !std::ranges::contains(prompts_, text)) {
+            prompts_.push_back(text);
+        }
     }
 
     void check_tokens(const size_t before, const std::span<const size_t> tokens) const {
@@ -280,53 +289,46 @@ class QwenGenerator {
         check_tokens(size(text), tokens);
         no_grad ng_;
         add_waiting(text, tokens);
-        return read_waiting(text, texts_[text]->waiting.size());
+        return read_all(text);
     }
 
     /**
      * @brief Continue each text with its most likely next token. Every text needs space for one more.
      *
-     * The GPU then already computes the tokens after them, while the CPU can use these. This also reads a part of the
-     * prompts that are waiting. If all texts are waiting, it reads until the first one is ready.
+     * This also reads a part of the prompts that are waiting. If all texts are waiting, it reads until the first one is
+     * ready. The model reads the new tokens in the next call, so a text that ends here can be removed without that.
      *
      * @return The new token of each text that isn't waiting
      */
     std::vector<NewToken> decode() {
         no_grad ng_;
-        while (!waiting_.empty() && waiting_.size() == num_texts()) {
-            read_prompts();
-        }
-        fetch_results();
-        std::vector<NewToken> out;
-        std::vector<size_t> texts;
-        std::vector<size_t> tokens;
         for (size_t i = 0; i < texts_.size(); ++i) {
-            if (texts_[i] && texts_[i]->waiting.empty()) {
-                const size_t token = texts_[i]->most_likely;
-                check_tokens(texts_[i]->size, {&token, 1});
-                out.push_back({i, token});
-                texts.push_back(i);
-                tokens.push_back(token);
+            if (texts_[i] && size(i) >= limits_.context_size) {
+                throw std::length_error(std::format("QwenGenerator: text {} has no space for another token", i));
             }
         }
-        if (!texts.empty()) {
-            add_one_each(texts, tokens);
+        std::vector<NewToken> out;
+        while (out.empty() && num_texts() > 0) {
+            read_next();
+            for (size_t i = 0; i < texts_.size(); ++i) {
+                if (texts_[i] && texts_[i]->waiting.empty()) {
+                    out.push_back({i, texts_[i]->most_likely});
+                    add_waiting(i, {&out.back().token, 1});
+                }
+            }
         }
-        read_prompts();
         return out;
     }
 
     /**
-     * @brief The token that most likely comes next, which decode() would add. Waits until all tokens of the text are
-     *        read.
+     * @brief The token that most likely comes next, which decode() would add. First reads all tokens of the text.
      */
     size_t most_likely(const size_t text) {
         size(text); // Throws if there is no such text
         no_grad ng_;
         if (!texts_[text]->waiting.empty()) {
-            read_waiting(text, texts_[text]->waiting.size());
+            read_all(text);
         }
-        fetch_results();
         return texts_[text]->most_likely;
     }
 
@@ -349,7 +351,7 @@ class QwenGenerator {
      */
     void remove(const size_t text) {
         size(text); // Throws if there is no such text
-        std::erase(waiting_, text);
+        std::erase(prompts_, text);
         texts_[text].reset();
     }
 };

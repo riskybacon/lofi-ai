@@ -40,18 +40,16 @@ void write_text(const std::filesystem::path &folder, const std::string &text, co
     using Clock = std::chrono::steady_clock;
     std::cout << text << std::flush;
     const auto start = Clock::now();
-    const size_t number = generator.add(prompt);
-    generator.most_likely(number); // Waits for the GPU
-    const auto after_prompt = Clock::now();
+    auto after_prompt = start;
+    generator.add(prompt);
     size_t num_written = 0;
     while (num_written < count) {
-        const size_t token = generator.most_likely(number);
-        ++num_written;
+        const size_t token = generator.decode().front().token;
+        if (num_written++ == 0) {
+            after_prompt = Clock::now();
+        }
         if (token == end) {
             break;
-        }
-        if (num_written < count) {
-            generator.decode(); // Adds this token, and computes the next one while this one is printed
         }
         std::cout << tokenizer.decode(token) << std::flush;
     }
