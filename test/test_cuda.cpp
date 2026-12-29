@@ -882,6 +882,9 @@ void test_argmax_of_long_rows() {
             check(); // All are the same
         }
     }
+    // More rows than blocks that can run at once
+    const auto many = Tensor<float>::randn({150, 20000}, gen);
+    is_equal(many.to<CUDA>().argmax(1).to<CPU>(), many.argmax(1));
 }
 
 /**

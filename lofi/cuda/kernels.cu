@@ -302,8 +302,20 @@ __device__ void max_of_parts(MaxElement<T> *out, const TensorView<const T> &firs
     with_position(first, team.result / num_parts, [&](const auto... position) {
         const T *const x = &first[position...];
         const size_t begin = team.result % num_parts * part_size;
-        for (size_t i = begin + team.member; i < begin + part_size && i < n; i += team.size) {
-            max = larger(max, {x[static_cast<ssize_t>(i) * stride], i});
+        const size_t end = min(begin + part_size, n);
+        constexpr size_t num_loads = 4; // Before the first one is used
+        for (size_t i = begin + team.member; i < end; i += num_loads * team.size) {
+            T values[num_loads];
+#pragma unroll
+            for (size_t k = 0; k < num_loads; ++k) {
+                const size_t index = i + k * team.size;
+                values[k] = index < end ? x[static_cast<ssize_t>(index) * stride] : T{0};
+            }
+#pragma unroll
+            for (size_t k = 0; k < num_loads; ++k) {
+                const size_t index = i + k * team.size;
+                max = larger(max, index < end ? MaxElement<T>{values[k], index} : MaxElement<T>{});
+            }
         }
     });
     max = team.combine(max, larger<T>);

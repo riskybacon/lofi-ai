@@ -959,11 +959,14 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
     const size_t n = x.layout.extents(axis);
 
     // One block for each row would leave most of the GPU idle if there are only a few long ones, like the logits of the
-    // next token. On an Orin, the largest of 151,936 numbers that aren't in a cache then takes 27 instead of 415 us.
+    // next tokens. With many numbers, more blocks read them faster. On an Orin, the largest of 151,936 numbers in each
+    // of 64 rows then takes 0.3 instead of 0.9 ms. With fewer, they only take longer to start.
     constexpr size_t threads = lofi::THREADS_PER_BLOCK;
     const size_t num_rows = out.layout.size();
-    const size_t num_parts = std::min(2 * num_cores() / num_rows, n / threads);
-    if (num_parts > 1) {
+    const bool are_many = n >= 64 * threads && num_rows * n >= 1 << 20;
+    const size_t num_parts =
+        are_many ? std::max<size_t>(8 * num_cores() / num_rows, 1) : std::min(2 * num_cores() / num_rows, n / threads);
+    if (num_parts > 1 || are_many) {
         const auto parts = Memory<Device::CUDA>::allocate<lofi::MaxElement<T>>(num_rows * num_parts);
         launch(find_kernel<T>("max_of_parts"), num_rows * num_parts * threads, parts.get(), x_view, n, stride,
                num_parts, (n + num_parts - 1) / num_parts);
