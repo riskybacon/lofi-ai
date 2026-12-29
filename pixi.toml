@@ -1,24 +1,32 @@
 [workspace]
 channels = ["conda-forge"]
 name = "lofi-ai"
-platforms = ["linux-aarch64"]
+platforms = ["linux-aarch64", "linux-64"]
 
-[activation.env]
-# For kernels that CMake builds, once there are any. By default, nvcc 13.3 and newer also
+[target.linux-aarch64.activation.env]
+# For the kernels that CMake builds. By default, nvcc 13.3 and newer also
 # create PTX that the CUDA 13.2 driver of JetPack 7.2 rejects, so choose the GPU of the Orin.
+# On x86, CMake compiles them for the GPU that is there.
 CUDAARCHS = "87"
 
 # g++ 14, OpenBLAS, CMake and clang-format come from Ubuntu. This adds what is missing
 # there: an nvcc with C++23, which needs CUDA 13.3 or newer, cuBLAS, and PyTorch for the tests.
 [dependencies]
-"cuda-cccl_linux-aarch64" = "*"
-"cuda-crt-dev_linux-aarch64" = ">=13.3,<14"
 cuda-cudart-dev = ">=13.3,<14"
-"cuda-nvcc-dev_linux-aarch64" = ">=13.3,<14"
 cuda-nvcc-tools = ">=13.3,<14"
 libcublas-dev = ">=13.6,<14"
 numpy = "*"
 python = "3.12.*"
+
+[target.linux-aarch64.dependencies]
+"cuda-cccl_linux-aarch64" = "*"
+"cuda-crt-dev_linux-aarch64" = ">=13.3,<14"
+"cuda-nvcc-dev_linux-aarch64" = ">=13.3,<14"
+
+[target.linux-64.dependencies]
+"cuda-cccl_linux-64" = "*"
+"cuda-crt-dev_linux-64" = ">=13.3,<14"
+"cuda-nvcc-dev_linux-64" = ">=13.3,<14"
 
 # From PyTorch itself, for the CUDA version of the driver. Its kernels also run on the Orin.
 [pypi-dependencies]
