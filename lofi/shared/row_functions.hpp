@@ -124,4 +124,21 @@ struct StandardizeGradient {
     }
 };
 
+/**
+ * @brief Divides a row by the root of its mean square, and multiplies it with a weight for each element
+ */
+template <typename T>
+struct RmsNormalize {
+    static constexpr const char *name = "rms_normalize";
+    static constexpr size_t num_results = 1;
+
+    T eps; //< Prevents a division by zero
+
+    constexpr void operator()(const auto &axis, const auto out, const auto x, const auto weight) const {
+        using std::sqrt;
+        const auto size = sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
+        axis.for_each([&](const size_t i) { out[i] = x[i] / size * weight[i]; });
+    }
+};
+
 } // namespace lofi

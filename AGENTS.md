@@ -62,6 +62,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
 - `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
   views. Run it before and after a change to their formulas or to `compute_rows()`.
+- `build/benchmark/qwen_tokens` measures how fast Qwen3 reads a prompt and writes tokens on the GPU. It needs the folder
+  of the model.
 - `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
   compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
@@ -106,6 +108,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/qwen.hpp` | Qwen3, a language model whose weights come from Hugging Face |
+| `examples/qwen_writer.hpp` | Continues a text with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
 | `examples/device.hpp` | The device of a program, and the type for its matrix products. CMake compiles the GPTs again for the GPU, with `float` and with BF16. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
@@ -195,6 +198,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   computes 16 of them at once: a number in the formula is then a `Simd`.
 - In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
   memory. This made the first version of these kernels 3 times slower.
+- In a CUDA graph, small kernels cost little: 500 fewer of them made a token of Qwen3 only 0.5 ms faster. Measure the
+  parts before fusing. Without a graph, the CPU limits how many can start, see below.
 - A kernel with only a few hundred threads leaves most of the GPU idle. If there are few results, like in a sum
   over a dimension, let several threads share each one, see `Team` in `lofi/cuda/kernels.cu`. This made sums up
   to 5 times faster.
@@ -266,11 +271,13 @@ CPU first, then CUDA. Update this list when a step is done.
       11.9 ms on the GPU, and 119 instead of 192 ms on 2 CPU cores.
 - [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for
       `float`, because it was slower than `std::exp` for `double`. `Tensor::exp()` still uses `std::exp`.
-- [ ] A cache for the keys and values of attention, if a measurement shows that it helps. It only works
-      until the context is full, because the GPT adds the position to each token.
+- [x] Qwen3-0.6B from Hugging Face, with weights in BF16 and the same results.
+- [x] A cache for the keys and values of attention, for Qwen3. A token takes 13.8 ms with a context of 1,024. The matrix
+      products with weights need 7.8 ms of that. The small GPTs don't have one, because they add the position to each
+      token, so it would only work until the context is full.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
-      tokens. This took 25 µs in the same test. It needs the cache with a fixed size, and tensors that stay
+      tokens. This took 25 µs in the same test. It needs a cache with a fixed size, and tensors that stay
       at the same address. Kernels that start kernels (dynamic parallelism) were slower than a graph.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to
       change while they are here.

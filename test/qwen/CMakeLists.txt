@@ -4,7 +4,7 @@ set(QWEN_ORACLE "" CACHE PATH "A folder with Qwen3 and with what the version of 
 add_executable(compare_qwen compare_qwen.cpp)
 target_include_directories(compare_qwen PRIVATE ${INCLUDE_DIRS})
 target_link_libraries(compare_qwen PRIVATE ${OpenBLAS_LIBRARIES})
-add_test(NAME compare_qwen COMMAND compare_qwen "${QWEN_ORACLE}" one)
+add_test(NAME compare_qwen COMMAND compare_qwen "${QWEN_ORACLE}")
 
 if(TARGET lofi_cuda)
     add_executable(compare_qwen_on_gpu compare_qwen.cpp)

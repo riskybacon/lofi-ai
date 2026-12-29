@@ -271,7 +271,11 @@ struct Linear : Module {
 
     auto members(this auto &self) { return std::tie(self.weight, self.bias); }
 
-    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
+    /**
+     * @param x In T, or already in InProducts, which is faster if several layers use it
+     */
+    template <std::floating_point In>
+    Tensor<T, D> operator()(const Tensor<In, D> &x) const {
         const auto x_in = x.template to<InProducts>();
         const auto weight_in = weight.template to<InProducts>();
         return bias ? matmul_add(x_in, weight_in, *bias) : matmul(x_in, weight_in);
@@ -308,9 +312,7 @@ struct RmsNorm : Module {
 
     explicit RmsNorm(Tensor<T, D> weight, const T eps = 1e-6) : weight(std::move(weight)), eps(eps) {}
 
-    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
-        return weight * (x / ((x * x).mean(x.rank() - 1, KeepDim::True) + eps).pow(0.5));
-    }
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const { return rms_norm(x, weight, eps); }
 
     auto members(this auto &self) { return std::tie(self.weight); }
 };

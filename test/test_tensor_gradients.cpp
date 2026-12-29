@@ -401,6 +401,8 @@ void test_functions() {
     const auto cos = elementwise([](const value_type x) { return std::cos(x); }, angles);
     const auto sin = elementwise([](const value_type x) { return std::sin(x); }, angles);
     check_gradient({a}, [&]() { return rotate(view_of(a.mT()), cos, sin); });
+    const auto weight = input({4});
+    check_gradient({a, weight}, [&]() { return rms_norm(view_of((a - 1).mT()), view_of(weight), 0.1); });
     check_gradient({a}, [&]() { return a.pow(3); });
     check_gradient({a}, [&]() { return a.pow(-1); });
     check_gradient({a}, [&]() { return -a; });

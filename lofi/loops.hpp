@@ -488,6 +488,14 @@ void scatter_add_elements(const Elements<T> &x, const Elements<T> &g, const size
 }
 
 /**
+ * @brief Replace the elements of x that index selects along an axis
+ */
+template <typename T>
+void index_copy_elements(const Elements<T> &x, const Elements<T> &y, const size_t axis, const Elements<size_t> &index) {
+    for_each_selected([](const T &y, T &x) { x = y; }, y, x, axis, index);
+}
+
+/**
  * @brief The index of the largest element along an axis, and of the first one if there are several
  *
  * @param out Has the extents of x, but only one element along the axis

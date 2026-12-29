@@ -12,7 +12,8 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
-#include <map>
+#include <span>
+#include <stdexcept>
 #include <stdfloat>
 #include <string>
 #include <string_view>
@@ -21,6 +22,7 @@
 
 #include <examples/device.hpp>
 #include <examples/qwen.hpp>
+#include <examples/qwen_writer.hpp>
 #include <lofi/safetensors.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -78,7 +80,8 @@ Outputs run_layers(const Model &model, const Tensor<size_t, device> &tokens) {
     const auto keep = [&out](const std::string &name, const Tensor<float, device> &x) {
         out.emplace_back(name, x.squeeze({0}).template to<Device::CPU>());
     };
-    const QwenPositions<float, device> positions(model.config, tokens.extents(1));
+    auto positions = make_rotations<float, device>(model.config, tokens.extents(1));
+    positions.mask = make_mask<float, device>(tokens.extents(1));
     auto h = model.embeddings(tokens);
     keep("embeddings", h);
 
@@ -129,10 +132,52 @@ std::vector<size_t> write_tokens(const Model &model, std::vector<size_t> tokens,
     return out;
 }
 
+/**
+ * @brief The same with a cache, where each step only computes the new token
+ */
+template <typename T, Device D, typename InProducts>
+std::vector<size_t> write_tokens(QwenWriter<T, D, InProducts> &writer, const std::vector<size_t> &tokens,
+                                 const size_t count) {
+    std::vector<size_t> out;
+    auto logits = writer.read(tokens);
+    while (true) {
+        out.push_back(logits.argmax(0).item());
+        if (out.size() == count) {
+            return out;
+        }
+        logits = writer.read({&out.back(), 1});
+    }
+}
+
+size_t count_same(const std::vector<size_t> &x, const std::vector<size_t> &y) {
+    return static_cast<size_t>(std::ranges::mismatch(x, y).in1 - x.begin());
+}
+
+/**
+ * @brief A text gives the same result if it is read in pieces, and it can't be longer than the context
+ */
+template <typename Model>
+void test_writer(const Model &model, const std::vector<size_t> &tokens) {
+    const std::span<const size_t> all(tokens);
+    QwenWriter writer(model, all.size());
+    const auto expected = writer.read(all).template to<Device::CPU>().copy();
+    throws_exception(std::length_error, writer.read(all.first(1)));
+    writer.clear();
+    throws_exception(std::length_error, writer.read({}));
+    writer.read(all.first(3));
+    writer.read(all.subspan(3, 1));
+    writer.read(all.subspan(4, 1));
+    writer.read(all.subspan(5, all.size() - 6));
+    const auto in_pieces = writer.read(all.last(1)).template to<Device::CPU>().copy();
+    is_equal(relative_error(in_pieces, expected) < 1e-4, true);
+    is_equal(writer.size(), all.size());
+}
+
 void test_float(const std::filesystem::path &folder, const std::vector<std::string> &texts) {
     no_grad ng_;
     constexpr double max_error = 1e-4;
     const Qwen<float, device> model(folder / "model");
+    QwenWriter writer(model, 200);
     for (const auto &text : texts) {
         const SafetensorsFile file(folder / ("float_" + text + ".safetensors"));
         const auto tokens = file.read<int64_t>("tokens").to<size_t>();
@@ -149,13 +194,21 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
                 is_equal(actual.argmax(1), expected.argmax(1));
             }
         }
+        if (tokens.size() > 10) {
+            test_writer(model, to_vector(tokens));
+        }
         const auto expected = to_vector(file.read<int64_t>("written").to<size_t>());
-        const auto written = write_tokens(model, to_vector(tokens), expected.size());
-        is_equal(written == expected, true);
-        const auto same = std::ranges::mismatch(written, expected).in1 - written.begin();
-        std::cout << std::format(
-                         "{:<8} {:3} tokens: largest relative error {:.2g}, {} of {} written tokens are the same", text,
-                         tokens.size(), largest, same, expected.size())
+        // Without a cache, this is slow on the CPU
+        const size_t count = device == Device::CPU ? 20 : expected.size();
+        const auto written = write_tokens(model, to_vector(tokens), count);
+        is_equal(count_same(written, expected) == count, true);
+        writer.clear();
+        const auto with_cache = write_tokens(writer, to_vector(tokens), expected.size());
+        is_equal(with_cache == expected, true);
+        std::cout << std::format("{:<8} {:3} tokens: largest relative error {:.2g}, {} of {} written tokens are the "
+                                 "same, and {} with a cache",
+                                 text, tokens.size(), largest, count_same(written, expected), count,
+                                 count_same(with_cache, expected))
                   << std::endl;
     }
 }

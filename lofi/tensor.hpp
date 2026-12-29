@@ -502,6 +502,36 @@ class Tensor {
         node_->data->mark_changed();
     }
 
+    /**
+     * @brief Replace the parts that index selects along an axis: part index[i] becomes part i of x, like index_copy_()
+     *
+     * For example, this writes rows of a matrix if the axis is 0. The graph doesn't know about it, so this is only
+     * possible inside of no_grad. An index must not be repeated.
+     *
+     * @param index One dimension, with one number for each part of x
+     */
+    void index_copy(const size_t axis, const Tensor<size_t, D> &index, const Tensor &x) {
+        if (!no_grad_) {
+            throw std::logic_error("index_copy: changing a tensor in place is only possible inside of no_grad");
+        }
+        extent_type expected = extents();
+        extents(axis); // Throws if there is no such axis
+        expected[axis] = index.size();
+        if (index.rank() != 1 || x.extents() != expected || layout().has_repeats()) {
+            std::stringstream ss;
+            ss << "index_copy: can't copy extents `" << x.extents() << "` to `" << extents() << "` with index extents `"
+               << index.extents() << "`";
+            throw std::invalid_argument(ss.str());
+        }
+        extent_type along_axis;
+        for (size_t i = 0; i < rank(); ++i) {
+            along_axis.push_back(i == axis ? index.size() : 1);
+        }
+        const auto source = x.node_->data == node_->data ? x.copy() : x;
+        index_copy_elements(elements(), source.elements(), axis, index.view(along_axis).broadcast(expected).elements());
+        node_->data->mark_changed();
+    }
+
     // Math that changes the elements in place, so all views of them change as well. y is a tensor or a number.
 
     Tensor &operator+=(const Tensor &y) { return update(lofi::Add{}, y); }
@@ -982,6 +1012,33 @@ class Tensor {
             },
             *this);
         return {out, mean, stddev};
+    }
+
+    /**
+     * @brief x / sqrt(mean of x^2 + eps) * weight, where the mean is over the last dimension. Like F.rms_norm().
+     *
+     * @param weight One number for each element of the last dimension
+     */
+    friend Tensor rms_norm(const Tensor &x, const Tensor &weight, const T &eps)
+        requires std::floating_point<T>
+    {
+        if (x.rank() == 0 || weight.extents() != extent_type{x.extents(x.rank() - 1)}) {
+            throw std::invalid_argument("rms_norm: needs one weight for each element of the last dimension");
+        }
+        const size_t axis = x.rank() - 1;
+        const auto out = empty(x.extents());
+        compute_rows(lofi::RmsNormalize<T>{eps}, axis, out.elements(), x.elements(),
+                     weight.elements().broadcast(x.extents()));
+        return record(
+            "rms_norm", out,
+            [axis, eps](auto out, auto x, auto weight) {
+                const auto size = ((x.data() * x.data()).mean(axis, KeepDim::True) + eps).pow(T(0.5));
+                const auto normed = x.data() / size;
+                const auto g = out.grad() * weight.data();
+                x.add_grad((g - normed * (g * normed).mean(axis, KeepDim::True)) / size);
+                weight.add_grad(out.grad() * normed);
+            },
+            x, weight);
     }
 
     // Element-wise math. Operands are broadcast to the same extents.

@@ -207,6 +207,10 @@ void test_elementwise() {
         return rotate(x, halves.first, halves.second) * y;
     });
     check([](const auto &x, const auto &y) { return x.transpose(0, 2).copy().transpose(0, 2) * y; });
+    check([](const auto &x, const auto &y) {
+        const auto along_columns = rms_norm(x.transpose(1, 2), y.squeeze({1}), T(0.01)).transpose(1, 2);
+        return along_columns + rms_norm(x, x.select(0, 0).select(0, 0), T(0));
+    });
     check([](const auto &x, const auto &y) { return x.standardize(2, T(0.01)).values * y.mean(); });
 }
 
@@ -219,6 +223,15 @@ void test_in_place() {
     x.select(1, 2) *= 4;
     x /= 2;
     is_equal(x.to<CPU>(), Tensor<float>({2, 3}, {0, 0, 0, 1.5, 1.5, 6}));
+
+    // Replaces columns
+    const auto columns = Tensor<float>::randn({2, 2}, gen);
+    x.index_copy(1, Tensor<size_t>({2}, {2, 0}).to<CUDA>(), columns.to<CUDA>());
+    is_equal(x.select(1, 0).to<CPU>(), columns.select(1, 1).copy());
+    is_equal(x.select(1, 2).to<CPU>(), columns.select(1, 0).copy());
+    is_equal(x.select(1, 1).to<CPU>(), Tensor<float>({2}, {0, 1.5}));
+    x.index_copy(1, Tensor<size_t>({2}, {2, 3}).to<CUDA>(), columns.to<CUDA>());
+    throws_exception(std::out_of_range, x.to<CPU>());
 
     // Uses the elements of the other view from before the change
     auto y = Tensor<float>({4}, {1, 2, 3, 4}).to<CUDA>();

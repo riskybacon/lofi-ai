@@ -100,6 +100,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.shape` | `a.extents()` |
 | `a.numel()` | `a.size()` |
 | `a.fill_(7)` | `a = 7` |
+| `a.index_copy_(0, index, b)` | `a.index_copy(0, index, b)` |
 | `a.view(2, 6)` | `a.view({2, 6})` |
 | `a.squeeze(1)` | `a.squeeze({1})` |
 | `a.to(torch.float16)` | `a.to<std::float16_t>()` |
@@ -111,6 +112,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `F.silu(a)` | `silu(a)` |
 | `F.cross_entropy(logits, labels)` | `cross_entropy(logits, labels)` |
 | `F.batch_norm(a, None, None, training=True)` | `a.standardize(0, 1e-5).values` |
+| `F.rms_norm(a, a.shape[-1:], weight, eps)` | `rms_norm(a, weight, eps)` |
 | `F.layer_norm(a, a.shape[-1:])` | `a.standardize(a.rank() - 1, 1e-5).values` |
 | `values, indices = a.max(1)` | `auto [values, indices] = a.max(1);` |
 | `a.broadcast_to((4, 3))` | `a.broadcast({4, 3})` |

@@ -133,12 +133,13 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 48> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 50> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
                                                                        "argmax",
                                                                        "gather",
+                                                                       "index_copy",
                                                                        "scatter_add",
                                                                        "fill",
                                                                        "copy",
@@ -165,6 +166,7 @@ inline constexpr std::array<std::string_view, 48> kernel_operations = {"accumula
                                                                        "softmax_gradient",
                                                                        "log_softmax",
                                                                        "log_softmax_gradient",
+                                                                       "rms_normalize",
                                                                        "standardize",
                                                                        "standardize_gradient",
                                                                        "adam_step",
@@ -185,8 +187,8 @@ inline constexpr std::array<std::string_view, 48> kernel_operations = {"accumula
 /**
  * @brief The ones that also have a kernel for BF16. Only matrices and their gradients need this type.
  */
-inline constexpr std::array<std::string_view, 10> bf16_kernel_operations = {
-    "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "gather", "fill", "copy",
+inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
+    "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "gather", "index_copy", "fill", "copy",
     "to_float",         "to_double",         "to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
@@ -784,6 +786,25 @@ void scatter_add_elements(const Elements<T, Device::CUDA> &x, const Elements<T, 
         kernel_views(Elements<T, Device::CUDA>{x.data, firsts}, Elements<const T, Device::CUDA>{g.data, g.layout},
                      Elements<const size_t, Device::CUDA>{index.data, index.layout});
     launch(find_kernel<T>("scatter_add"), g.layout.size(), x_view, g_view, index_view, x.layout.extents(axis),
+           x.layout.strides(axis), index_error());
+}
+
+/**
+ * @brief Replace the elements of x that index selects along an axis, see the version for the CPU
+ *
+ * If an index is out of range, the next copy to the CPU throws an exception.
+ */
+template <typename T>
+void index_copy_elements(const Elements<T, Device::CUDA> &x, const Elements<T, Device::CUDA> &y, const size_t axis,
+                         const Elements<size_t, Device::CUDA> &index) {
+    const Layout firsts = first_selected(x.layout, axis, index.layout.extents());
+    if (y.layout.size() == 0) {
+        return;
+    }
+    const auto [x_view, y_view, index_view] =
+        kernel_views(Elements<T, Device::CUDA>{x.data, firsts}, Elements<const T, Device::CUDA>{y.data, y.layout},
+                     Elements<const size_t, Device::CUDA>{index.data, index.layout});
+    launch(find_kernel<T>("index_copy"), y.layout.size(), x_view, y_view, index_view, x.layout.extents(axis),
            x.layout.strides(axis), index_error());
 }
 

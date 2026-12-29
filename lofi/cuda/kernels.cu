@@ -316,6 +316,19 @@ __device__ void scatter_add(const TensorView<T> &first, const TensorView<const T
 }
 
 /**
+ * @brief Replace the elements of x that index selects along an axis. Each of them can only be selected once.
+ */
+template <typename T>
+__device__ void index_copy(const TensorView<T> &first, const TensorView<const T> &y,
+                           const TensorView<const size_t> &index, const size_t n, const ssize_t stride,
+                           IndexError *error) {
+    for_element_of_thread(y, [&](const auto... position) {
+        with_selected(index[position...], n, stride, error,
+                      [&](const ssize_t distance) { (&first[position...])[distance] = y[position...]; });
+    });
+}
+
+/**
  * @brief func(x...) for each element, where func can change all of them
  */
 template <typename Func, typename T, typename... Others>
@@ -827,6 +840,10 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                                ssize_t stride, IndexError *error) {                                                    \
         gather(out, first, index, n, stride, error);                                                                   \
     }                                                                                                                  \
+    __global__ void index_copy_##T(TensorView<T> first, TensorView<const T> y, TensorView<const size_t> index,         \
+                                   size_t n, ssize_t stride, IndexError *error) {                                      \
+        index_copy(first, y, index, n, stride, error);                                                                 \
+    }                                                                                                                  \
     __global__ void fill_##T(TensorView<T> y, T value) { fill(y, value); }                                             \
     __global__ void to_float_##T(TensorView<float> out, TensorView<const T> x) { convert(out, x); }                    \
     __global__ void to_double_##T(TensorView<double> out, TensorView<const T> x) { convert(out, x); }                  \
@@ -883,6 +900,7 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     ROW_KERNEL_3(softmax_gradient, T, lofi::SoftmaxGradient)                                                           \
     ROW_KERNEL_2(log_softmax, T, lofi::LogSoftmax)                                                                     \
     ROW_KERNEL_3(log_softmax_gradient, T, lofi::LogSoftmaxGradient)                                                    \
+    ROW_KERNEL_3(rms_normalize, T, lofi::RmsNormalize<T>)                                                              \
     ROW_KERNEL_4(standardize, T, lofi::Standardize<T>)                                                                 \
     ROW_KERNEL_4(standardize_gradient, T, lofi::StandardizeGradient)
 

@@ -340,6 +340,25 @@ void test_gelu() {
              Tensor<T>({5}, {-0.00404969409489031, -0.15865525393145702, 0, 0.34573123063700656, 1.9544997361036416}));
 }
 
+void test_index_copy() {
+    no_grad ng_;
+    auto x = Tensor<float>::zeros({3, 2});
+    x.index_copy(0, Tensor<size_t>({2}, {2, 0}), Tensor<float>({2, 2}, {1, 2, 3, 4}));
+    is_equal(x.copy(), Tensor<float>({3, 2}, {3, 4, 0, 0, 1, 2}));
+    x.transpose(0, 1).index_copy(0, Tensor<size_t>({1}, {1}), Tensor<float>({1, 3}, {5, 6, 7}));
+    is_equal(x.copy(), Tensor<float>({3, 2}, {3, 5, 0, 6, 1, 7}));
+    x.index_copy(1, Tensor<size_t>({2}, {1, 0}), x); // Its own columns in another order
+    is_equal(x.copy(), Tensor<float>({3, 2}, {5, 3, 6, 0, 7, 1}));
+
+    const Tensor<size_t> one({1}, {0});
+    throws_exception(std::out_of_range, x.index_copy(0, Tensor<size_t>({1}, {3}), Tensor<float>({1, 2})));
+    throws_exception(std::invalid_argument, x.index_copy(0, one, Tensor<float>({2, 2})));
+    throws_exception(std::invalid_argument, x.index_copy(0, one, Tensor<float>({1, 3})));
+    throws_exception(std::invalid_argument, x.index_copy(0, Tensor<size_t>({1, 1}), Tensor<float>({1, 2})));
+    throws_exception(std::invalid_argument,
+                     x.select(0, 0, KeepDim::True).broadcast({3, 2}).index_copy(0, one, Tensor<float>({1, 2})));
+}
+
 template <typename T>
 void test_silu() {
     // From PyTorch
@@ -716,6 +735,7 @@ int main(int argc, char **argv) {
     test_add_matmul<double>();
     test_gelu<float>();
     test_gelu<double>();
+    test_index_copy();
     test_silu<float>();
     test_silu<double>();
     test_rotate<float>();
