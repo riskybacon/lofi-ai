@@ -241,8 +241,14 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   products with the same row are faster in one kernel, because the GPU isn't busy at the end of each one.
 - Give a kernel each pointer as an argument of its own, or in a struct, but not in an array with an index that is only
   known at run time. The compiler then uses `LD` instead of `LDG`, which made loads up to 2 times slower.
+- `__shfl_sync()` waits for all threads in its mask. If some of them have left the loop already, the kernel never ends,
+  and only stopping the program helps. If a part of a warp works on its own, give it a mask of its own, see
+  `sum_of_lanes()`.
 - Look at the number of blocks in a profile: `nsys profile --trace=cuda --cuda-graph-trace=node`. A kernel with one block
   uses one core. `argmax` of the logits had only one, and took 415 instead of 27 us.
+- Don't write intermediate results that only the next kernel needs. Attention for one token reads each key and value once
+  and keeps the scores in registers, see `attention_parts()`. This was 1.3 to 1.5 times faster than two products and
+  a softmax. A kernel can read numbers that change, like a position, from GPU memory. A graph then works for all of them.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
@@ -303,6 +309,9 @@ CPU first, then CUDA. Update this list when a step is done.
       takes 10.3 ms per token, and short ones 9.9 ms, for any size of the context.
 - [x] Our own kernel for one row times a matrix, which can combine products and SiLU. A token of Qwen3 at the end of a text
       with 1,024 tokens takes 9.8 instead of 10.6 ms, and 9.2 ms with 256 tokens.
+- [x] Attention for a single token is one operation that reads the keys and values once, products add the residual, and
+      `argmax` uses the whole GPU. A token of Qwen3 at the end of a text with 1,024 tokens takes 8.3 instead of 9.8 ms.
+      One graph works for all lengths of the text.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

@@ -18,6 +18,7 @@
 #include <lofi/shared/row_functions.hpp>
 #include <lofi/shared/tensor_view.hpp>
 
+using lofi::AttentionPart;
 using lofi::IndexError;
 using lofi::MatmulTiles;
 using lofi::MatrixView;
@@ -881,12 +882,15 @@ struct Neighbors {
 };
 
 /**
- * @brief The sum of the numbers of all 32 threads in a warp
+ * @brief The sum of the numbers of Size neighboring threads in a warp. All of these have to call this, and they don't
+ *        wait for the others.
  */
-__device__ float sum_of_warp(float x) {
+template <unsigned Size = 32>
+__device__ float sum_of_lanes(float x) {
+    const unsigned group = Size == 32 ? ~0u : ((1u << Size % 32) - 1) << (threadIdx.x % 32 / Size * Size);
 #pragma unroll
-    for (unsigned other = 1; other < 32; other *= 2) {
-        x += __shfl_xor_sync(0xffffffff, x, other);
+    for (unsigned other = 1; other < Size; other *= 2) {
+        x += __shfl_xor_sync(group, x, other);
     }
     return x;
 }
@@ -920,7 +924,7 @@ __device__ float dot_product(const bf16 *x, const bf16 *y, const size_t n) {
             }
         }
     }
-    return sum_of_warp(sum);
+    return sum_of_lanes(sum);
 }
 
 /**
@@ -1015,6 +1019,230 @@ __device__ void aligned_rms_normalize(To *out, const float *x, const float *weig
         write(i, x_i, weight_i);
         write(j, x_j, weight_j);
     });
+}
+
+/**
+ * @brief Prepare attention for a new token: normalize and rotate its queries and keys, and put its keys and values into
+ *        the cache. Each warp computes a row.
+ */
+template <typename In>
+__device__ void prepare_attention(const lofi::NewToken<float, In> &token, IndexError *error) {
+    constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
+    using Loaded = Neighbors<float>;
+    static_assert(n == 32 * Loaded::size);
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned first = lane * Loaded::size;
+    size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+
+    const auto write = [&](In *out, const auto func) {
+#pragma unroll
+        for (unsigned i = 0; i < Loaded::size; ++i) {
+            out[first + i] = static_cast<In>(func(i));
+        }
+    };
+    const auto normalize_and_rotate = [&](In *out, const float *x_row, const float *weight_row) {
+        const Loaded x(x_row + first, true);
+        const Loaded weight(weight_row + first, true);
+        const Loaded cos(token.cos + first % (n / 2), true);
+        const Loaded sin(token.sin + first % (n / 2), true);
+        const float sum = sum_of_lanes(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+        const float size = sqrtf(sum / static_cast<float>(n) + token.eps);
+        write(out, [&](const unsigned i) {
+            const float normed = x[i] / size * weight[i];
+            const float other = __shfl_xor_sync(0xffffffff, normed, 16); // In the other half of the row
+            return lane < 16 ? normed * cos[i] - other * sin[i] : normed * cos[i] + other * sin[i];
+        });
+    };
+
+    if (row < token.heads) {
+        normalize_and_rotate(token.rotated_queries + row * n, token.queries + row * n, token.query_weight);
+        return;
+    }
+    row -= token.heads;
+    const size_t head = row % token.key_value_heads;
+    with_selected(*token.position, token.context_size, n, error, [&](const ssize_t position) {
+        const size_t cached = head * token.context_size * n + position;
+        if (row < token.key_value_heads) {
+            normalize_and_rotate(token.cached_keys + cached, token.keys + head * n, token.key_weight);
+        } else if (row < 2 * token.key_value_heads) {
+            const Loaded x(token.values + head * n + first, true);
+            write(token.cached_values + cached, [&](const unsigned i) { return x[i]; });
+        }
+    });
+}
+
+/**
+ * @brief Add up what several threads or blocks have collected with softmax, each relative to its own largest score
+ *
+ * @param max, sum, value Functions of the number of the part
+ * @param use_total Called with the largest score of all, and the sum relative to it
+ * @return The sum of the values, also relative to it
+ */
+__device__ float combine_shares(const size_t num_parts, const auto max, const auto sum, const auto value,
+                                const auto use_total) {
+    float largest = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < num_parts; ++i) {
+        largest = fmaxf(largest, max(i));
+    }
+    float total = 0;
+    float out = 0;
+    for (size_t i = 0; i < num_parts; ++i) {
+        // A part without any keys has -infinity as its largest score. If all are like that, this must not become NaN.
+        const float scale = max(i) == largest ? 1 : expf(max(i) - largest);
+        total += scale * sum(i);
+        out += scale * value(i);
+    }
+    use_total(largest, total);
+    return out;
+}
+
+/**
+ * @brief Attention for a single token: compare its queries with all keys so far, and collect the values
+ *
+ * Like in dot_product(), reading takes almost all of the time. This reads each key and each value once, for
+ * ATTENTION_QUERIES queries that share them, and doesn't store the scores.
+ *
+ * A group of threads reads a key together, which is half of a warp with BF16. For softmax, it would need the largest
+ * score before the first exp(). Instead, it uses the largest one so far, and scales what it already has when there is a
+ * larger one.
+ *
+ * @param out For each query num_parts parts, each from one block. combine_attention() adds them up.
+ */
+template <typename In>
+__device__ void attention_parts(AttentionPart<float> *out, const lofi::NewToken<float, In> &token,
+                                const size_t num_parts) {
+    using Loaded = Neighbors<In>;
+    constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
+    constexpr unsigned num_queries = lofi::ATTENTION_QUERIES;
+    constexpr unsigned group_size = n / Loaded::size;
+    constexpr unsigned warp_groups = 32 / group_size;
+    constexpr unsigned num_loads = 4; // Of keys, and as many of values, before the first one is used
+
+    const size_t queries_per_key = token.heads / token.key_value_heads;
+    const size_t part = blockIdx.x % num_parts;
+    const size_t first_query = blockIdx.x / num_parts * num_queries;
+    const size_t head = first_query / queries_per_key;
+    const unsigned num_groups = blockDim.x / group_size;
+    const unsigned group = threadIdx.x / group_size;
+    const unsigned first_element = threadIdx.x % group_size * Loaded::size;
+    const size_t num_keys = min(*token.position + 1, token.context_size);
+    const In *const keys = token.cached_keys + head * token.context_size * n + first_element;
+    const In *const values = token.cached_values + head * token.context_size * n + first_element;
+
+    float query[num_queries][Loaded::size];
+    float collected[num_queries][Loaded::size];
+    float largest[num_queries];
+    float sum[num_queries];
+#pragma unroll
+    for (unsigned q = 0; q < num_queries; ++q) {
+        const Loaded loaded(token.rotated_queries + (first_query + q) * n + first_element, true);
+        largest[q] = -std::numeric_limits<float>::infinity();
+        sum[q] = 0;
+#pragma unroll
+        for (unsigned i = 0; i < Loaded::size; ++i) {
+            query[q][i] = loaded[i] / sqrtf(static_cast<float>(n));
+            collected[q][i] = 0;
+        }
+    }
+
+    // The groups of a warp take neighboring keys, and a warp num_loads times as many before the next warp
+    const unsigned warp = group / warp_groups;
+    const unsigned num_warps = num_groups / warp_groups;
+    constexpr size_t warp_keys = num_loads * warp_groups;
+    const size_t first_key = (part * num_warps + warp) * warp_keys + group % warp_groups;
+    for (size_t key = first_key; key < num_keys; key += num_parts * num_warps * warp_keys) {
+        const auto load = [&]<size_t... I>(const In *from, std::index_sequence<I...>) {
+            return std::array{Loaded(from + (key + I * warp_groups) * n, key + I * warp_groups < num_keys)...};
+        };
+        const auto loaded_keys = load(keys, std::make_index_sequence<num_loads>{});
+        const auto loaded_values = load(values, std::make_index_sequence<num_loads>{});
+#pragma unroll
+        for (unsigned q = 0; q < num_queries; ++q) {
+            float scores[num_loads];
+            float new_largest = largest[q];
+#pragma unroll
+            for (unsigned k = 0; k < num_loads; ++k) {
+                float score = 0;
+#pragma unroll
+                for (unsigned i = 0; i < Loaded::size; ++i) {
+                    score += loaded_keys[k][i] * query[q][i];
+                }
+                score = sum_of_lanes<group_size>(score);
+                const bool exists = key + k * warp_groups < num_keys;
+                scores[k] = exists ? score : -std::numeric_limits<float>::infinity();
+                new_largest = fmaxf(new_largest, scores[k]);
+            }
+            const float scale = expf(largest[q] - new_largest);
+            largest[q] = new_largest;
+            sum[q] *= scale;
+#pragma unroll
+            for (unsigned i = 0; i < Loaded::size; ++i) {
+                collected[q][i] *= scale;
+            }
+#pragma unroll
+            for (unsigned k = 0; k < num_loads; ++k) {
+                const float share = expf(scores[k] - new_largest);
+                sum[q] += share;
+#pragma unroll
+                for (unsigned i = 0; i < Loaded::size; ++i) {
+                    collected[q][i] += share * loaded_values[k][i];
+                }
+            }
+        }
+    }
+
+    // Combine the groups of this block. Now each thread has one element of one query.
+    constexpr unsigned max_groups = THREADS_PER_BLOCK / group_size;
+    __shared__ float all_largest[num_queries][max_groups];
+    __shared__ float all_sums[num_queries][max_groups];
+    __shared__ float all_collected[num_queries][max_groups][n];
+#pragma unroll
+    for (unsigned q = 0; q < num_queries; ++q) {
+        if (first_element == 0) {
+            all_largest[q][group] = largest[q];
+            all_sums[q][group] = sum[q];
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Loaded::size; ++i) {
+            all_collected[q][group][first_element + i] = collected[q][i];
+        }
+    }
+    __syncthreads();
+    static_assert(num_queries * n == THREADS_PER_BLOCK);
+    const unsigned q = threadIdx.x / n;
+    const unsigned element = threadIdx.x % n;
+    AttentionPart<float> &result = out[(first_query + q) * num_parts + part];
+    result.values[element] = combine_shares(
+        num_groups, [&](const unsigned i) { return all_largest[q][i]; },
+        [&](const unsigned i) { return all_sums[q][i]; },
+        [&](const unsigned i) { return all_collected[q][i][element]; },
+        [&](const float max, const float sum) {
+            if (element == 0) {
+                result.max = max;
+                result.sum = sum;
+            }
+        });
+}
+
+/**
+ * @brief The values that the queries have collected from all keys, with the parts of attention_parts()
+ */
+template <typename In>
+__device__ void combine_attention(In *out, const AttentionPart<float> *parts, const size_t num_parts,
+                                  const size_t num_queries) {
+    const size_t i = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const size_t query = i / lofi::ATTENTION_HEAD_SIZE;
+    const size_t element = i % lofi::ATTENTION_HEAD_SIZE;
+    if (query < num_queries) {
+        parts += query * num_parts;
+        float total = 0;
+        const float collected = combine_shares(
+            num_parts, [&](const size_t part) { return parts[part].max; },
+            [&](const size_t part) { return parts[part].sum; },
+            [&](const size_t part) { return parts[part].values[element]; },
+            [&](const float, const float sum) { total = sum; });
+        out[i] = static_cast<In>(collected / total);
+    }
 }
 
 // One input
@@ -1176,10 +1404,22 @@ __device__ void aligned_rms_normalize(To *out, const float *x, const float *weig
     ROW_KERNEL_4(standardize, T, lofi::Standardize<T>)                                                                 \
     ROW_KERNEL_4(standardize_gradient, T, lofi::StandardizeGradient)
 
-// Only for float, because it reads four neighbors at once
+// Only for float, because they read four neighbors at once. IN is the type of the keys and values.
 #define ALIGNED_RMS_NORMALIZE_KERNEL(NAME, TO)                                                                         \
     __global__ void NAME##_float(TO *out, const float *x, const float *weight, size_t n, float eps) {                  \
         aligned_rms_normalize(out, x, weight, n, eps);                                                                 \
+    }
+#define ATTENTION_KERNELS(OF, IN)                                                                                      \
+    __global__ void prepare_attention##OF##_float(lofi::NewToken<float, IN> token, IndexError *error) {                \
+        prepare_attention(token, error);                                                                               \
+    }                                                                                                                  \
+    __global__ void attention_parts##OF##_float(AttentionPart<float> *out, lofi::NewToken<float, IN> token,            \
+                                                size_t num_parts) {                                                    \
+        attention_parts(out, token, num_parts);                                                                        \
+    }                                                                                                                  \
+    __global__ void combine_attention##OF##_float(IN *out, const AttentionPart<float> *parts, size_t num_parts,        \
+                                                  size_t num_queries) {                                                \
+        combine_attention(out, parts, num_parts, num_queries);                                                         \
     }
 
 extern "C" {
@@ -1188,4 +1428,6 @@ KERNELS(double)
 BASIC_KERNELS(bf16)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize, float)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize_to_bf16, bf16)
+ATTENTION_KERNELS(, float)
+ATTENTION_KERNELS(_of_bf16, bf16)
 }

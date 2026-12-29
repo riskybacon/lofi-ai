@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include <lofi/shared/tensor_view.hpp>
 #include <lofi/tensor.hpp>
 
 inline void check_no_grad(const std::string_view name) {
@@ -170,4 +171,91 @@ Tensor<To, D> gated_matmul_to(const Tensor<In, D> &x, const Tensor<In, D> &gate,
         }
     }
     return silu_multiply_to<To>(matmul(x, gate), matmul(x, weight));
+}
+
+/**
+ * @brief What attention needs of a new token
+ */
+template <std::floating_point T, Device D>
+struct TokenHeads {
+    Tensor<T, D> queries; //< (heads, head_size)
+    Tensor<T, D> keys;    //< (key_value_heads, head_size)
+    Tensor<T, D> values;  //< The same
+    Tensor<T, D> query_weight;
+    Tensor<T, D> key_weight;
+    T eps;
+    Tensor<T, D> cos; //< (head_size / 2)
+    Tensor<T, D> sin;
+    Tensor<size_t, D> position; //< (1)
+};
+
+/**
+ * @brief Attention for one new token: normalize and rotate its queries and keys, put its keys and values into the
+ *        cache, and collect the values of all tokens up to this one
+ *
+ * On the GPU, these are three kernels. They know the position only when they run, so a CudaGraph works for all of them.
+ * This is only possible for float, for heads with 128 elements, and if an even number of queries shares each key.
+ *
+ * @param cached_keys, cached_values (key_value_heads, context_size, head_size)
+ * @return (heads, head_size)
+ */
+template <std::floating_point To, std::floating_point T, Device D>
+Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cached_keys, Tensor<To, D> cached_values) {
+    check_no_grad("attend_with_cache");
+    const extent_type heads = token.queries.extents();
+    const extent_type shared = token.keys.extents();
+    if (heads.size() != 2 || shared.size() != 2 || heads[1] == 0 || heads[1] % 2 != 0 || shared[1] != heads[1] ||
+        shared[0] == 0 || heads[0] % shared[0] != 0) {
+        throw std::invalid_argument("attend_with_cache: the queries and keys need the same even head size, and the "
+                                    "number of queries has to be a multiple of the number of keys");
+    }
+    const size_t n = heads[1];
+    const extent_type weights = {n};
+    const extent_type half = {n / 2};
+    if (token.values.extents() != shared || token.query_weight.extents() != weights ||
+        token.key_weight.extents() != weights || token.cos.extents() != half || token.sin.extents() != half ||
+        token.position.extents() != extent_type{1} || cached_keys.rank() != 3 ||
+        cached_keys.extents() != extent_type{shared[0], cached_keys.extents(1), n} ||
+        cached_values.extents() != cached_keys.extents()) {
+        throw std::invalid_argument("attend_with_cache: the extents don't fit together");
+    }
+
+    if constexpr (D == Device::CPU) {
+        const auto rotate = [&](const Tensor<T> &x, const Tensor<T> &weight) {
+            return rms_norm_and_rotate_to<To>(x, weight, token.eps, token.cos, token.sin);
+        };
+        const auto queries = rotate(token.queries, token.query_weight);
+        const extent_type one_token = {shared[0], 1, n};
+        cached_keys.index_copy(1, token.position, rotate(token.keys, token.key_weight).view(one_token));
+        cached_values.index_copy(1, token.position, copy_to<To>(token.values).view(one_token));
+        const Dims<Range> used = {{0, shared[0]}, {0, token.position.item() + 1}};
+        const auto scores = matmul(queries.view({shared[0], heads[0] / shared[0], n}), cached_keys.slice(used).mT());
+        const auto shares = masked_softmax_to<To>(scores, std::sqrt(static_cast<T>(n)), Tensor<T>({1}));
+        return copy_to<To>(matmul(shares, cached_values.slice(used))).view(heads);
+    } else {
+        if (n != lofi::ATTENTION_HEAD_SIZE || heads[0] / shared[0] % lofi::ATTENTION_QUERIES != 0) {
+            throw std::invalid_argument("attend_with_cache: there are only kernels for heads with 128 elements, and an "
+                                        "even number of queries for each key");
+        }
+        const auto rotated = Tensor<To, D>::empty(heads);
+        const auto out = Tensor<To, D>::empty(heads);
+        attend_with_cache(
+            out.elements(),
+            lofi::NewToken<T, To>{.queries = aligned_pointer(token.queries.elements()),
+                                  .keys = aligned_pointer(token.keys.elements()),
+                                  .values = aligned_pointer(token.values.elements()),
+                                  .query_weight = aligned_pointer(token.query_weight.elements()),
+                                  .key_weight = aligned_pointer(token.key_weight.elements()),
+                                  .eps = token.eps,
+                                  .cos = aligned_pointer(token.cos.elements()),
+                                  .sin = aligned_pointer(token.sin.elements()),
+                                  .position = token.position.elements().data + token.position.layout().offset(),
+                                  .rotated_queries = aligned_pointer(rotated.elements()),
+                                  .cached_keys = aligned_pointer(cached_keys.elements()),
+                                  .cached_values = aligned_pointer(cached_values.elements()),
+                                  .context_size = cached_keys.extents(1),
+                                  .heads = heads[0],
+                                  .key_value_heads = shared[0]});
+        return out;
+    }
 }

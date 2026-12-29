@@ -112,6 +112,49 @@ struct MatrixTimesVector {
 };
 
 /**
+ * @brief How attention for a single token is divided, see attention_parts() in kernels.cu
+ *
+ * These are compiled into the kernels, because loops with a fixed size are faster. They fit all sizes of Qwen3.
+ */
+inline constexpr size_t ATTENTION_HEAD_SIZE = 128;
+inline constexpr size_t ATTENTION_QUERIES = 2; //< That a block computes for the same keys
+
+/**
+ * @brief The queries, keys and values of a new token, and the cache with those of the tokens before it
+ *
+ * Every pointer is the start of rows with ATTENTION_HEAD_SIZE elements, one for each head, that start at multiples of
+ * 16 bytes.
+ */
+template <typename T, typename In>
+struct NewToken {
+    const T *queries;
+    const T *keys;
+    const T *values;
+    const T *query_weight; //< For the norm
+    const T *key_weight;
+    T eps;
+    const T *cos; //< Of the rotation, for half of a row
+    const T *sin;
+    const size_t *position; //< Of the token in the text
+    In *rotated_queries;    //< A result
+    In *cached_keys;        //< A row for each position, and then the next head
+    In *cached_values;
+    size_t context_size; //< The number of positions
+    size_t heads;
+    size_t key_value_heads;
+};
+
+/**
+ * @brief What a query has collected from some of the keys. The other parts have other keys.
+ */
+template <typename T>
+struct AttentionPart {
+    T max; //< Of the scores
+    T sum; //< Of exp(score - max)
+    T values[ATTENTION_HEAD_SIZE];
+};
+
+/**
  * @brief An element that could be the largest one, and where it is
  */
 template <typename T>

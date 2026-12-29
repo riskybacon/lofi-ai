@@ -116,7 +116,8 @@ template <std::floating_point T, Device D>
 struct QwenPositions {
     Tensor<T, D> cos;       //< The rotation for each token, as (tokens, head_size / 2)
     Tensor<T, D> sin;       //< The same
-    Tensor<T, D> mask;      //< (tokens, keys), with 0 where a token may use a key, and -infinity where not
+    Tensor<T, D> mask;      //< (tokens, keys), with 0 where a token may use a key, and -infinity where not. A
+                            //< single token with a cache doesn't need it.
     Tensor<size_t, D> rows; //< Where the tokens are in the text. Only needed for a cache.
 };
 
@@ -201,7 +202,9 @@ struct QwenAttention : Module {
     Tensor<T, D> operator()(const Tensor<T, D> &before, const Tensor<InProducts, D> &x,
                             const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
         const auto new_heads = matmul_each(x, queries.weight, keys.weight, values.weight);
-        const auto collected = collect(new_heads, positions, cache);
+        const auto collected = cache && x.extents(0) == 1 && x.extents(1) == 1
+                                   ? collect_for_one(new_heads, positions, *cache)
+                                   : collect(new_heads, positions, cache);
         return matmul_add(collected.view({x.extents(0), x.extents(1), heads * head_size}), projection.weight, before);
     }
 
@@ -247,6 +250,26 @@ struct QwenAttention : Module {
                                           std::sqrt(static_cast<T>(head_size)), positions.mask);
         const auto collected = matmul(shares.view({batch, key_value_heads, rows, num_keys}), all_values);
         return copy_to<InProducts>(collected.view({batch, heads, tokens, head_size}).transpose(1, 2));
+    }
+
+    /**
+     * @brief The same for the next token of a text, which is faster and needs no mask
+     */
+    Tensor<InProducts, D> collect_for_one(const std::array<Tensor<T, D>, 3> &new_heads,
+                                          const QwenPositions<T, D> &positions, QwenCache<D, InProducts> &cache) const {
+        const auto divide = [&](const Tensor<T, D> &all, const size_t num_heads) {
+            return all.view({num_heads, head_size});
+        };
+        const TokenHeads<T, D> token{.queries = divide(new_heads[0], heads),
+                                     .keys = divide(new_heads[1], key_value_heads),
+                                     .values = divide(new_heads[2], key_value_heads),
+                                     .query_weight = query_norm.weight,
+                                     .key_weight = key_norm.weight,
+                                     .eps = query_norm.eps,
+                                     .cos = positions.cos.view({head_size / 2}),
+                                     .sin = positions.sin.view({head_size / 2}),
+                                     .position = positions.rows};
+        return attend_with_cache(token, cache.keys.select(0, 0), cache.values.select(0, 0));
     }
 
   public:

@@ -135,7 +135,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 64> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 70> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -183,6 +183,12 @@ inline constexpr std::array<std::string_view, 64> kernel_operations = {"accumula
                                                                        "masked_softmax_to_bf16",
                                                                        "aligned_rms_normalize",
                                                                        "aligned_rms_normalize_to_bf16",
+                                                                       "prepare_attention",
+                                                                       "prepare_attention_of_bf16",
+                                                                       "attention_parts",
+                                                                       "attention_parts_of_bf16",
+                                                                       "combine_attention",
+                                                                       "combine_attention_of_bf16",
                                                                        "multiply_with_vector",
                                                                        "gated_multiply_with_vector",
                                                                        "gated_multiply_with_vector_to_bf16",
@@ -210,8 +216,9 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 2> float_kernel_operations = {"aligned_rms_normalize",
-                                                                            "aligned_rms_normalize_to_bf16"};
+inline constexpr std::array<std::string_view, 8> float_kernel_operations = {
+    "aligned_rms_normalize", "aligned_rms_normalize_to_bf16", "prepare_attention", "prepare_attention_of_bf16",
+    "attention_parts",       "attention_parts_of_bf16",       "combine_attention", "combine_attention_of_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -864,6 +871,20 @@ inline void matmul_plus(const Elements<float, Device::CUDA> &out, const Elements
 }
 
 /**
+ * @brief The elements as a pointer, for kernels that read or write 16 bytes at once. Throws if they aren't in order
+ *        and without gaps, or don't start at a multiple of 16 bytes.
+ */
+template <typename T>
+T *aligned_pointer(const Elements<T, Device::CUDA> &x) {
+    T *const first = x.data + x.layout.offset();
+    if (!x.layout.is_compact() || reinterpret_cast<uintptr_t>(first) % 16 != 0) {
+        throw std::invalid_argument("this operation needs elements without gaps, at a multiple of 16 bytes. copy() "
+                                    "creates them.");
+    }
+    return first;
+}
+
+/**
  * @brief The index of the largest element along an axis, see the version for the CPU
  */
 template <typename T>
@@ -915,6 +936,31 @@ inline void check_index_error() {
                                             "{} elements, so its result is wrong",
                                             error.index, error.size));
     }
+}
+
+/**
+ * @brief Attention for a new token, with the keys and values of the tokens before it, see attend_with_cache()
+ *
+ * The number of keys comes from GPU memory, so a CudaGraph with this works for each token of a text.
+ *
+ * @param out A row for each query
+ */
+template <typename In>
+void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewToken<float, In> &token) {
+    // Two blocks for each core, so that all of the GPU is busy
+    const size_t groups = token.heads / lofi::ATTENTION_QUERIES;
+    const size_t num_parts = std::max<size_t>(1, 2 * num_cores() / groups);
+    const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(token.heads * num_parts);
+    const auto *const all_parts = static_cast<const lofi::AttentionPart<float> *>(parts.get());
+
+    constexpr bool is_bf16 = std::same_as<In, std::bfloat16_t>;
+    constexpr unsigned threads = lofi::THREADS_PER_BLOCK;
+    launch(find_kernel<float>(is_bf16 ? "prepare_attention_of_bf16" : "prepare_attention"),
+           (token.heads + 2 * token.key_value_heads) * 32, token, index_error());
+    launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), groups * num_parts,
+                  threads, parts.get(), token, num_parts);
+    launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"),
+           token.heads * lofi::ATTENTION_HEAD_SIZE, aligned_pointer(out), all_parts, num_parts, token.heads);
 }
 
 /**
