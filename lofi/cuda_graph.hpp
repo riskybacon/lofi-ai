@@ -42,6 +42,7 @@ class CudaGraph {
         get_kernel(0);
         cublas_handle();
         index_error();
+        prefers_tiled_products();
         Memory<Device::CUDA>::allocate<char>(1);
 
         // The default stream can't be recorded

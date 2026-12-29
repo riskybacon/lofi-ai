@@ -259,6 +259,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   a softmax. A kernel can read numbers that change, like a position, from GPU memory. A graph then works for all of them.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
+- `LOFI_MATMUL=tiles` or `LOFI_MATMUL=cublas` chooses between our matmul in BF16 and cuBLAS. Without it, each program measures
+  which one is faster on its GPU. Compare only direct neighbors in such a measurement, because the clock of the GPU changes.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
   tiles have to be known when the kernels are compiled, so compile several and choose one when the program runs.
 - Test the values in `test/test_tensor.cpp` and the gradients with `check_gradient()` in
@@ -294,7 +296,8 @@ CPU first, then CUDA. Update this list when a step is done.
       matrices, cuBLAS is 1.2 times faster.
 - [x] `matmul` of tensors in BF16, with gradients. It uses our kernels for sums with up to 512 terms, or 1,024 if there are
       at least 128 rows, and cuBLAS for longer ones. For 10,000 random sizes, this was 5% slower than the best choice on
-      average, and always using cuBLAS 34%.
+      average, and always using cuBLAS 34%. On an A100, cuBLAS was faster for 244 of 250 sizes, so a program measures
+      both when it uses them for the first time, see `prefers_tiled_products()`.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch

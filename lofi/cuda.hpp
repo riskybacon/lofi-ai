@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <map>
@@ -867,12 +869,33 @@ bool gated_multiply_with_vector(const std::optional<VectorProduct<To, float>> &g
 }
 
 /**
- * @brief out += a @ b for num matrices in BF16, or out = a @ b, see the version for the CPU
+ * @brief out += a @ b for num matrices in BF16 with cuBLAS, or out = a @ b
  */
-inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
-                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &a,
-                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &b, const int m, const int n, const int k,
-                         const size_t num, const Before before) {
+inline void cublas_products(const BlasMatrices<float, Device::CUDA> &out,
+                            const BlasMatrices<std::bfloat16_t, Device::CUDA> &a,
+                            const BlasMatrices<std::bfloat16_t, Device::CUDA> &b, const int m, const int n, const int k,
+                            const size_t num, const Before before) {
+    const auto gemm = [](const cublasHandle_t handle, const cublasOperation_t a_order, const cublasOperation_t b_order,
+                         const int m, const int n, const int k, const float *alpha, const std::bfloat16_t *a,
+                         const int a_stride, const ssize_t a_distance, const std::bfloat16_t *b, const int b_stride,
+                         const ssize_t b_distance, const float *beta, float *out, const int out_stride,
+                         const ssize_t out_distance, const int num) {
+        return cublasGemmStridedBatchedEx(handle, a_order, b_order, m, n, k, alpha, a, CUDA_R_16BF, a_stride,
+                                          a_distance, b, CUDA_R_16BF, b_stride, b_distance, beta, out, CUDA_R_32F,
+                                          out_stride, out_distance, num, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+    };
+    cublas_products(out, a, b, m, n, k, num, before, gemm);
+}
+
+/**
+ * @brief out = a @ b for num matrices in BF16 with our kernels
+ *
+ * @return Whether there is a kernel for these layouts
+ */
+inline bool tiled_products(const BlasMatrices<float, Device::CUDA> &out,
+                           const BlasMatrices<std::bfloat16_t, Device::CUDA> &a,
+                           const BlasMatrices<std::bfloat16_t, Device::CUDA> &b, const int m, const int n, const int k,
+                           const size_t num) {
     // The rows and columns in memory. If a matrix is transposed, its columns are next to each other.
     const auto view = []<typename T>(const BlasMatrices<T, Device::CUDA> &x, const int rows, const int columns,
                                      const size_t num) {
@@ -889,6 +912,105 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
     const bool transposed_a = a.as.order == CblasTrans;
     const bool transposed_b = b.as.order == CblasTrans;
 
+    if ((transposed_a && transposed_b) || !a_view.has_aligned_rows() || !b_view.has_aligned_rows()) {
+        return false;
+    }
+    const auto launch = [&]<size_t Small, size_t Large>() {
+        launch_matmul<Small, Large>(view(out, m, n, num), a_view, b_view, num, static_cast<size_t>(m),
+                                    static_cast<size_t>(n), static_cast<size_t>(k));
+    };
+    if (transposed_a) {
+        launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_a"),
+                                   find_kernel<float>("large_matmul_of_transposed_a")>();
+    } else if (transposed_b) {
+        launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_b"),
+                                   find_kernel<float>("large_matmul_of_transposed_b")>();
+    } else {
+        launch.template
+        operator()<find_kernel<float>("aligned_matmul_of_bf16"), find_kernel<float>("large_matmul_of_bf16")>();
+    }
+    return true;
+}
+
+/**
+ * @brief How long our kernels take for matrix products in BF16, compared with cuBLAS. Measured on this GPU.
+ *
+ * On an Orin, this needs about 0.13 s.
+ */
+inline double measure_tiled_products() {
+    // Large enough to take longer than starting them
+    struct Size {
+        int m, n, k;
+    };
+    constexpr std::array sizes = {Size{1024, 1024, 256}, Size{512, 2048, 512}, Size{512, 2048, 1024}};
+    constexpr size_t max_elements = 2048 * 1024;
+    const auto out = Memory<Device::CUDA>::allocate<float>(max_elements);
+    const auto in = Memory<Device::CUDA>::allocate<std::bfloat16_t>(max_elements);
+    check_cuda(cudaMemset(in.get(), 0, max_elements * sizeof(std::bfloat16_t)));
+
+    const auto time = [&](const Size &size, const bool tiled) {
+        const auto [m, n, k] = size;
+        const BlasMatrices<float, Device::CUDA> result{static_cast<float *>(out.get()), {CblasNoTrans, n}, 0};
+        const BlasMatrices<std::bfloat16_t, Device::CUDA> a{
+            static_cast<std::bfloat16_t *>(in.get()), {CblasNoTrans, k}, 0};
+        const BlasMatrices<std::bfloat16_t, Device::CUDA> b{a.data, {CblasTrans, k}, 0};
+        check_cuda(cudaDeviceSynchronize());
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 4; ++i) {
+            if (!tiled || !tiled_products(result, a, b, m, n, k, 1)) {
+                cublas_products(result, a, b, m, n, k, 1, Before::Overwrite);
+            }
+        }
+        check_cuda(cudaDeviceSynchronize());
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    double product = 1;
+    for (const Size &size : sizes) {
+        time(size, true); // The first calls take longer
+        time(size, false);
+        // The clock of the GPU gets faster meanwhile, so only runs right after each other can be compared
+        std::array<double, 11> ratios;
+        for (double &ratio : ratios) {
+            const double before = time(size, true);
+            const double cublas = time(size, false);
+            ratio = (before + time(size, true)) / 2 / cublas;
+        }
+        std::ranges::sort(ratios);
+        product *= ratios[ratios.size() / 2];
+    }
+    return std::pow(product, 1.0 / sizes.size());
+}
+
+/**
+ * @brief Whether matmul in BF16 uses our kernels for the sizes that suit them, or always cuBLAS
+ *
+ * This depends on the GPU, so the first call measures it. The answer stays the same until the program ends, because
+ * the results of both are rounded differently. The environment variable LOFI_MATMUL, which can be "tiles" or "cublas",
+ * chooses without a measurement.
+ */
+inline bool prefers_tiled_products() {
+    static const bool prefers = [] {
+        if (const char *const choice = std::getenv("LOFI_MATMUL")) {
+            const std::string_view name = choice;
+            if (name != "tiles" && name != "cublas") {
+                throw std::invalid_argument(std::format("LOFI_MATMUL has to be tiles or cublas, and not {}", name));
+            }
+            return name == "tiles";
+        }
+        // On an Orin, this was 0.84 to 0.93 in 70 processes. On an A100, where cuBLAS is faster for almost all sizes,
+        // our kernels took 1.2 to 1.5 times as long for similar ones.
+        return measure_tiled_products() < 1.1;
+    }();
+    return prefers;
+}
+
+/**
+ * @brief out += a @ b for num matrices in BF16, or out = a @ b, see the version for the CPU
+ */
+inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
+                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &a,
+                         const BlasMatrices<std::bfloat16_t, Device::CUDA> &b, const int m, const int n, const int k,
+                         const size_t num, const Before before) {
     const std::bfloat16_t *const row = a.data;
     if (m == 1 && num == 1 && before == Before::Overwrite &&
         multiply_with_vector<float>(
@@ -900,35 +1022,12 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
     // 10,000 random sizes, this was 5% slower than the best choice on average. With few rows and more than 512 terms,
     // cuBLAS is only slower to start, which doesn't matter in a CudaGraph. For some sizes, it is much slower than for
     // larger ones: 512 x 1024 times 1024 x 3072 took 273 us, and 151 us with our kernels.
-    const bool is_ours_faster = k <= 512 || (k <= 1024 && m >= 128);
-    if (is_ours_faster && before == Before::Overwrite && !(transposed_a && transposed_b) && a_view.has_aligned_rows() &&
-        b_view.has_aligned_rows()) {
-        const auto launch = [&]<size_t Small, size_t Large>() {
-            launch_matmul<Small, Large>(view(out, m, n, num), a_view, b_view, num, static_cast<size_t>(m),
-                                        static_cast<size_t>(n), static_cast<size_t>(k));
-        };
-        if (transposed_a) {
-            launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_a"),
-                                       find_kernel<float>("large_matmul_of_transposed_a")>();
-        } else if (transposed_b) {
-            launch.template operator()<find_kernel<float>("aligned_matmul_of_transposed_b"),
-                                       find_kernel<float>("large_matmul_of_transposed_b")>();
-        } else {
-            launch.template
-            operator()<find_kernel<float>("aligned_matmul_of_bf16"), find_kernel<float>("large_matmul_of_bf16")>();
-        }
+    const bool suits_tiles = k <= 512 || (k <= 1024 && m >= 128);
+    if (suits_tiles && before == Before::Overwrite && prefers_tiled_products() &&
+        tiled_products(out, a, b, m, n, k, num)) {
         return;
     }
-    const auto gemm = [](const cublasHandle_t handle, const cublasOperation_t a_order, const cublasOperation_t b_order,
-                         const int m, const int n, const int k, const float *alpha, const std::bfloat16_t *a,
-                         const int a_stride, const ssize_t a_distance, const std::bfloat16_t *b, const int b_stride,
-                         const ssize_t b_distance, const float *beta, float *out, const int out_stride,
-                         const ssize_t out_distance, const int num) {
-        return cublasGemmStridedBatchedEx(handle, a_order, b_order, m, n, k, alpha, a, CUDA_R_16BF, a_stride,
-                                          a_distance, b, CUDA_R_16BF, b_stride, b_distance, beta, out, CUDA_R_32F,
-                                          out_stride, out_distance, num, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
-    };
-    cublas_products(out, a, b, m, n, k, num, before, gemm);
+    cublas_products(out, a, b, m, n, k, num, before);
 }
 
 /**
