@@ -228,6 +228,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
   prepared the next input.
+- A batch of matrices only needs one kernel if its layout allows it. If several matrices are multiplied with the same one,
+  make them rows of one matrix. The products with the cache of Qwen3 then took 1.0 instead of 3.2 ms per token.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
@@ -279,7 +281,7 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for
       `float`, because it was slower than `std::exp` for `double`. `Tensor::exp()` still uses `std::exp`.
 - [x] Qwen3-0.6B from Hugging Face, with weights in BF16 and the same results.
-- [x] A cache for the keys and values of attention, for Qwen3. A token takes 13.8 ms with a context of 1,024. The matrix
+- [x] A cache for the keys and values of attention, for Qwen3. A token takes 11.2 ms with a context of 1,024. The matrix
       products with weights need 7.8 ms of that. The small GPTs don't have one, because they add the position to each
       token, so it would only work until the context is full.
 - [x] The tokenizer of Qwen3, and a program that continues a text.

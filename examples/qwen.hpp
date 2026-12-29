@@ -209,22 +209,24 @@ struct QwenAttention : Module {
         const auto k = rotate(key_norm(divide(keys(x_in), key_value_heads)), positions.cos, positions.sin);
         const auto v = divide(values(x_in), key_value_heads).copy();
 
-        // The heads with queries that share keys and values are a dimension of their own, so that these are repeated
-        const auto q_in = q.view({batch, key_value_heads, shared_by, tokens, head_size}).template to<InProducts>();
+        // Queries that share keys are rows of the same matrix, so that a product needs only one kernel for all heads
+        const size_t rows = shared_by * tokens;
+        const auto q_in = q.view({batch, key_value_heads, rows, head_size}).template to<InProducts>();
         const size_t num_keys = positions.mask.extents(1);
         const auto with_earlier = [&](Tensor<InProducts, D> x, Tensor<InProducts, D> *earlier) {
             if (earlier) {
                 earlier->index_copy(2, positions.rows, x);
                 x = *earlier;
             }
-            return x.view({batch, key_value_heads, 1, x.extents(2), head_size})
-                .slice({{0, batch}, {0, key_value_heads}, {0, 1}, {0, num_keys}});
+            return x.slice({{0, batch}, {0, key_value_heads}, {0, num_keys}});
         };
         const auto k_in = with_earlier(k.template to<InProducts>(), cache ? &cache->keys : nullptr);
         const auto v_in = with_earlier(v.template to<InProducts>(), cache ? &cache->values : nullptr);
 
         const auto scores = matmul(q_in, k_in.mT()) / std::sqrt(static_cast<T>(head_size));
-        const auto collected = matmul((scores + positions.mask).softmax(4).template to<InProducts>(), v_in);
+        const auto masked = scores.view({batch, key_value_heads, shared_by, tokens, num_keys}) + positions.mask;
+        const auto shares = masked.softmax(4).view({batch, key_value_heads, rows, num_keys});
+        const auto collected = matmul(shares.template to<InProducts>(), v_in);
         const auto by_token = collected.view({batch, heads, tokens, head_size}).transpose(1, 2).copy();
         return projection(by_token.view({batch, tokens, heads * head_size}));
     }
