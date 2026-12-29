@@ -34,25 +34,26 @@ void write_text(const std::filesystem::path &folder, const std::string &text, co
     }
     const size_t end = tokenizer.special_token("<|endoftext|>");
     const QwenModel<float, device, InProducts> model(folder);
-    QwenGenerator generator(model, context_size);
+    QwenGenerator generator(model, {.context_size = context_size});
 
     // Always the most likely token, so the same text always continues in the same way
     using Clock = std::chrono::steady_clock;
     std::cout << text << std::flush;
     const auto start = Clock::now();
-    auto after_prompt = start;
+    const size_t number = generator.add(prompt);
+    generator.most_likely(number); // Waits for the GPU
+    const auto after_prompt = Clock::now();
     size_t num_written = 0;
-    for (std::vector<size_t> next = prompt; num_written < count;) {
-        generator.append(next);
-        const size_t token = generator.most_likely();
-        if (num_written++ == 0) {
-            after_prompt = Clock::now();
-        }
+    while (num_written < count) {
+        const size_t token = generator.most_likely(number);
+        ++num_written;
         if (token == end) {
             break;
         }
+        if (num_written < count) {
+            generator.decode(); // Adds this token, and computes the next one while this one is printed
+        }
         std::cout << tokenizer.decode(token) << std::flush;
-        next = {token};
     }
     const auto milliseconds = [](const Clock::duration time) {
         return std::chrono::duration<double, std::milli>(time).count();

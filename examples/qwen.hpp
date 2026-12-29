@@ -167,6 +167,13 @@ struct QwenCache {
 
     QwenCache(const QwenConfig &config, const size_t num_places, const size_t context_size)
         : keys({num_places, config.key_value_heads, context_size, config.head_size}), values(keys.extents()) {}
+
+    QwenCache(const Tensor<InProducts, D> &keys, const Tensor<InProducts, D> &values) : keys(keys), values(values) {}
+
+    /**
+     * @brief A view of the cache of a single text
+     */
+    QwenCache place(const size_t i) const { return {keys.slice({{i, i + 1}}), values.slice({{i, i + 1}})}; }
 };
 
 /**

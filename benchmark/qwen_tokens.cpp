@@ -1,7 +1,9 @@
 /**
  * @brief Measures how fast Qwen3 reads a prompt and writes tokens on the GPU
  *
- * Usage: qwen_tokens FOLDER, with config.json and model.safetensors
+ * Usage: qwen_tokens FOLDER [numbers of texts]
+ *
+ * The folder has config.json and model.safetensors. With `8 64`, it also writes 8 and then 64 texts at once in BF16.
  */
 #include <algorithm>
 #include <chrono>
@@ -10,6 +12,7 @@
 #include <iostream>
 #include <span>
 #include <stdfloat>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -33,49 +36,71 @@ double median_time(const auto &func, const int num_calls) {
     return times[num_calls / 2];
 }
 
+/**
+ * @brief The time per token of each text while their last tokens are written, in milliseconds
+ */
+double time_per_token(auto &generator, const size_t num_texts, const size_t text_size) {
+    constexpr int num_tokens = 80;
+    const std::vector<size_t> tokens(text_size, 1000);
+    std::vector<size_t> texts;
+    for (size_t i = 0; i < num_texts; ++i) {
+        texts.push_back(generator.add(std::span(tokens).first(text_size - 2 * num_tokens)));
+    }
+    const double time = median_time([&] { generator.decode(); }, num_tokens);
+    for (const size_t text : texts) {
+        generator.remove(text);
+    }
+    return time;
+}
+
 template <typename InProducts>
-void measure(const std::filesystem::path &folder, const std::string_view name) {
+void measure(const std::filesystem::path &folder, const std::string_view name, const std::vector<size_t> &batches) {
     no_grad ng_;
     const QwenModel<float, Device::CUDA, InProducts> model(folder);
-    QwenGenerator generator(model, 4096);
-    const std::vector<size_t> prompt(128, 1000);
-    const double read_time = median_time(
-        [&] {
-            generator.clear();
-            generator.append(prompt);
-            generator.most_likely();
-        },
-        10);
-    std::cout << std::format("{:<5} prompt of {} tokens: {:5.1f} ms", name, prompt.size(), read_time) << std::endl;
-
-    // A token needs the keys and values of the whole text, so the length of the text matters
-    constexpr int num_tokens = 80;
-    for (const size_t text_size : {256, 1024, 4096}) {
-        while (generator.size() + 2 * num_tokens < text_size) {
-            const size_t left = text_size - 2 * num_tokens - generator.size();
-            generator.append(std::span(prompt).first(std::min(left, prompt.size())));
-        }
-        size_t token = 1000;
-        const double write_time = median_time(
+    {
+        QwenGenerator generator(model, {.context_size = 4096});
+        const std::vector<size_t> prompt(128, 1000);
+        const double read_time = median_time(
             [&] {
-                generator.append({&token, 1});
-                token = generator.most_likely();
+                const size_t text = generator.add(prompt);
+                generator.most_likely(text); // Waits for the GPU
+                generator.remove(text);
             },
-            num_tokens);
-        std::cout << std::format(
-                         "{:<5} at the end of a text with {:4} tokens: {:5.2f} ms per token, {:3.0f} tokens per "
-                         "second",
-                         name, text_size, write_time, 1000 / write_time)
-                  << std::endl;
+            10);
+        std::cout << std::format("{:<5} prompt of {} tokens: {:5.1f} ms", name, prompt.size(), read_time) << std::endl;
+
+        // A token needs the keys and values of the whole text, so the length of the text matters
+        for (const size_t text_size : {256, 1024, 4096}) {
+            const double time = time_per_token(generator, 1, text_size);
+            std::cout << std::format("{:<5} at the end of a text with {:4} tokens: {:5.2f} ms per token, {:3.0f} "
+                                     "tokens per second",
+                                     name, text_size, time, 1000 / time)
+                      << std::endl;
+        }
+    }
+    if (!batches.empty()) {
+        QwenGenerator generator(model, {.max_texts = std::ranges::max(batches), .context_size = 1024});
+        for (const size_t num_texts : batches) {
+            const double time = time_per_token(generator, num_texts, 1024);
+            std::cout << std::format("{:<5} at the end of {:3} texts with 1024 tokens: {:5.2f} ms per token, {:4.0f} "
+                                     "tokens per second",
+                                     name, num_texts, time, 1000 / time * static_cast<double>(num_texts))
+                      << std::endl;
+        }
     }
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: " << argv[0] << " FOLDER, with config.json and model.safetensors" << std::endl;
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " FOLDER [numbers of texts], with config.json and model.safetensors"
+                  << std::endl;
         return 1;
     }
-    measure<float>(argv[1], "float");
-    measure<std::bfloat16_t>(argv[1], "BF16");
+    std::vector<size_t> batches;
+    for (int i = 2; i < argc; ++i) {
+        batches.push_back(std::stoul(argv[i]));
+    }
+    measure<float>(argv[1], "float", {});
+    measure<std::bfloat16_t>(argv[1], "BF16", batches);
     return 0;
 }

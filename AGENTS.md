@@ -66,7 +66,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
   views. Run it before and after a change to their formulas or to `compute_rows()`.
 - `build/benchmark/qwen_tokens` measures how fast Qwen3 reads a prompt and writes tokens on the GPU. It needs the folder
-  of the model.
+  of the model. With `8 64` after it, it also writes 8 and then 64 texts at once.
 - `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
   compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
@@ -112,7 +112,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/qwen.hpp` | Qwen3, a language model whose weights come from Hugging Face |
-| `examples/qwen_generator.hpp` | Continues a text with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
+| `examples/qwen_generator.hpp` | Continues several texts at once with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
 | `examples/qwen_tokenizer.hpp`, `examples/unicode.hpp` | Divides a text into the tokens of Qwen3 |
 | `examples/unicode_tables.hpp` | Kinds of characters. Created by `examples/make_unicode_tables.py`, so don't change it by hand. |
 | `examples/qwen.cpp` | A program that continues a text with Qwen3 |
