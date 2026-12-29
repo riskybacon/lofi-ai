@@ -976,7 +976,9 @@ void test_attend_with_cache() {
             // CPU also rounds the shares, so the results are a bit more different.
             constexpr bool is_float = std::same_as<To, float>;
             constexpr float step = is_float ? 0 : 1.f / 128;
-            is_equal(are_near(result, expected, is_float ? 1e-4 : 0.02, step), true);
+            // In float, larger scores have larger rounding errors, on both devices.
+            const float float_error = scale > 1 ? 3e-4f : 1e-4f;
+            is_equal(are_near(result, expected, is_float ? float_error : 0.02f, step), true);
             is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, step), true);
             is_equal(gpu_values.template to<CPU>(), values);
         };
