@@ -121,6 +121,10 @@ python3 ../test/pytorch/compare_random_programs.py ./test/pytorch/run_programs 7
 
 See MACOS.md for MacOS specific instructions.
 
+To use the library in your own program, include its headers and link to OpenBLAS.
+Compile with `-std=c++23 -O3 -fopenmp -fno-math-errno`. The last one lets the
+compiler use vector instructions for square roots, which makes `Adam` faster.
+
 ### ⏱️ Performance
 
 Use an OpenBLAS that was built with OpenMP. The one that Ubuntu installs by

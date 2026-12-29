@@ -7,7 +7,9 @@ endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp")
+# Without -fno-math-errno, std::sqrt() of a negative number has to set errno, which nothing here reads. The compiler
+# then can't use vector instructions for it, and Adam was 4 times slower on x86.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp -fno-math-errno")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(LOFI_INCLUDE_DIR ${PROJECT_SOURCE_DIR})
