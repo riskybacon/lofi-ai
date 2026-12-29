@@ -208,6 +208,19 @@ struct SiluGradient {
 };
 
 /**
+ * @brief For a layer where x decides how much of y is used
+ */
+struct SiluMultiply {
+    static constexpr const char *name = "silu_multiply";
+
+    template <std::floating_point T>
+    constexpr T operator()(const T x, const T y) const {
+        const T share = Silu{}(x);
+        return share * y;
+    }
+};
+
+/**
  * @brief Rotates the point (x, y) around (0, 0), by an angle with this cosine and sine
  */
 struct Rotate {

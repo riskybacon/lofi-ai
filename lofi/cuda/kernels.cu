@@ -820,6 +820,28 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
         compute_rows(func, n, team_size, a, b, c, d);                                                                  \
     }
 
+// Several operations at once, see lofi/fused.hpp. The result has the type TO.
+#define SILU_MULTIPLY_KERNEL(NAME, T, TO)                                                                              \
+    __global__ void NAME##_##T(TensorView<TO> out, TensorView<const T> x, TensorView<const T> y,                       \
+                               lofi::SiluMultiply func) {                                                              \
+        elementwise(func, out, x, y);                                                                                  \
+    }
+#define RMS_NORMALIZE_KERNEL(NAME, T, TO)                                                                              \
+    __global__ void NAME##_##T(TensorRows<TO> out, TensorRows<T> x, TensorRows<T> weight, size_t n,                    \
+                               unsigned team_size, lofi::RmsNormalize<T> func) {                                       \
+        compute_rows(func, n, team_size, out, x, weight);                                                              \
+    }
+#define RMS_NORMALIZE_AND_ROTATE_KERNEL(NAME, T, TO)                                                                   \
+    __global__ void NAME##_##T(TensorRows<TO> out, TensorRows<T> x, TensorRows<T> weight, TensorRows<T> cos,           \
+                               TensorRows<T> sin, size_t n, unsigned team_size, lofi::RmsNormalizeAndRotate<T> func) { \
+        compute_rows(func, n, team_size, out, x, weight, cos, sin);                                                    \
+    }
+#define MASKED_SOFTMAX_KERNEL(NAME, T, TO)                                                                             \
+    __global__ void NAME##_##T(TensorRows<TO> out, TensorRows<T> x, TensorRows<T> mask, size_t n, unsigned team_size,  \
+                               lofi::MaskedSoftmax<T> func) {                                                          \
+        compute_rows(func, n, team_size, out, x, mask);                                                                \
+    }
+
 // Products with tensor cores, for inputs with the element type IN. The others are the numbers of a MatmulConfig.
 #define MATMUL_KERNEL(NAME, T, IN, ...)                                                                                \
     __global__ void NAME##_##T(MatrixView<T> out, MatrixView<const IN> a, MatrixView<const IN> b,                      \
@@ -900,7 +922,14 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     ROW_KERNEL_3(softmax_gradient, T, lofi::SoftmaxGradient)                                                           \
     ROW_KERNEL_2(log_softmax, T, lofi::LogSoftmax)                                                                     \
     ROW_KERNEL_3(log_softmax_gradient, T, lofi::LogSoftmaxGradient)                                                    \
-    ROW_KERNEL_3(rms_normalize, T, lofi::RmsNormalize<T>)                                                              \
+    SILU_MULTIPLY_KERNEL(silu_multiply, T, T)                                                                          \
+    SILU_MULTIPLY_KERNEL(silu_multiply_to_bf16, T, bf16)                                                               \
+    RMS_NORMALIZE_KERNEL(rms_normalize, T, T)                                                                          \
+    RMS_NORMALIZE_KERNEL(rms_normalize_to_bf16, T, bf16)                                                               \
+    RMS_NORMALIZE_AND_ROTATE_KERNEL(rms_normalize_and_rotate, T, T)                                                    \
+    RMS_NORMALIZE_AND_ROTATE_KERNEL(rms_normalize_and_rotate_to_bf16, T, bf16)                                         \
+    MASKED_SOFTMAX_KERNEL(masked_softmax, T, T)                                                                        \
+    MASKED_SOFTMAX_KERNEL(masked_softmax_to_bf16, T, bf16)                                                             \
     ROW_KERNEL_4(standardize, T, lofi::Standardize<T>)                                                                 \
     ROW_KERNEL_4(standardize_gradient, T, lofi::StandardizeGradient)
 

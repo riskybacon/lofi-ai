@@ -74,8 +74,8 @@ void test_weights(const std::filesystem::path &folder) {
 /**
  * @brief The output of each layer, and of the parts of the first one, with the names in the files
  */
-template <typename Model>
-Outputs run_layers(const Model &model, const Tensor<size_t, device> &tokens) {
+template <typename InProducts>
+Outputs run_layers(const Qwen<float, device, InProducts> &model, const Tensor<size_t, device> &tokens) {
     Outputs out;
     const auto keep = [&out](const std::string &name, const Tensor<float, device> &x) {
         out.emplace_back(name, x.squeeze({0}).template to<Device::CPU>());
@@ -99,11 +99,11 @@ Outputs run_layers(const Model &model, const Tensor<size_t, device> &tokens) {
     keep("first.self_attn.v_proj", first.attention.values(normed));
     keep("first.self_attn.q_norm", first.attention.query_norm(divide(queries)));
     keep("first.self_attn.k_norm", first.attention.key_norm(divide(keys)));
-    const auto collected = first.attention(normed, positions);
+    const auto collected = first.attention(normed.template to<InProducts>(), positions);
     keep("first.self_attn.o_proj", collected);
     const auto second_norm = first.mlp_norm(h + collected);
     keep("first.post_attention_layernorm", second_norm);
-    keep("first.mlp", first.mlp(second_norm));
+    keep("first.mlp", first.mlp(second_norm.template to<InProducts>()));
 
     for (size_t i = 0; i < model.blocks.size(); ++i) {
         h = model.blocks[i](h, positions);

@@ -5,10 +5,12 @@
 #include <limits>
 #include <random>
 #include <stdfloat>
+#include <type_traits>
 #include <vector>
 
 #include <lofi/cuda.hpp>
 #include <lofi/cuda_graph.hpp>
+#include <lofi/fused.hpp>
 #include <lofi/nn.hpp>
 #include <lofi/optim.hpp>
 #include <lofi/tensor.hpp>
@@ -682,6 +684,74 @@ void test_rows() {
 }
 
 /**
+ * @brief The operations in lofi/fused.hpp have to compute the same as the separate ones, which the CPU uses
+ */
+template <typename T>
+void test_fused() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    // func(x, y, cos, type) gets the same tensors on both devices, and returns a tensor with this type
+    const auto check = [](const auto &func, const auto &...x) {
+        const auto on_gpu = func(std::type_identity<T>{}, x.template to<CUDA>()...);
+        is_close(on_gpu.template to<CPU>(), func(std::type_identity<T>{}, x...));
+        // Only the end is rounded, so this is exactly the same as rounding the result
+        const auto rounded = func(std::type_identity<Bf16>{}, x.template to<CUDA>()...);
+        is_equal(rounded.template to<CPU>(), on_gpu.template to<Bf16>().template to<CPU>());
+        is_equal(rounded.view({rounded.size()}).size(), rounded.size()); // Throws if there are gaps
+    };
+    const auto random = [](const extent_type &extents) { return Tensor<T>::randn(extents, gen); };
+    for (const size_t n : {2, 8, 34, 128, 600}) {
+        for (const size_t rows : {1, 3, 70}) {
+            const auto x = random({2, rows, 4, n});
+            const auto weight = random({n});
+            check([]<typename To>(std::type_identity<To>, const auto &x) { return copy_to<To>(x.transpose(1, 2)); }, x);
+            check([]<typename To>(std::type_identity<To>, const auto &x,
+                                  const auto &weight) { return rms_norm_to<To>(x, weight, T(0.01)); },
+                  x, weight);
+            // Like in attention, with a rotation for each row, and gaps between the rows
+            check(
+                []<typename To>(std::type_identity<To>, const auto &x, const auto &weight, const auto &cos,
+                                const auto &sin) {
+                    return rms_norm_and_rotate_to<To>(x.transpose(1, 2), weight, T(0.01), cos, sin);
+                },
+                x, weight, random({rows, n / 2}), random({rows, n / 2}));
+            const auto mask = random({rows, 1, n});
+            mask.slice({{0, rows}, {0, 1}, {n / 2, n - 1}}) = -std::numeric_limits<T>::infinity();
+            check([]<typename To>(std::type_identity<To>, const auto &x,
+                                  const auto &mask) { return masked_softmax_to<To>(x * 5, T(3), mask); },
+                  x, mask);
+            check([]<typename To>(std::type_identity<To>, const auto &x,
+                                  const auto &y) { return silu_multiply_to<To>(x, y); },
+                  x, random({4, 1}));
+            // Rows that are columns in memory
+            check(
+                []<typename To>(std::type_identity<To>, const auto &x, const auto &mask) {
+                    return masked_softmax_to<To>(x.view({x.size() / 4, 4}).mT(), T(2), mask);
+                },
+                x, random({x.size() / 4}));
+            check(
+                []<typename To>(std::type_identity<To>, const auto &x, const auto &weight) {
+                    return rms_norm_to<To>(x.view({x.size() / 4, 4}).mT(), weight, T(1));
+                },
+                x, random({x.size() / 4}));
+        }
+    }
+
+    const auto x = random({2, 4}).template to<CUDA>();
+    const auto two = random({2}).template to<CUDA>();
+    const auto three = random({3}).template to<CUDA>();
+    const auto four = random({4}).template to<CUDA>();
+    throws_exception(std::invalid_argument, rms_norm_to<T>(x, three, T(1)));
+    throws_exception(std::invalid_argument, rms_norm_and_rotate_to<T>(x, three, T(1), two, two));
+    throws_exception(std::invalid_argument, rms_norm_and_rotate_to<T>(x, four, T(1), four, two));
+    throws_exception(std::invalid_argument,
+                     rms_norm_and_rotate_to<T>(x.slice({{0, 2}, {0, 3}}), three, T(1), two, two));
+    throws_exception(std::invalid_argument, masked_softmax_to<T>(x, T(1), three));
+    throws_exception(std::invalid_argument, masked_softmax_to<T>(four, T(1), x));
+    throws_exception(std::invalid_argument, silu_multiply_to<T>(x, three));
+}
+
+/**
  * @brief A graph has to compute the same as the function that was recorded, each time it runs
  */
 void test_graph() {
@@ -867,6 +937,8 @@ int main(int, char **argv) {
     test_layers_in_bf16();
     test_rows<float>();
     test_rows<double>();
+    test_fused<float>();
+    test_fused<double>();
     test_graph();
     test_wrong_index();
     test_in_place();

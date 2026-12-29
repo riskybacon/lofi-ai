@@ -8,8 +8,10 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <stdfloat>
 #include <vector>
 
+#include <lofi/fused.hpp>
 #include <lofi/tensor.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -364,6 +366,32 @@ void test_silu() {
     // From PyTorch
     is_close(silu(Tensor<T>({5}, {-3, -1, 0, 0.5, 2})),
              Tensor<T>({5}, {-0.14227761953270035, -0.2689414213699951, 0, 0.3112296656009273, 1.7615941559557646}));
+}
+
+/**
+ * @brief The operations in lofi/fused.hpp. The CPU computes one part after the other, and test_cuda checks the GPU.
+ */
+void test_fused() {
+    using Bf16 = std::bfloat16_t;
+    const Tensor<float> x({2, 2}, {3, 4, 0, 1});
+    const Tensor<float> one({2}, {1, 1});
+    const Tensor<float> zero({1}, {0});
+    throws_exception(std::logic_error, rms_norm_to<Bf16>(x, one, 0.f));
+    throws_exception(std::logic_error, rms_norm_and_rotate_to<Bf16>(x, one, 0.f, zero, zero));
+    throws_exception(std::logic_error, masked_softmax_to<Bf16>(x, 1.f, zero));
+    throws_exception(std::logic_error, silu_multiply_to<Bf16>(x, x));
+
+    no_grad ng_;
+    is_equal(rms_norm_to<Bf16>(x, one, 0.f), rms_norm(x, one, 0.f).to<Bf16>());
+    // By 90 degrees, so (x, y) becomes (-y, x)
+    is_close(rms_norm_and_rotate_to<float>(x, one, 0.f, zero, one.slice({{0, 1}})),
+             Tensor<float>({2, 2}, {-4 / std::sqrt(12.5f), 3 / std::sqrt(12.5f), -std::sqrt(2.f), 0}));
+    is_close(masked_softmax_to<float>(x, 2.f, Tensor<float>({2, 1}, {0, 7})),
+             Tensor<float>({2, 2}, {1 / (1 + std::exp(0.5f)), 1 / (1 + std::exp(-0.5f)), 1 / (1 + std::exp(0.5f)),
+                                    1 / (1 + std::exp(-0.5f))}));
+    is_equal(silu_multiply_to<Bf16>(x, x), (silu(x) * x).to<Bf16>());
+    is_equal(copy_to<float>(x.mT()), Tensor<float>({2, 2}, {3, 0, 4, 1}));
+    throws_exception(std::invalid_argument, masked_softmax_to<float>(one, 1.f, x));
 }
 
 template <typename T>
@@ -736,6 +764,7 @@ int main(int argc, char **argv) {
     test_gelu<float>();
     test_gelu<double>();
     test_index_copy();
+    test_fused();
     test_silu<float>();
     test_silu<double>();
     test_rotate<float>();

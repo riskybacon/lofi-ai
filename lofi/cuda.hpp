@@ -133,7 +133,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 50> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 57> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -170,6 +170,13 @@ inline constexpr std::array<std::string_view, 50> kernel_operations = {"accumula
                                                                        "standardize",
                                                                        "standardize_gradient",
                                                                        "adam_step",
+                                                                       "silu_multiply",
+                                                                       "silu_multiply_to_bf16",
+                                                                       "rms_normalize_to_bf16",
+                                                                       "rms_normalize_and_rotate",
+                                                                       "rms_normalize_and_rotate_to_bf16",
+                                                                       "masked_softmax",
+                                                                       "masked_softmax_to_bf16",
                                                                        "matmul_bf16",
                                                                        "aligned_matmul_bf16",
                                                                        "large_matmul_bf16",
@@ -229,6 +236,25 @@ consteval size_t find_kernel(const std::string_view operation) {
         throw "this operation has no kernel for BF16. Convert to float before it.";
     }
     return static_cast<size_t>(found - kernel_operations.begin()) * kernel_type_names.size() + kernel_type<T>();
+}
+
+/**
+ * @brief The same for a kernel whose inputs have the type T and whose result has the type To. If they are different,
+ *        its name ends with this type, like masked_softmax_to_bf16.
+ */
+template <typename T, typename To>
+consteval size_t find_kernel(const std::string_view operation) {
+    if constexpr (std::same_as<T, To>) {
+        return find_kernel<T>(operation);
+    } else {
+        for (const std::string_view name : kernel_operations) {
+            if (name.starts_with(operation) && name.substr(operation.size()).starts_with("_to_") &&
+                name.substr(operation.size() + 4) == kernel_type_names[kernel_type<To>()]) {
+                return find_kernel<T>(name);
+            }
+        }
+        throw "this operation has no kernel with a result of this type";
+    }
 }
 
 /**
@@ -341,13 +367,15 @@ std::tuple<lofi::TensorView<T>...> kernel_views(const Elements<T, Device::CUDA> 
 /**
  * @brief out = func(x...) for each element. func has to be one of the formulas in lofi/shared/functions.hpp.
  */
-template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
-void compute_elements(const Func func, const Elements<T, Device::CUDA> &out, const In &...x) {
+template <typename Func, typename To, typename T, std::same_as<Elements<T, Device::CUDA>>... More>
+void compute_elements(const Func func, const Elements<To, Device::CUDA> &out, const Elements<T, Device::CUDA> &x,
+                      const More &...more) {
     if (out.layout.size() == 0) {
         return;
     }
-    std::apply([&](const auto &...views) { launch(find_kernel<T>(Func::name), out.layout.size(), views..., func); },
-               kernel_views(out, Elements<const T, Device::CUDA>{x.data, x.layout}...));
+    std::apply([&](const auto &...views) { launch(find_kernel<T, To>(Func::name), out.layout.size(), views..., func); },
+               kernel_views(out, Elements<const T, Device::CUDA>{x.data, x.layout},
+                            Elements<const T, Device::CUDA>{more.data, more.layout}...));
 }
 
 template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
@@ -401,22 +429,23 @@ inline unsigned team_size(const bool has_gaps, const size_t num_rows, const size
  *
  * At most one block of threads shares a row, so this is slow for a small number of extremely long ones.
  */
-template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... Others>
-void compute_rows(const Func func, const size_t axis, const Elements<T, Device::CUDA> &out, const Others &...others) {
+template <typename Func, typename To, typename T, std::same_as<Elements<T, Device::CUDA>>... Others>
+void compute_rows(const Func func, const size_t axis, const Elements<To, Device::CUDA> &out,
+                  const Elements<T, Device::CUDA> &x, const Others &...others) {
     if (out.layout.size() == 0) {
         return;
     }
-    const auto compute = [&](const auto &...arrays) {
+    const auto compute = [&]<typename... Types>(const Elements<Types, Device::CUDA> &...arrays) {
         const size_t n = out.layout.extents(axis);
         const unsigned team = team_size((has_gaps_along(axis, arrays) || ...), out.layout.size() / n, n);
         std::apply(
             [&](const auto &...firsts) {
-                launch(find_kernel<T>(Func::name), out.layout.size() / n * team,
-                       lofi::TensorRows<T>{firsts, arrays.layout.strides(axis)}..., n, team, func);
+                launch(find_kernel<T, To>(Func::name), out.layout.size() / n * team,
+                       lofi::TensorRows<Types>{firsts, arrays.layout.strides(axis)}..., n, team, func);
             },
             kernel_views(first_of_rows(axis, arrays)...));
     };
-    compute(out, others...);
+    compute(out, x, others...);
 }
 
 /**

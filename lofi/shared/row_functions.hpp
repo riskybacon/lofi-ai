@@ -141,4 +141,53 @@ struct RmsNormalize {
     }
 };
 
+/**
+ * @brief The same, and then rotates number i of the first half of the row with number i of the second one, like Rotate
+ *
+ * cos and sin have only half as many elements.
+ */
+template <typename T>
+struct RmsNormalizeAndRotate {
+    static constexpr const char *name = "rms_normalize_and_rotate";
+    static constexpr size_t num_results = 1;
+
+    T eps;
+
+    constexpr void operator()(const auto &axis, const auto out, const auto x, const auto weight, const auto cos,
+                              const auto sin) const {
+        using std::sqrt;
+        const auto size = sqrt(axis.mean([&](const size_t i) { return x[i] * x[i]; }) + eps);
+        const auto normed = [&](const size_t i) { return x[i] / size * weight[i]; };
+        const size_t half = axis.n / 2;
+        axis.for_each([&](const size_t i) {
+            if (i < half) {
+                out[i] = normed(i) * cos[i] - normed(i + half) * sin[i];
+            } else {
+                out[i] = normed(i) * cos[i - half] + normed(i - half) * sin[i - half];
+            }
+        });
+    }
+};
+
+/**
+ * @brief Softmax of x / divisor + mask, where the mask is -infinity for elements that aren't used
+ *
+ * out can have fewer bits than x, so this doesn't read it again. It computes exp() twice instead.
+ */
+template <typename T>
+struct MaskedSoftmax {
+    static constexpr const char *name = "masked_softmax";
+    static constexpr size_t num_results = 1;
+
+    T divisor;
+
+    constexpr void operator()(const auto &axis, const auto out, const auto x, const auto mask) const {
+        using std::exp;
+        const auto masked = [&](const size_t i) { return x[i] / divisor + mask[i]; };
+        const auto max = axis.max(masked);
+        const auto sum = axis.sum([&](const size_t i) { return exp(masked(i) - max); });
+        axis.for_each([&](const size_t i) { out[i] = exp(masked(i) - max) / sum; });
+    }
+};
+
 } // namespace lofi

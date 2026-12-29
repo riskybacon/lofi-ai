@@ -100,6 +100,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
+| `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients |
 | `lofi/optim.hpp` | `Adam` |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
@@ -143,8 +144,12 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
 - **Nodes have no element type.** A graph can contain several types, for example weights in `float` and
   math with 16 bits. `Buffer` is memory that knows how to free itself, but not what is in it. Only
-  `Tensor<T, D>` knows that. `to()` converts, and nothing else mixes types, with one exception: `matmul` of matrices
-  in BF16 gives a result in `float`. Tensor cores add up like that anyway, and nothing is rounded again.
+  `Tensor<T, D>` knows that. `to()` converts, and nothing else mixes types, with two exceptions: `matmul` of matrices
+  in BF16 gives a result in `float`. Tensor cores add up like that anyway, and nothing is rounded again. And the
+  operations in `lofi/fused.hpp` can round their result, if the caller names its type, like `masked_softmax_to<To>()`.
+- **Fused operations are only for predictions.** The ones in `lofi/fused.hpp` have no gradients, so they throw outside of
+  `no_grad`. On the CPU, they are the same as the separate operations. A training that needs them has to add the
+  gradients first.
 - **Backward functions capture no nodes.** `record()` passes the result and the inputs to them by
   name. A captured result would own itself and never be freed.
 - **Gradients are formulas with tensors**, like in micrograd. This creates temporary tensors, which
@@ -205,8 +210,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   computes 16 of them at once: a number in the formula is then a `Simd`.
 - In a kernel, don't use arrays with an index that is only known at run time. They end up in slow local
   memory. This made the first version of these kernels 3 times slower.
-- In a CUDA graph, small kernels cost little: 500 fewer of them made a token of Qwen3 only 0.5 ms faster. Measure the
-  parts before fusing. Without a graph, the CPU limits how many can start, see below.
+- In a CUDA graph, small kernels cost little, about 1 µs and what they compute: 500 fewer of them made a token of Qwen3
+  only 0.5 ms faster, and the next 364 fewer 0.5 ms. Measure the parts before fusing. Without a graph, the CPU limits how
+  many can start, see below.
 - A kernel with only a few hundred threads leaves most of the GPU idle. If there are few results, like in a sum
   over a dimension, let several threads share each one, see `Team` in `lofi/cuda/kernels.cu`. This made sums up
   to 5 times faster.
@@ -281,9 +287,11 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] An `exp` with vector instructions for softmax on the CPU, which now takes 0.6 to 0.9 of the time. Only for
       `float`, because it was slower than `std::exp` for `double`. `Tensor::exp()` still uses `std::exp`.
 - [x] Qwen3-0.6B from Hugging Face, with weights in BF16 and the same results.
-- [x] A cache for the keys and values of attention, for Qwen3. A token takes 11.2 ms with a context of 1,024. The matrix
+- [x] A cache for the keys and values of attention, for Qwen3. A token takes 10.7 ms with a context of 1,024. The matrix
       products with weights need 7.8 ms of that. The small GPTs don't have one, because they add the position to each
       token, so it would only work until the context is full.
+- [x] Fused kernels for what Qwen3 does between its matrix products: 12 small kernels for each layer instead of 25. A
+      token takes 10.7 instead of 11.2 ms, and a prompt with 128 tokens 20 instead of 24 ms.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
