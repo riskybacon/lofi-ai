@@ -236,6 +236,11 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   prepared the next input.
 - A batch of matrices only needs one kernel if its layout allows it. If several matrices are multiplied with the same one,
   make them rows of one matrix. The products with the cache of Qwen3 then took 1.0 instead of 3.2 ms per token.
+- A single row times a matrix, like for the next token of a text, only has to be read fast. One warp for each result, with
+  four loads of 16 bytes at once in each thread, was better than tensor cores and cuBLAS, see `dot_product()`. Several
+  products with the same row are faster in one kernel, because the GPU isn't busy at the end of each one.
+- Give a kernel each pointer as an argument of its own, or in a struct, but not in an array with an index that is only
+  known at run time. The compiler then uses `LD` instead of `LDG`, which made loads up to 2 times slower.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - Don't write numbers of one GPU into the code, like its cores. Ask CUDA for them, see `max_active_blocks()`. Shapes of
@@ -294,6 +299,8 @@ CPU first, then CUDA. Update this list when a step is done.
       token takes 10.7 instead of 11.2 ms, and a prompt with 128 tokens 20 instead of 24 ms.
 - [x] Tokens only read the used part of the cache, in steps of 256 places with a graph for each. A text with 700 tokens
       takes 10.3 ms per token, and short ones 9.9 ms, for any size of the context.
+- [x] Our own kernel for one row times a matrix, which can combine products and SiLU. A token of Qwen3 at the end of a text
+      with 1,024 tokens takes 9.8 instead of 10.6 ms, and 9.2 ms with 256 tokens.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

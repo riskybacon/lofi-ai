@@ -210,9 +210,10 @@ struct QwenAttention : Module {
         const auto norm_and_rotate = [&](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
             return rms_norm_and_rotate_to<InProducts>(x, norm.weight, norm.eps, positions.cos, positions.sin);
         };
-        const auto q = norm_and_rotate(divide(queries(x), heads), query_norm);
-        const auto k = norm_and_rotate(divide(keys(x), key_value_heads), key_norm);
-        const auto v = copy_to<InProducts>(divide(values(x), key_value_heads));
+        const auto [new_queries, new_keys, new_values] = matmul_each(x, queries.weight, keys.weight, values.weight);
+        const auto q = norm_and_rotate(divide(new_queries, heads), query_norm);
+        const auto k = norm_and_rotate(divide(new_keys, key_value_heads), key_norm);
+        const auto v = copy_to<InProducts>(divide(new_values, key_value_heads));
 
         // Queries that share keys are rows of the same matrix, so that a product needs only one kernel for all heads
         const size_t rows = shared_by * tokens;
@@ -256,7 +257,7 @@ struct QwenMlp : Module {
           shrink(weights.linear(name + ".down_proj", config.mlp_channels, config.channels)) {}
 
     Tensor<T, D> operator()(const Tensor<InProducts, D> &x) const {
-        return shrink(silu_multiply_to<InProducts>(gate(x), expand(x)));
+        return shrink(gated_matmul_to<InProducts>(x, gate.weight, expand.weight));
     }
 
     auto members(this auto &self) { return std::tie(self.gate, self.expand, self.shrink); }

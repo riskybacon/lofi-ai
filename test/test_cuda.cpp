@@ -752,6 +752,62 @@ void test_fused() {
 }
 
 /**
+ * @brief Products with one row have their own kernel, but only for some layouts and sizes. All others have to work too.
+ *
+ * The numbers are small multiples of 1/8, so all sums are exact, and their order doesn't matter.
+ */
+void test_products_with_vector() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    const auto eighths = [](const extent_type &extents) {
+        return (Tensor<size_t>::randint(0, 9, extents, gen).to<float>() / 8 - 0.5f).to<Bf16>();
+    };
+    const auto check_products = [&](const Tensor<Bf16> &x, const Tensor<Bf16> &a, const Tensor<Bf16> &b,
+                                    const Tensor<Bf16> &c) {
+        const auto [xa, xb, xc] = matmul_each(x.to<CUDA>(), a.to<CUDA>().mT(), b.to<CUDA>().mT(), c.to<CUDA>().mT());
+        is_equal(xa.to<CPU>(), matmul(x, a.mT()));
+        is_equal(xb.to<CPU>(), matmul(x, b.mT()));
+        is_equal(xc.to<CPU>(), matmul(x, c.mT()));
+        const auto gated = [&]<typename To>(std::type_identity<To>) {
+            return gated_matmul_to<To>(x.to<CUDA>(), a.to<CUDA>().mT(), c.to<CUDA>().mT());
+        };
+        const auto on_gpu = gated(std::type_identity<float>{});
+        is_close(on_gpu.to<CPU>(), silu(matmul(x, a.mT())) * matmul(x, c.mT()));
+        is_equal(gated(std::type_identity<Bf16>{}).to<CPU>(), on_gpu.to<Bf16>().to<CPU>());
+    };
+    for (const size_t n : {8, 63, 64, 72, 256, 264, 512, 1000, 1024, 3072}) {
+        for (const size_t rows : {1, 2}) {
+            check_products(eighths({1, rows, n}), eighths({40, n}), eighths({1, n}), eighths({40, n}));
+            check_products(eighths({rows, n}), eighths({1100, n}), eighths({7, n}), eighths({1100, n}));
+        }
+    }
+    // Views of larger matrices: rows with a distance of 80 elements, and starts that are aligned or aren't
+    const auto x = eighths({3, 80}).to<CUDA>();
+    const auto w = eighths({50, 80}).to<CUDA>();
+    for (const size_t first : {0, 8, 3}) {
+        const auto part = [first](const Tensor<Bf16, CUDA> &x, const size_t row, const size_t rows) {
+            return x.slice({{row, row + rows}, {first, first + 72}});
+        };
+        const auto a = part(w, 1, 20);
+        const auto b = part(w, 30, 20);
+        const auto row = part(x, 2, 1);
+        const auto expected = [&](const Tensor<Bf16, CUDA> &weight) {
+            return matmul(row.to<CPU>().copy(), weight.to<CPU>().copy().mT());
+        };
+        is_equal(matmul(row, a.mT()).to<CPU>(), expected(a));
+        const auto [xa, xb] = matmul_each(row, a.mT(), b.mT());
+        is_equal(xa.to<CPU>(), expected(a));
+        is_equal(xb.to<CPU>(), expected(b));
+        is_close(gated_matmul_to<float>(row, a.mT(), b.mT()).to<CPU>(), silu(expected(a)) * expected(b));
+    }
+    // A matrix that isn't transposed
+    const auto [xw] = matmul_each(x.slice({{0, 1}, {0, 50}}), w);
+    is_equal(xw.to<CPU>(), matmul(x.to<CPU>().slice({{0, 1}, {0, 50}}), w.to<CPU>()));
+    throws_exception(std::invalid_argument, matmul_each(x, w));
+    throws_exception(std::invalid_argument, gated_matmul_to<float>(x, w.mT(), w.slice({{0, 9}, {0, 80}}).mT()));
+}
+
+/**
  * @brief A graph has to compute the same as the function that was recorded, each time it runs
  */
 void test_graph() {
@@ -939,6 +995,7 @@ int main(int, char **argv) {
     test_rows<double>();
     test_fused<float>();
     test_fused<double>();
+    test_products_with_vector();
     test_graph();
     test_wrong_index();
     test_in_place();

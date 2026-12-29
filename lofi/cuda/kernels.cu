@@ -794,6 +794,99 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                         Buffers::A::tiles(a.matrix, row), Buffers::B::tiles(b.matrix, column));
 }
 
+/**
+ * @brief The sum of x[i] * y[i], which a warp computes together. All of its threads get the result.
+ *
+ * With a single row, tensor cores have little to do, and reading the matrix from memory takes almost all of the time.
+ *
+ * @param x, y Start at multiples of 16 bytes
+ * @param n A multiple of 8
+ */
+__device__ float dot_product(const bf16 *x, const bf16 *y, const size_t n) {
+    // Each thread starts this many loads of 16 bytes before it uses the first one. On an Orin, 4 were faster than 1
+    // or 2.
+    constexpr size_t num_loads = 4;
+    constexpr size_t warp = 32;
+    const auto *const x_parts = reinterpret_cast<const uint4 *>(x);
+    const auto *const y_parts = reinterpret_cast<const uint4 *>(y);
+    const auto lower = [](const unsigned bits) { return __uint_as_float(bits << 16); };
+    const auto upper = [](const unsigned bits) { return __uint_as_float(bits & 0xffff0000); };
+    const auto add_products = [&](float &sum, const unsigned x, const unsigned y) {
+        sum += lower(x) * lower(y);
+        sum += upper(x) * upper(y);
+    };
+
+    const size_t num_parts = n / 8;
+    float sum = 0;
+    for (size_t first = threadIdx.x % warp; first < num_parts; first += num_loads * warp) {
+        uint4 x_loaded[num_loads];
+        uint4 y_loaded[num_loads];
+#pragma unroll
+        for (size_t i = 0; i < num_loads; ++i) {
+            const size_t part = first + i * warp;
+            x_loaded[i] = part < num_parts ? x_parts[part] : uint4{0, 0, 0, 0};
+            y_loaded[i] = part < num_parts ? y_parts[part] : uint4{0, 0, 0, 0};
+        }
+#pragma unroll
+        for (size_t i = 0; i < num_loads; ++i) {
+            add_products(sum, x_loaded[i].x, y_loaded[i].x);
+            add_products(sum, x_loaded[i].y, y_loaded[i].y);
+            add_products(sum, x_loaded[i].z, y_loaded[i].z);
+            add_products(sum, x_loaded[i].w, y_loaded[i].w);
+        }
+    }
+#pragma unroll
+    for (unsigned distance = warp / 2; distance > 0; distance /= 2) {
+        sum += __shfl_xor_sync(0xffffffff, sum, distance);
+    }
+    return sum;
+}
+
+/**
+ * @brief Multiply up to three matrices with the same vector. Each warp computes one result.
+ *
+ * One kernel for all of them is faster than one for each, because the GPU is only busy with the last results of a
+ * kernel when it ends.
+ *
+ * The matrices are separate arguments, and not an array: with an index that is only known at run time, the compiler
+ * doesn't know that they are in GPU memory. The loads were then up to 2 times slower.
+ */
+template <typename T>
+__device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
+                                     const lofi::MatrixTimesVector<T, bf16> &b,
+                                     const lofi::MatrixTimesVector<T, bf16> &c, const bf16 *x, const size_t n) {
+    size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+    const auto compute = [&](const lofi::MatrixTimesVector<T, bf16> &product) {
+        const float sum = dot_product(product.matrix + row * product.stride, x, n);
+        if (threadIdx.x % 32 == 0) {
+            product.out[row] = static_cast<T>(sum);
+        }
+    };
+    if (row < a.rows) {
+        compute(a);
+    } else if (row -= a.rows; row < b.rows) {
+        compute(b);
+    } else if (row -= b.rows; row < c.rows) {
+        compute(c);
+    }
+}
+
+/**
+ * @brief Multiply two matrices with the same vector, and then out = silu(gate) * y for each pair of results
+ */
+template <typename T, typename To>
+__device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf16> &gate,
+                                           const lofi::MatrixTimesVector<To, bf16> &y, const bf16 *x, const size_t n) {
+    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+    if (row < gate.rows) {
+        const T gate_sum = dot_product(gate.matrix + row * gate.stride, x, n);
+        const T y_sum = dot_product(y.matrix + row * y.stride, x, n);
+        if (threadIdx.x % 32 == 0) {
+            gate.out[row] = static_cast<To>(lofi::SiluMultiply{}(gate_sum, y_sum));
+        }
+    }
+}
+
 // One input
 #define KERNEL_1(NAME, T, FORMULA)                                                                                     \
     __global__ void NAME##_##T(TensorView<T> out, TensorView<const T> x, FORMULA func) { elementwise(func, out, x); }
@@ -840,6 +933,13 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     __global__ void NAME##_##T(TensorRows<TO> out, TensorRows<T> x, TensorRows<T> mask, size_t n, unsigned team_size,  \
                                lofi::MaskedSoftmax<T> func) {                                                          \
         compute_rows(func, n, team_size, out, x, mask);                                                                \
+    }
+
+// Products of matrices with one vector
+#define GATED_MULTIPLY_KERNEL(NAME, T, TO)                                                                             \
+    __global__ void NAME##_##T(lofi::MatrixTimesVector<TO, bf16> gate, lofi::MatrixTimesVector<TO, bf16> y,            \
+                               const bf16 *x, size_t n) {                                                              \
+        gated_multiply_with_vector<T>(gate, y, x, n);                                                                  \
     }
 
 // Products with tensor cores, for inputs with the element type IN. The others are the numbers of a MatmulConfig.
@@ -890,6 +990,12 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
                                TensorView<T> cos, TensorView<T> sin, lofi::Rotate func) {                              \
         update(func, out_x, out_y, x, y, cos, sin);                                                                    \
     }                                                                                                                  \
+    __global__ void multiply_with_vector_##T(lofi::MatrixTimesVector<T, bf16> a, lofi::MatrixTimesVector<T, bf16> b,   \
+                                             lofi::MatrixTimesVector<T, bf16> c, const bf16 *x, size_t n) {            \
+        multiply_with_vector(a, b, c, x, n);                                                                           \
+    }                                                                                                                  \
+    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector, T, T)                                                            \
+    GATED_MULTIPLY_KERNEL(gated_multiply_with_vector_to_bf16, T, bf16)                                                 \
     MATMUL_KERNEL(matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, false)                                                  \
     MATMUL_KERNEL(aligned_matmul_bf16, T, T, lofi::SMALL_MATMUL_TILES, true)                                           \
     MATMUL_KERNEL(large_matmul_bf16, T, T, lofi::LARGE_MATMUL_TILES, true)                                             \

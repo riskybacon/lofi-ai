@@ -10,10 +10,14 @@
  */
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <format>
 #include <stdexcept>
+#include <stdfloat>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <lofi/tensor.hpp>
 
@@ -21,6 +25,30 @@ inline void check_no_grad(const std::string_view name) {
     if (!no_grad_) {
         throw std::logic_error(std::format("{}: has no gradient, so it is only possible inside of no_grad", name));
     }
+}
+
+/**
+ * @brief matmul(x, weight) for up to three weights
+ *
+ * With BF16 and a single row, like the next token of a text, this is one kernel on the GPU. The weights then have to be
+ * transposed, like the ones of Linear in a model from Hugging Face.
+ */
+template <typename In, Device D, std::same_as<Tensor<In, D>>... Weights>
+    requires(sizeof...(Weights) <= 3)
+std::array<Tensor<product_type<In>, D>, sizeof...(Weights)> matmul_each(const Tensor<In, D> &x,
+                                                                        const Weights &...weights) {
+    check_no_grad("matmul_each");
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
+        using T = product_type<In>;
+        const std::array outs{Tensor<T, D>::empty(matmul_extents(x.extents(), weights.extents()))...};
+        const auto products = [&]<size_t... I>(std::index_sequence<I...>) {
+            return std::vector{times_vector(outs[I].elements(), x.elements(), weights.elements())...};
+        }(std::index_sequence_for<Weights...>{});
+        if (multiply_with_vector(products)) {
+            return outs;
+        }
+    }
+    return {matmul(x, weights)...};
 }
 
 /**
@@ -115,4 +143,26 @@ Tensor<To, D> silu_multiply_to(const Tensor<T, D> &x, const Tensor<T, D> &y) {
                          y.elements().broadcast(extents));
         return out;
     }
+}
+
+/**
+ * @brief (silu(matmul(x, gate)) * matmul(x, weight)).to<To>(), the first part of an MLP with a gate
+ *
+ * With BF16 and a single row, this is one kernel on the GPU, see matmul_each().
+ */
+template <std::floating_point To, typename In, Device D>
+Tensor<To, D> gated_matmul_to(const Tensor<In, D> &x, const Tensor<In, D> &gate, const Tensor<In, D> &weight) {
+    check_no_grad("gated_matmul_to");
+    if (gate.extents() != weight.extents()) {
+        throw std::invalid_argument("gated_matmul_to: the gate needs the same extents as the weight");
+    }
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
+        const auto out = Tensor<To, D>::empty(matmul_extents(x.extents(), weight.extents()));
+        if (gated_multiply_with_vector<product_type<In>>(
+                times_vector(out.elements(), x.elements(), gate.elements()),
+                times_vector(out.elements(), x.elements(), weight.elements()))) {
+            return out;
+        }
+    }
+    return silu_multiply_to<To>(matmul(x, gate), matmul(x, weight));
 }

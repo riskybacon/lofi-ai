@@ -100,6 +100,17 @@ inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 128, 32, 32};
 inline constexpr MatmulTiles LARGE_MATMUL_TILES{128, 128, 64, 64};
 
 /**
+ * @brief A matrix whose rows are all multiplied with the same vector, which gives one result for each row
+ */
+template <typename T, typename In>
+struct MatrixTimesVector {
+    T *out;           //< One element for each row
+    const In *matrix; //< The elements of a row are next to each other, and it starts at a multiple of 16 bytes
+    size_t rows;
+    size_t stride; //< From one row to the next, a multiple of 16 bytes
+};
+
+/**
  * @brief Where kernels report an index that is out of range, because they can't throw
  */
 struct IndexError {

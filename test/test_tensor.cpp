@@ -380,6 +380,8 @@ void test_fused() {
     throws_exception(std::logic_error, rms_norm_and_rotate_to<Bf16>(x, one, 0.f, zero, zero));
     throws_exception(std::logic_error, masked_softmax_to<Bf16>(x, 1.f, zero));
     throws_exception(std::logic_error, silu_multiply_to<Bf16>(x, x));
+    throws_exception(std::logic_error, matmul_each(x, x));
+    throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x, x));
 
     no_grad ng_;
     is_equal(rms_norm_to<Bf16>(x, one, 0.f), rms_norm(x, one, 0.f).to<Bf16>());
@@ -390,6 +392,10 @@ void test_fused() {
              Tensor<float>({2, 2}, {1 / (1 + std::exp(0.5f)), 1 / (1 + std::exp(-0.5f)), 1 / (1 + std::exp(0.5f)),
                                     1 / (1 + std::exp(-0.5f))}));
     is_equal(silu_multiply_to<Bf16>(x, x), (silu(x) * x).to<Bf16>());
+    const auto [xx, xy] = matmul_each(x, x, x.mT());
+    is_equal(xx, matmul(x, x));
+    is_equal(xy, matmul(x, x.mT()));
+    is_equal(gated_matmul_to<Bf16>(x, x, x.mT()), (silu(xx) * xy).to<Bf16>());
     is_equal(copy_to<float>(x.mT()), Tensor<float>({2, 2}, {3, 0, 4, 1}));
     throws_exception(std::invalid_argument, masked_softmax_to<float>(one, 1.f, x));
 }

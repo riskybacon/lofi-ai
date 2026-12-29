@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <stdfloat>
@@ -133,7 +134,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 57> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 60> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -177,6 +178,9 @@ inline constexpr std::array<std::string_view, 57> kernel_operations = {"accumula
                                                                        "rms_normalize_and_rotate_to_bf16",
                                                                        "masked_softmax",
                                                                        "masked_softmax_to_bf16",
+                                                                       "multiply_with_vector",
+                                                                       "gated_multiply_with_vector",
+                                                                       "gated_multiply_with_vector_to_bf16",
                                                                        "matmul_bf16",
                                                                        "aligned_matmul_bf16",
                                                                        "large_matmul_bf16",
@@ -686,6 +690,90 @@ void matmul_bf16(const Elements<T, Device::CUDA> &out, const Elements<In, Device
 }
 
 /**
+ * @brief x @ b, where x is a single row, with the numbers that a kernel needs
+ */
+template <typename T>
+struct VectorProduct {
+    const std::bfloat16_t *x;
+    size_t n; //< Of x
+    lofi::MatrixTimesVector<T, std::bfloat16_t> matrix;
+};
+
+/**
+ * @brief What a kernel needs for x @ b, or nothing if it can't read these layouts, or if a matmul is faster
+ *
+ * The columns of b have to be next to each other in memory, like after b = weight.mT().
+ *
+ * @param out One element for each column of b
+ */
+template <typename T>
+std::optional<VectorProduct<T>> times_vector(T *out, const std::bfloat16_t *x, const BlasMatrix &x_as,
+                                             const std::bfloat16_t *b, const BlasMatrix &b_as, const size_t n,
+                                             const size_t columns) {
+    const auto is_aligned = [](const std::bfloat16_t *data) { return reinterpret_cast<uintptr_t>(data) % 16 == 0; };
+    // A warp computes each result, so with short sums, most of it is idle. For 40 sizes on an Orin, this rule was at
+    // most 1.2 times slower than cuBLAS and our other kernels, and up to 4 times faster.
+    const bool is_fast = n >= 512 || (n >= 64 && columns <= 1024);
+    if (!is_fast || x_as.order != CblasNoTrans || b_as.order != CblasTrans || n % 8 != 0 || b_as.stride % 8 != 0 ||
+        !is_aligned(x) || !is_aligned(b)) {
+        return std::nullopt;
+    }
+    return VectorProduct<T>{x, n, {out, b, columns, static_cast<size_t>(b_as.stride)}};
+}
+
+/**
+ * @brief The same for arrays that fit together. If x has more than one row, or b is more than one matrix, there is
+ *        also nothing.
+ */
+template <typename T>
+std::optional<VectorProduct<T>> times_vector(const Elements<T, Device::CUDA> &out,
+                                             const Elements<std::bfloat16_t, Device::CUDA> &x,
+                                             const Elements<std::bfloat16_t, Device::CUDA> &b) {
+    const auto x_as = blas_matrix(x.layout);
+    const auto b_as = blas_matrix(b.layout);
+    if (!x_as || !b_as || b.layout.rank() != 2 || x.layout.size() != b.layout.extents(0) || out.layout.size() == 0) {
+        return std::nullopt;
+    }
+    return times_vector(out.data + out.layout.offset(), x.data + x.layout.offset(), *x_as, b.data + b.layout.offset(),
+                        *b_as, b.layout.extents(0), b.layout.extents(1));
+}
+
+/**
+ * @brief Compute up to three products with the same x in one kernel
+ *
+ * @return Whether this was possible. Nothing happens if one of the products is missing.
+ */
+template <typename T>
+bool multiply_with_vector(const std::vector<std::optional<VectorProduct<T>>> &products) {
+    std::array<lofi::MatrixTimesVector<T, std::bfloat16_t>, 3> matrices{};
+    size_t rows = 0;
+    for (size_t i = 0; i < products.size(); ++i) {
+        if (!products[i]) {
+            return false;
+        }
+        matrices.at(i) = products[i]->matrix;
+        rows += matrices[i].rows;
+    }
+    launch(find_kernel<T>("multiply_with_vector"), rows * 32, matrices[0], matrices[1], matrices[2], products[0]->x,
+           products[0]->n);
+    return true;
+}
+
+/**
+ * @brief The same for silu(x @ gate) * (x @ b). Both have the same extents, and out of the gate gets the result.
+ */
+template <typename T, typename To>
+bool gated_multiply_with_vector(const std::optional<VectorProduct<To>> &gate,
+                                const std::optional<VectorProduct<To>> &b) {
+    if (!gate || !b) {
+        return false;
+    }
+    launch(find_kernel<T, To>("gated_multiply_with_vector"), gate->matrix.rows * 32, gate->matrix, b->matrix, gate->x,
+           gate->n);
+    return true;
+}
+
+/**
  * @brief out += a @ b for num matrices in BF16, or out = a @ b, see the version for the CPU
  */
 inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
@@ -707,6 +795,12 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
     const auto b_view = view(BlasMatrices<const std::bfloat16_t, Device::CUDA>{b.data, b.as, b.distance}, k, n, num);
     const bool transposed_a = a.as.order == CblasTrans;
     const bool transposed_b = b.as.order == CblasTrans;
+
+    if (m == 1 && num == 1 && before == Before::Overwrite &&
+        multiply_with_vector<float>(
+            {times_vector(out.data, a.data, a.as, b.data, b.as, static_cast<size_t>(k), static_cast<size_t>(n))})) {
+        return;
+    }
 
     // On an Orin, our kernels take about 0.75 to 1.0 of the time of cuBLAS for sums with up to 512 terms. For longer
     // ones, cuBLAS is often faster. For 330 random sizes, this was 3% slower than the best choice on average.
