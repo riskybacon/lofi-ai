@@ -892,9 +892,12 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
         return;
     }
 
-    // On an Orin, our kernels take about 0.75 to 1.0 of the time of cuBLAS for sums with up to 512 terms. For longer
-    // ones, cuBLAS is often faster. For 330 random sizes, this was 3% slower than the best choice on average.
-    if (k <= 512 && before == Before::Overwrite && !(transposed_a && transposed_b) && a_view.has_aligned_rows() &&
+    // On an Orin, our kernels are usually faster for sums with up to 1,024 terms, and cuBLAS for longer ones. For
+    // 10,000 random sizes, this was 5% slower than the best choice on average. With few rows and more than 512 terms,
+    // cuBLAS is only slower to start, which doesn't matter in a CudaGraph. For some sizes, it is much slower than for
+    // larger ones: 512 x 1024 times 1024 x 3072 took 273 us, and 151 us with our kernels.
+    const bool is_ours_faster = k <= 512 || (k <= 1024 && m >= 128);
+    if (is_ours_faster && before == Before::Overwrite && !(transposed_a && transposed_b) && a_view.has_aligned_rows() &&
         b_view.has_aligned_rows()) {
         const auto launch = [&]<size_t Small, size_t Large>() {
             launch_matmul<Small, Large>(view(out, m, n, num), a_view, b_view, num, static_cast<size_t>(m),

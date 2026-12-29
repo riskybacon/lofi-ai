@@ -291,8 +291,9 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] `matmul` on the GPU with tiles, on tensor cores: `matmul_bf16()` reads BF16, or rounds `float` to it while it copies
       tiles to shared memory. For the sizes of the GPT, it takes 0.7 to 1.1 of the time of cuBLAS with BF16. For large
       matrices, cuBLAS is 1.2 times faster.
-- [x] `matmul` of tensors in BF16, with gradients. It uses our kernels for sums with up to 512 terms, and cuBLAS for
-      longer ones. For random sizes, this took 0.90 of the time of cuBLAS on average.
+- [x] `matmul` of tensors in BF16, with gradients. It uses our kernels for sums with up to 512 terms, or 1,024 if there are
+      at least 128 rows, and cuBLAS for longer ones. For 10,000 random sizes, this was 5% slower than the best choice on
+      average, and always using cuBLAS 34%.
 - [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
       can't do that.
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
