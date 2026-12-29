@@ -23,7 +23,12 @@
 struct QwenLimits {
     size_t max_texts = 1;       //< How many texts there can be at once
     size_t context_size = 1024; //< How many tokens each text can have
-    size_t prompt_tokens = 256; //< How many tokens of prompts decode() reads at most, while other texts wait for it
+    /**
+     * @brief How many tokens of prompts decode() reads at most, while other texts wait for it
+     *
+     * With fewer, there are shorter breaks between the tokens of the other texts, but new texts have to wait longer.
+     */
+    size_t prompt_tokens = 1024;
 };
 
 /**

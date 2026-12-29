@@ -324,8 +324,11 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] The products of Qwen3 and attention normalize and rotate their inputs themselves, and the graph chooses the most
       likely token. This is 176 kernels for a token instead of 261, and 8.1 instead of 8.3 ms with 1,024 tokens.
 - [x] Several texts at once with Qwen3, which come and go at any time, with long prompts in parts. 64 texts with 1,024 tokens
-      get 1,275 tokens per second together, and a single one 123. Each prompt still needs its own pass through the model,
-      about 10 ms and 0.1 ms per token, and other texts wait for it.
+      get 1,284 tokens per second together, and a single one 123.
+- [x] One pass through Qwen3 for the new tokens of all texts and the prompts of several others, with an attention kernel for
+      prompts, and one kernel for the gated products. A prompt with 128 tokens takes 13.3 instead of 18.4 ms. 120 texts that
+      come at once get 1,670 instead of 1,200 tokens per second, and with 8 new texts per second, half of them get their first
+      token within 27 instead of 90 ms.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
