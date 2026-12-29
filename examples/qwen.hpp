@@ -100,6 +100,30 @@ class QwenWeights {
         return Linear<T, D, InProducts, InProducts>(read<InProducts>(name + ".weight", {out, in}).mT());
     }
 
+    /**
+     * @brief Several layers with the same input as one, whose output has first all channels of the first one
+     *
+     * One large matrix product is faster than several small ones.
+     *
+     * @param parts The names, and how many channels each one gives
+     */
+    Linear<T, D, InProducts, InProducts> joined(const std::vector<std::pair<std::string, size_t>> &parts,
+                                                const size_t in) const {
+        no_grad ng_;
+        size_t out = 0;
+        for (const auto &[name, channels] : parts) {
+            out += channels;
+        }
+        Tensor<InProducts, D> weight({out, in});
+        size_t first = 0;
+        for (const auto &[name, channels] : parts) {
+            weight.slice({{first, first + channels}, {0, in}})
+                .copy_from(read<InProducts>(name + ".weight", {channels, in}));
+            first += channels;
+        }
+        return Linear<T, D, InProducts, InProducts>(weight.mT());
+    }
+
     RmsNorm<T, D> norm(const std::string &name, const size_t channels, const double eps) const {
         return RmsNorm<T, D>(read<T>(name + ".weight", {channels}), static_cast<T>(eps));
     }
@@ -166,18 +190,17 @@ struct QwenAttention : Module {
     size_t heads;
     size_t key_value_heads;
     size_t head_size;
-    Linear<T, D, InProducts, InProducts> queries;
-    Linear<T, D, InProducts, InProducts> keys;
-    Linear<T, D, InProducts, InProducts> values;
+    Linear<T, D, InProducts, InProducts> queries_keys_values;
     RmsNorm<T, D> query_norm;
     RmsNorm<T, D> key_norm;
     Linear<T, D, InProducts, InProducts> projection;
 
     QwenAttention(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name)
         : heads(config.heads), key_value_heads(config.key_value_heads), head_size(config.head_size),
-          queries(weights.linear(name + ".q_proj", config.channels, heads * head_size)),
-          keys(weights.linear(name + ".k_proj", config.channels, key_value_heads * head_size)),
-          values(weights.linear(name + ".v_proj", config.channels, key_value_heads * head_size)),
+          queries_keys_values(weights.joined({{name + ".q_proj", heads * head_size},
+                                              {name + ".k_proj", key_value_heads * head_size},
+                                              {name + ".v_proj", key_value_heads * head_size}},
+                                             config.channels)),
           query_norm(weights.norm(name + ".q_norm", head_size, config.norm_eps)),
           key_norm(weights.norm(name + ".k_norm", head_size, config.norm_eps)),
           projection(weights.linear(name + ".o_proj", heads * head_size, config.channels)) {}
@@ -192,9 +215,21 @@ struct QwenAttention : Module {
      */
     Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
                             const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
-        const auto new_heads = matmul_each(x, queries.weight, keys.weight, values.weight);
+        const auto [all] = matmul_each(x, queries_keys_values.weight);
+        const auto new_heads = divide_heads(all);
         const auto collected = cache ? collect_with_cache(new_heads, positions, *cache) : collect(new_heads, positions);
         return matmul_add(collected.view({x.extents(0), x.extents(1), heads * head_size}), projection.weight, before);
+    }
+
+    /**
+     * @brief The queries, keys and values in the output of queries_keys_values, each as (batch, tokens, channels)
+     */
+    std::array<Tensor<T, D>, 3> divide_heads(const Tensor<T, D> &all) const {
+        const auto part = [&](const size_t first, const size_t num_heads) {
+            return all.slice(
+                {{0, all.extents(0)}, {0, all.extents(1)}, {first * head_size, (first + num_heads) * head_size}});
+        };
+        return {part(0, heads), part(heads, key_value_heads), part(heads + key_value_heads, key_value_heads)};
     }
 
   private:
@@ -255,7 +290,7 @@ struct QwenAttention : Module {
 
   public:
     auto members(this auto &self) {
-        return std::tie(self.queries, self.keys, self.values, self.query_norm, self.key_norm, self.projection);
+        return std::tie(self.queries_keys_values, self.query_norm, self.key_norm, self.projection);
     }
 };
 
@@ -264,13 +299,12 @@ struct QwenAttention : Module {
  */
 template <std::floating_point T, Device D, std::floating_point InProducts>
 struct QwenMlp : Module {
-    Linear<T, D, InProducts, InProducts> gate;
-    Linear<T, D, InProducts, InProducts> expand;
+    Linear<T, D, InProducts, InProducts> gate_and_expand;
     Linear<T, D, InProducts, InProducts> shrink;
 
     QwenMlp(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name)
-        : gate(weights.linear(name + ".gate_proj", config.channels, config.mlp_channels)),
-          expand(weights.linear(name + ".up_proj", config.channels, config.mlp_channels)),
+        : gate_and_expand(weights.joined(
+              {{name + ".gate_proj", config.mlp_channels}, {name + ".up_proj", config.mlp_channels}}, config.channels)),
           shrink(weights.linear(name + ".down_proj", config.mlp_channels, config.channels)) {}
 
     /**
@@ -278,10 +312,10 @@ struct QwenMlp : Module {
      * @param x After the norm. Can be RmsNormed, so that the first products compute it.
      */
     Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x) const {
-        return matmul_add(gated_matmul_to<InProducts>(x, gate.weight, expand.weight), shrink.weight, before);
+        return matmul_add(gated_matmul_to<InProducts>(x, gate_and_expand.weight), shrink.weight, before);
     }
 
-    auto members(this auto &self) { return std::tie(self.gate, self.expand, self.shrink); }
+    auto members(this auto &self) { return std::tie(self.gate_and_expand, self.shrink); }
 };
 
 template <std::floating_point T, Device D, std::floating_point InProducts>

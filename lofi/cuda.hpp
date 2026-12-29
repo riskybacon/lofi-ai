@@ -1061,6 +1061,25 @@ T *aligned_pointer(const Elements<T, Device::CUDA> &x) {
 }
 
 /**
+ * @brief The heads of some tokens as a pointer, and the distance from one token to the next. Throws if there are gaps
+ *        between the heads of a token, or if rows don't start at multiples of 16 bytes.
+ *
+ * @param x (tokens, heads, head_size)
+ */
+template <typename T>
+std::pair<T *, size_t> aligned_heads(const Elements<T, Device::CUDA> &x) {
+    const size_t token_size = x.layout.extents(1) * x.layout.extents(2);
+    const auto distance = x.layout.extents(0) > 1 ? x.layout.strides(0) : static_cast<ssize_t>(token_size);
+    Elements<T, Device::CUDA> first = x;
+    first.layout = or_throw(x.layout.slice(
+        {{0, std::min<size_t>(x.layout.extents(0), 1)}, {0, x.layout.extents(1)}, {0, x.layout.extents(2)}}));
+    if (distance < 0 || distance * static_cast<ssize_t>(sizeof(T)) % 16 != 0) {
+        throw std::invalid_argument("this operation needs tokens in order, with distances of a multiple of 16 bytes");
+    }
+    return {aligned_pointer(first), static_cast<size_t>(distance)};
+}
+
+/**
  * @brief The index of the largest element along an axis, see the version for the CPU
  */
 template <typename T>
@@ -1115,6 +1134,17 @@ inline void check_index_error() {
                                             "{} elements, so its result is wrong",
                                             error.index, error.size));
     }
+}
+
+/**
+ * @brief Whether gated_matmul() is probably faster than one product for the gate and the weight, and then SiLU
+ *
+ * On an Orin, it was from 48 rows on, by up to 1.5 times. If cuBLAS is faster than our matmul, its product should be
+ * too.
+ */
+inline bool prefers_gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> & /* gate and weight */,
+                                 const size_t rows) {
+    return rows >= 48 && prefers_tiled_products();
 }
 
 /**

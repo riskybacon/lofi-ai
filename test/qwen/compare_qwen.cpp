@@ -93,11 +93,10 @@ Outputs run_layers(const QwenModel<float, device, InProducts> &model, const Tens
         const size_t head_size = model.config.head_size;
         return x.view({1, x.extents(1), x.extents(2) / head_size, head_size});
     };
-    const auto queries = first.attention.queries(normed);
-    const auto keys = first.attention.keys(normed);
+    const auto [queries, keys, values] = first.attention.divide_heads(first.attention.queries_keys_values(normed));
     keep("first.self_attn.q_proj", queries);
     keep("first.self_attn.k_proj", keys);
-    keep("first.self_attn.v_proj", first.attention.values(normed));
+    keep("first.self_attn.v_proj", values);
     keep("first.self_attn.q_norm", first.attention.query_norm(divide(queries)));
     keep("first.self_attn.k_norm", first.attention.key_norm(divide(keys)));
     const auto nothing = Tensor<float, device>::zeros(normed.extents()); // To add the results to

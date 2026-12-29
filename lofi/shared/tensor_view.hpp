@@ -136,7 +136,8 @@ inline constexpr unsigned ATTENTION_GROUP_THREADS = 128; //< In such a block
  * @brief The queries, keys and values of new tokens, and the cache with those of the tokens before
  *
  * Every pointer to numbers in T or In is the start of rows with ATTENTION_HEAD_SIZE elements that start at multiples of
- * 16 bytes. There is one for each head, first all of the first token.
+ * 16 bytes. There is one for each head, first all of the first token. Only between the heads of two new tokens, there
+ * can be other numbers, because one product can compute the queries, keys and values.
  */
 template <typename T, typename In>
 struct NewTokens {
@@ -157,6 +158,8 @@ struct NewTokens {
     size_t context_size; //< The number of positions
     size_t heads;        //< Of one token
     size_t key_value_heads;
+    size_t query_distance;     //< From the first query of a token to the one of the next token, in elements
+    size_t key_value_distance; //< The same for the keys, and for the values
 };
 
 /**

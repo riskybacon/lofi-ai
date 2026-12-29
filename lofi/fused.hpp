@@ -240,6 +240,39 @@ Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate, const Tenso
 }
 
 /**
+ * @brief The same for a gate and a weight that are joined, so that one product can compute both
+ *
+ * @param x (..., rows, channels). A tensor, or RmsNormed
+ * @param gate_and_weight (channels, 2 * columns), first the columns of the gate
+ */
+template <std::floating_point To, typename In, Device D, ProductInput<In, D> X>
+Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate_and_weight) {
+    check_no_grad("gated_matmul_to");
+    if (gate_and_weight.rank() != 2 || gate_and_weight.extents(1) % 2 != 0) {
+        throw std::invalid_argument("gated_matmul_to: the gate and the weight have to be the halves of a matrix");
+    }
+    const size_t columns = gate_and_weight.extents(1) / 2;
+    const auto half = [columns](const auto &x, const size_t i) {
+        Dims<Range> parts;
+        for (size_t axis = 0; axis + 1 < x.rank(); ++axis) {
+            parts.push_back({0, x.extents(axis)});
+        }
+        parts.push_back({i * columns, (i + 1) * columns});
+        return x.slice(parts);
+    };
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
+        // For these, a kernel that never writes the products can be faster
+        const extent_type extents = x.extents();
+        const size_t rows = num_elements(extents) / std::max<size_t>(extents[extents.size() - 1], 1);
+        if (rows == 1 || (std::same_as<To, In> && prefers_gated_matmul(gate_and_weight.elements(), rows))) {
+            return gated_matmul_to<To>(x, half(gate_and_weight, 0), half(gate_and_weight, 1));
+        }
+    }
+    const auto both = matmul(x.template to<In>(), gate_and_weight);
+    return silu_multiply_to<To>(half(both, 0), half(both, 1));
+}
+
+/**
  * @brief A mask for new tokens after `before` others. Each may use the ones before it and itself.
  *
  * @return (num_tokens, before + num_tokens), with 0 where a token may use another one, and -infinity where not
@@ -398,11 +431,17 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
             return static_cast<const size_t *>(aligned_pointer(x.elements()));
         };
         const auto out = Tensor<To, D>::empty(heads);
+        const auto [queries, query_distance] = aligned_heads(token.queries.elements());
+        const auto [keys, key_distance] = aligned_heads(token.keys.elements());
+        const auto [values, value_distance] = aligned_heads(token.values.elements());
+        if (key_distance != value_distance) {
+            throw std::invalid_argument("attend_with_cache: the keys and values need the same strides");
+        }
         attend_with_cache(
             out.elements(),
-            lofi::NewTokens<T, To>{.queries = aligned_pointer(token.queries.elements()),
-                                   .keys = aligned_pointer(token.keys.elements()),
-                                   .values = aligned_pointer(token.values.elements()),
+            lofi::NewTokens<T, To>{.queries = queries,
+                                   .keys = keys,
+                                   .values = values,
                                    .query_weight = aligned_pointer(token.query_weight.elements()),
                                    .key_weight = aligned_pointer(token.key_weight.elements()),
                                    .eps = token.eps,
@@ -416,7 +455,9 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
                                    .num_places = cached_keys.extents(0),
                                    .context_size = cached_keys.extents(2),
                                    .heads = heads[1],
-                                   .key_value_heads = shared[1]},
+                                   .key_value_heads = shared[1],
+                                   .query_distance = query_distance,
+                                   .key_value_distance = key_distance},
             tokens, tokens - token.groups.num_tokens(), token.groups.size());
         return out;
     }

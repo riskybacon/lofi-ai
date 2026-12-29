@@ -828,6 +828,19 @@ void test_gated_matmul() {
         const auto expected = silu_multiply_to<Bf16>(matmul(x, gate), matmul(x, weight));
         is_equal(gated_matmul_to<Bf16>(x, gate, weight).template to<CPU>(), expected.template to<CPU>());
     };
+    // Both weights as the halves of one, for one row and for more, which have different kernels
+    for (const size_t rows : {1, 2, 47, 48, 100, 300}) {
+        for (const size_t columns : {8, 33, 1200}) {
+            const auto joined = eighths({2 * columns, 512});
+            const auto gate = joined.slice({{0, columns}, {0, 512}}).mT();
+            const auto weight = joined.slice({{columns, 2 * columns}, {0, 512}}).mT();
+            for (const auto &x : {eighths({rows, 512}), eighths({1, rows, 512})}) {
+                const auto expected = silu_multiply_to<Bf16>(matmul(x, gate), matmul(x, weight));
+                const auto result = gated_matmul_to<Bf16>(x, joined.mT());
+                is_equal(result.to<CPU>(), expected.to<CPU>());
+            }
+        }
+    }
     // Whole tiles, parts of them, and enough rows for small and large tiles
     for (const size_t rows : {2, 16, 63, 64, 65, 128, 200, 256, 513}) {
         for (const auto &[columns, k] :
@@ -980,6 +993,21 @@ void test_attend_with_cache() {
             const float float_error = scale > 1 ? 3e-4f : 1e-4f;
             is_equal(are_near(result, expected, is_float ? float_error : 0.02f, step), true);
             is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, step), true);
+            is_equal(gpu_values.template to<CPU>(), values);
+
+            // The same tokens again, but now the queries, keys and values of each token are next to each other
+            const Tensor<float, CUDA> all({texts, heads + 2 * shared, n});
+            const auto part = [&](const size_t first, const size_t count) {
+                return all.slice({{0, texts}, {first, first + count}, {0, n}});
+            };
+            auto joined = on_gpu;
+            joined.queries = part(0, heads);
+            joined.keys = part(heads, shared);
+            joined.values = part(heads + shared, shared);
+            joined.queries += on_gpu.queries;
+            joined.keys += on_gpu.keys;
+            joined.values += on_gpu.values;
+            is_equal(attend_with_cache(joined, gpu_keys, gpu_values).template to<CPU>(), result);
             is_equal(gpu_values.template to<CPU>(), values);
         };
         const std::vector<size_t> interesting = {0, 1, 2, 7, 8, 9, 31, 63, 64, 65, 255, 256, 511, 598, 599};

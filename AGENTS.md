@@ -233,6 +233,8 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   the main loop: calculating addresses and masks took longer than the tensor cores.
 - Blocks that run at the same time should read the same tiles, see `matmul()` in `lofi/cuda/kernels.cu`. Going through the
   results in squares and not in rows made large matmuls up to 1.1 times faster.
+- If several products have the same input, join their weights, and use slices of the result. One product for the queries,
+  keys and values of Qwen3 took 0.9 of the time of three on an Orin, for up to 64 rows.
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
   Eight BF16 numbers also have to be put together first. This made `gated_matmul()` up to 1.5 times faster.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
@@ -332,6 +334,8 @@ CPU first, then CUDA. Update this list when a step is done.
       prompts, and one kernel for the gated products. A prompt with 128 tokens takes 13.3 instead of 18.4 ms. 120 texts that
       come at once get 1,670 instead of 1,200 tokens per second, and with 8 new texts per second, half of them get their first
       token within 27 instead of 90 ms.
+- [x] One product for the queries, keys and values of Qwen3, and one for the gate and the other half of its MLP. On an Orin, a
+      prompt with 128 tokens takes 12.4 instead of 13.2 ms, and a token of 8 texts 13.6 instead of 14.1 ms.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

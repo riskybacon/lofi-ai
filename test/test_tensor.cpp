@@ -382,6 +382,7 @@ void test_fused() {
     throws_exception(std::logic_error, silu_multiply_to<Bf16>(x, x));
     throws_exception(std::logic_error, matmul_each(x, x));
     throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x, x));
+    throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x));
 
     no_grad ng_;
     is_equal(rms_norm_to<Bf16>(x, one, 0.f), rms_norm(x, one, 0.f).to<Bf16>());
@@ -396,6 +397,13 @@ void test_fused() {
     is_equal(xx, matmul(x, x));
     is_equal(xy, matmul(x, x.mT()));
     is_equal(gated_matmul_to<Bf16>(x, x, x.mT()), (silu(xx) * xy).to<Bf16>());
+    // Joined: the gate is the first half of the columns
+    const Tensor<float> joined({2, 4}, {1, 2, 5, 6, 3, 4, 7, 8});
+    const Tensor<float> gate({2, 2}, {1, 2, 3, 4});
+    const Tensor<float> weight({2, 2}, {5, 6, 7, 8});
+    is_equal(gated_matmul_to<Bf16>(x, joined), gated_matmul_to<Bf16>(x, gate, weight));
+    is_equal(gated_matmul_to<Bf16>(x.view({2, 1, 2}), joined), gated_matmul_to<Bf16>(x.view({2, 1, 2}), gate, weight));
+    throws_exception(std::invalid_argument, gated_matmul_to<Bf16>(x, joined.slice({{0, 2}, {0, 3}})));
     // A norm that belongs to the product
     const RmsNormed<float, Device::CPU> normed{x, one, 0.5f};
     const auto [nx] = matmul_each(normed, x);

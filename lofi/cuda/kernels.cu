@@ -1363,8 +1363,10 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
     const auto cos = load_part<In>(token.cos + text * (n / 2) + first_element % (n / 2));
     const auto sin = load_part<In>(token.sin + text * (n / 2) + first_element % (n / 2));
     const auto query_weight = load_part<In>(token.query_weight + first_element);
+    const float *const first_new_query = token.queries + text * token.query_distance +
+                                         first_query % static_cast<unsigned>(token.heads) * n + first_element;
     const auto new_queries = [&]<unsigned... Q>(std::integer_sequence<unsigned, Q...>) {
-        return std::array{load_part<In>(token.queries + (first_query + Q) * n + first_element)...};
+        return std::array{load_part<In>(first_new_query + Q * n)...};
     }(std::make_integer_sequence<unsigned, num_queries>{});
 
     // The groups of a warp take neighboring keys, and a warp num_loads times as many before the next warp
@@ -1435,10 +1437,11 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
 
     // The new token itself, for a single group
     if (part == 0 && group == 0) {
-        const std::array<RowPart<In>, 1> new_key = {
-            normalize_and_rotate<In>(load_part<In>(token.keys + head * n + first_element),
-                                     load_part<In>(token.key_weight + first_element), cos, sin, token.eps)};
-        std::array<RowPart<In>, 1> new_value = {load_part<In>(token.values + head * n + first_element)};
+        const size_t from =
+            text * token.key_value_distance + head % static_cast<unsigned>(token.key_value_heads) * n + first_element;
+        const std::array<RowPart<In>, 1> new_key = {normalize_and_rotate<In>(
+            load_part<In>(token.keys + from), load_part<In>(token.key_weight + first_element), cos, sin, token.eps)};
+        std::array<RowPart<In>, 1> new_value = {load_part<In>(token.values + from)};
 #pragma unroll
         for (float &element : new_value[0]) {
             element = static_cast<float>(static_cast<In>(element));
@@ -1644,7 +1647,7 @@ __device__ void store_in_cache(const lofi::NewTokens<float, In> &token, const si
     }
     const size_t i = first_token + row / token.key_value_heads;
     const size_t head = row % token.key_value_heads;
-    const size_t from = (i * token.key_value_heads + head) * n + first_element;
+    const size_t from = i * token.key_value_distance + head * n + first_element;
     const size_t rotation = i * (n / 2) + first_element % (n / 2);
     const auto value = load_part<In>(token.values + from);
     const auto key =
@@ -1753,7 +1756,7 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
             const size_t row = first_token + token_of(query_of(i));
             const size_t head = first_head + query_of(i) / group_size;
             const size_t rotation = row * (n / 2) + first_element % (n / 2);
-            rows[i] = load_part<In>(token.queries + (row * token.heads + head) * n + first_element);
+            rows[i] = load_part<In>(token.queries + row * token.query_distance + head * n + first_element);
             cos[i] = load_part<In>(token.cos + rotation);
             sin[i] = load_part<In>(token.sin + rotation);
         }
