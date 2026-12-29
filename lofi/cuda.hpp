@@ -269,17 +269,27 @@ void launch_blocks(const size_t kernel, const size_t blocks, const unsigned thre
 }
 
 /**
+ * @brief The number of cores of the GPU, which CUDA calls streaming multiprocessors
+ */
+inline size_t num_cores() {
+    static const size_t cores = [] {
+        int cores = 0;
+        check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
+        return static_cast<size_t>(cores);
+    }();
+    return cores;
+}
+
+/**
  * @brief How many blocks of a kernel can run on the GPU at once. The others wait.
  *
  * This depends on the number of cores, and on the registers and the shared memory that the kernel needs.
  */
 inline size_t max_active_blocks(const cudaKernel_t kernel, const unsigned threads) {
-    int cores = 0;
-    check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, 0));
     int blocks_per_core = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_core, static_cast<const void *>(kernel),
                                                              static_cast<int>(threads), 0));
-    return static_cast<size_t>(cores) * static_cast<size_t>(blocks_per_core);
+    return num_cores() * static_cast<size_t>(blocks_per_core);
 }
 
 /**
@@ -370,9 +380,24 @@ void for_each_element(const Func func, const Elements<T, Device::CUDA> &x, const
 inline unsigned team_size(const bool has_gaps) { return has_gaps ? 8 : 32; }
 
 /**
+ * @brief The same if there are only num_rows rows with n elements, which would leave most of the GPU idle
+ *
+ * More threads for each row helped until the GPU had about two blocks for each core. On an Orin, the largest of 151,936
+ * numbers then takes 0.14 instead of 1.06 ms.
+ */
+inline unsigned team_size(const bool has_gaps, const size_t num_rows, const size_t n) {
+    unsigned team = team_size(has_gaps);
+    while (!has_gaps && team < lofi::THREADS_PER_BLOCK && team < n &&
+           num_rows * team * 2 <= 2 * num_cores() * lofi::THREADS_PER_BLOCK) {
+        team *= 2;
+    }
+    return team;
+}
+
+/**
  * @brief Call a formula from lofi/shared/row_functions.hpp for each row along an axis, see the version for the CPU
  *
- * Only a few threads share a row, so this is slow for a small number of very long ones.
+ * At most one block of threads shares a row, so this is slow for a small number of extremely long ones.
  */
 template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... Others>
 void compute_rows(const Func func, const size_t axis, const Elements<T, Device::CUDA> &out, const Others &...others) {
@@ -380,8 +405,8 @@ void compute_rows(const Func func, const size_t axis, const Elements<T, Device::
         return;
     }
     const auto compute = [&](const auto &...arrays) {
-        const unsigned team = team_size((has_gaps_along(axis, arrays) || ...));
         const size_t n = out.layout.extents(axis);
+        const unsigned team = team_size((has_gaps_along(axis, arrays) || ...), out.layout.size() / n, n);
         std::apply(
             [&](const auto &...firsts) {
                 launch(find_kernel<T>(Func::name), out.layout.size() / n * team,
@@ -695,8 +720,9 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
     const Layout firsts = or_throw(x.layout.select(axis, 0, KeepDim::True));
     const auto [out_view, x_view] = kernel_views(out, Elements<const T, Device::CUDA>{x.data, firsts});
     const ssize_t stride = x.layout.strides(axis);
-    const unsigned team = team_size(stride != 1);
-    launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, x.layout.extents(axis), stride, team);
+    const size_t n = x.layout.extents(axis);
+    const unsigned team = team_size(stride != 1, out.layout.size(), n);
+    launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, n, stride, team);
 }
 
 /**

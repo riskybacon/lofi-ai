@@ -93,12 +93,13 @@ struct Team {
 
     /**
      * @param size 32 if the terms are next to each other in memory: a warp is fastest if its threads read
-     *             neighbors. Otherwise 8, and each warp works on 32 results next to each other.
+     *             neighbors. Several warps can work together, so this can also be 64, 128 or 256. Otherwise 8, and each
+     *             warp works on 32 results next to each other.
      */
-    __device__ explicit Team(const unsigned size) : size(size), distance(size == 32 ? 1 : 32) {
+    __device__ explicit Team(const unsigned size) : size(size), distance(size >= 32 ? 1 : 32) {
         const unsigned teams = THREADS_PER_BLOCK / size;
         member = threadIdx.x / distance % size;
-        result = size_t{blockIdx.x} * teams + (size == 32 ? threadIdx.x / 32 : threadIdx.x % 32);
+        result = size_t{blockIdx.x} * teams + (size >= 32 ? threadIdx.x / size : threadIdx.x % 32);
     }
 
     /**
@@ -109,9 +110,18 @@ struct Team {
         __shared__ Value values[THREADS_PER_BLOCK];
         values[threadIdx.x] = value;
         __syncthreads();
-        if (member == 0) {
-            for (unsigned i = 1; i < size; ++i) {
+        // First in each warp or each team of 8, and then the results of the warps
+        const unsigned first_size = min(size, 32u);
+        if (member % first_size == 0) {
+            for (unsigned i = 1; i < first_size; ++i) {
                 value = func(value, values[threadIdx.x + i * distance]);
+            }
+            values[threadIdx.x] = value;
+        }
+        if (size > first_size) {
+            __syncthreads();
+            for (unsigned i = first_size; member == 0 && i < size; i += first_size) {
+                value = func(value, values[threadIdx.x + i]);
             }
         }
         return value;

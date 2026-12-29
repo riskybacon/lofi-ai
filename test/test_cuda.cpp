@@ -282,6 +282,11 @@ void test_max() {
     }
 
     const auto large = Tensor<T>::randn({20, 700}, gen);
+    // Few long rows, with the same number many times
+    for (const extent_type &extents : {extent_type{1, 5000}, {3, 300}, {40, 100}}) {
+        const auto ties = Tensor<size_t>::randint(0, 200, extents, gen).template to<T>();
+        is_equal(ties.template to<CUDA>().argmax(1).template to<CPU>(), ties.argmax(1));
+    }
     const auto [values, indices] = large.template to<CUDA>().max(1);
     is_equal(values.template to<CPU>(), large.max(1).values);
     is_equal(indices.template to<CPU>(), large.max(1).indices);
@@ -622,9 +627,18 @@ void test_layers() {
  */
 template <typename T>
 void test_rows() {
+    std::vector<extent_type> all_extents;
     for (const size_t n : {1, 7, 8, 9, 31, 32, 33, 200}) {
-        const auto x = Tensor<T>::randn({n, 5, n}, gen);
-        const auto weights = Tensor<T>::randn({n, 5, n}, gen);
+        all_extents.push_back({n, 5, n});
+    }
+    // Few long rows, which more threads share
+    for (const size_t n : {63, 64, 65, 129, 255, 257, 3000}) {
+        all_extents.push_back({2, 3, n});
+        all_extents.push_back({1, 50, n});
+    }
+    for (const auto &extents : all_extents) {
+        const auto x = Tensor<T>::randn(extents, gen);
+        const auto weights = Tensor<T>::randn(extents, gen);
         const auto check = [&](const auto &func) {
             for (const size_t axis : {0, 1, 2}) {
                 const auto on_gpu = func(x.template to<CUDA>(), axis);
