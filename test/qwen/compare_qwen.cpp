@@ -173,6 +173,32 @@ void test_writer(const Model &model, const std::vector<size_t> &tokens) {
     is_equal(writer.size(), all.size());
 }
 
+/**
+ * @brief Tokens one by one give the same as all at once, also for a long text, whose graph changes several times
+ */
+template <typename Model>
+void test_long_text(const Model &model, const std::vector<size_t> &tokens) {
+    std::vector<size_t> text;
+    while (text.size() < 700) {
+        text.insert(text.end(), tokens.begin(), tokens.end());
+    }
+    QwenWriter writer(model, text.size());
+    QwenWriter at_once(model, text.size());
+    for (int round = 0; round < 2; ++round) { // The second time, the graph is the one for a long text at first
+        for (size_t i = 0; i < text.size(); ++i) {
+            const auto logits = writer.read({&text[i], 1});
+            if (i == 0 || (i >= 254 && i <= 257) || i == 512 || i + 1 == text.size()) {
+                at_once.clear();
+                const auto expected = at_once.read(std::span(text).first(i + 1));
+                is_equal(relative_error(logits.template to<Device::CPU>().copy(),
+                                        expected.template to<Device::CPU>().copy()) < 1e-4,
+                         true);
+            }
+        }
+        writer.clear();
+    }
+}
+
 void test_float(const std::filesystem::path &folder, const std::vector<std::string> &texts) {
     no_grad ng_;
     constexpr double max_error = 1e-4;
@@ -196,6 +222,9 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
         }
         if (tokens.size() > 10) {
             test_writer(model, to_vector(tokens));
+            if constexpr (device == Device::CUDA) { // Only the GPU uses graphs
+                test_long_text(model, to_vector(tokens));
+            }
         }
         const auto expected = to_vector(file.read<int64_t>("written").to<size_t>());
         // Without a cache, this is slow on the CPU

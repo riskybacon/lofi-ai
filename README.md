@@ -95,7 +95,7 @@ done
 ./qwen qwen3 "The capital of France is" 50
 ```
 
-On a Jetson AGX Orin, `./qwen_on_gpu_bf16` writes 93 tokens per second, `./qwen_on_gpu` 55, and `./qwen` 8 on the CPU.
+On a Jetson AGX Orin, `./qwen_on_gpu_bf16` writes 97 tokens per second, `./qwen_on_gpu` 55, and `./qwen` 8 on the CPU.
 
 4. Test, from the `build` directory
 ```bash

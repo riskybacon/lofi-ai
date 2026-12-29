@@ -292,6 +292,8 @@ CPU first, then CUDA. Update this list when a step is done.
       token, so it would only work until the context is full.
 - [x] Fused kernels for what Qwen3 does between its matrix products: 12 small kernels for each layer instead of 25. A
       token takes 10.7 instead of 11.2 ms, and a prompt with 128 tokens 20 instead of 24 ms.
+- [x] Tokens only read the used part of the cache, in steps of 256 places with a graph for each. A text with 700 tokens
+      takes 10.3 ms per token, and short ones 9.9 ms, for any size of the context.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the
