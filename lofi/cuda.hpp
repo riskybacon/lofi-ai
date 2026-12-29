@@ -1119,8 +1119,8 @@ inline void check_index_error() {
 /**
  * @brief out = silu(x @ gate) * (x @ y) with tensor cores, as one kernel
  *
- * @return Whether this was possible. It needs a single matrix x, weights that are transposed in memory, and rows that
- *         start at multiples of 16 bytes.
+ * @return Whether there is a fast kernel for this. It needs a single matrix x with enough rows, weights that are
+ *         transposed in memory, and rows that start at multiples of 16 bytes.
  */
 inline bool gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
                          const Elements<std::bfloat16_t, Device::CUDA> &x,
@@ -1144,6 +1144,11 @@ inline bool gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
         return false;
     }
     const size_t rows = extents[extents.size() - 2];
+    // With fewer rows, most of each tile is empty. Separate kernels then took 3% less time per token for 8 and 16 texts
+    // of Qwen3 on an A100, and the same on an Orin.
+    if (rows < 48) {
+        return false;
+    }
     const size_t columns = 2 * extents[extents.size() - 1]; // Of both products, which share the tiles
     constexpr size_t small = find_kernel<float>("gated_matmul_to_bf16");
     constexpr size_t large = find_kernel<float>("large_gated_matmul_to_bf16");
