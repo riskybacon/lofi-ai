@@ -237,6 +237,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   keys and values of Qwen3 took 0.9 of the time of three on an Orin, for up to 64 rows.
 - Divide once, and then multiply with the reciprocal. A division in a kernel is a call of a slow function. Dividing each
   element by the same root took a third of the time that attention needs for a new token without earlier ones.
+- Unroll short loops that read shared memory, with a number of steps that the compiler knows. A thread then asks for all
+  numbers before it waits for the first one. Look at what a kernel needs for empty inputs, too: attention for short texts
+  spent most of its time on that.
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
   Eight BF16 numbers also have to be put together first. This made `gated_matmul()` up to 1.5 times faster.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
@@ -338,6 +341,9 @@ CPU first, then CUDA. Update this list when a step is done.
       token within 27 instead of 90 ms.
 - [x] One product for the queries, keys and values of Qwen3, and one for the gate and the other half of its MLP. On an Orin, a
       prompt with 128 tokens takes 12.4 instead of 13.2 ms, and a token of 8 texts 13.6 instead of 14.1 ms.
+- [x] Attention for single tokens with less work for each text: one division for a norm, and no second kernel if one block
+      reads all keys of a query. On an Orin, a token of 64 texts takes 48.2 instead of 49.4 ms, and 120 texts that come at
+      once get 1,790 instead of 1,730 tokens per second.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

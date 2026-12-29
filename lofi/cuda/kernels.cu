@@ -1333,10 +1333,11 @@ __device__ float combine_shares(const size_t num_parts, const auto max, const au
  *
  * The indexes have 32 bits to save registers. With more than 128 in each thread, a core only has room for one block.
  *
- * @param out For each query num_parts parts, each from one block. combine_attention() adds them up.
+ * @param out The results, if parts is nullptr. Then there has to be one part for each query.
+ * @param parts For each query num_parts parts, each from one block. combine_attention() adds them up.
  */
 template <typename In>
-__device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens<float, In> &token,
+__device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi::NewTokens<float, In> &token,
                                 const unsigned num_parts, IndexError *error) {
     using Loaded = Neighbors<In>;
     constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
@@ -1350,7 +1351,7 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
     const unsigned first_query = blockIdx.x / num_parts * num_queries;
     const unsigned head = first_query / queries_per_key; // Of all texts
     const unsigned text = first_query / static_cast<unsigned>(token.heads);
-    const unsigned num_groups = blockDim.x / group_size;
+    constexpr unsigned num_groups = THREADS_PER_BLOCK / group_size;
     const unsigned group = threadIdx.x / group_size;
     const unsigned first_element = threadIdx.x % group_size * Loaded::size;
     const size_t position = token.position[text];
@@ -1373,7 +1374,7 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
 
     // The groups of a warp take neighboring keys, and a warp num_loads times as many before the next warp
     const unsigned warp = group / warp_groups;
-    const unsigned num_warps = num_groups / warp_groups;
+    constexpr unsigned num_warps = num_groups / warp_groups;
     constexpr unsigned warp_keys = num_loads * warp_groups;
     const auto load = [&](const In *from, const unsigned key) {
         return [&]<unsigned... I>(std::integer_sequence<unsigned, I...>) {
@@ -1384,6 +1385,8 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
     auto loaded_keys = load(keys, key);
     auto loaded_values = load(values, key);
 
+    static_assert(n == 128);
+    constexpr float inverse_root = 0.08838834764831845f; // 1 / sqrt(n)
     float query[num_queries][Loaded::size];
     float collected[num_queries][Loaded::size];
     float largest[num_queries];
@@ -1395,7 +1398,7 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
         sum[q] = 0;
 #pragma unroll
         for (unsigned i = 0; i < Loaded::size; ++i) {
-            query[q][i] = rotated[i] / sqrtf(static_cast<float>(n));
+            query[q][i] = rotated[i] * inverse_root;
             collected[q][i] = 0;
         }
     }
@@ -1473,37 +1476,58 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
         loaded_values = load(values, key);
     }
 
-    // Combine the groups of this block. Now each thread has one element of one query.
-    constexpr unsigned max_groups = THREADS_PER_BLOCK / group_size;
-    __shared__ float all_largest[num_queries][max_groups];
-    __shared__ float all_sums[num_queries][max_groups];
-    __shared__ float all_collected[num_queries][max_groups][n];
+    // Combine the groups of this block: first the largest score, then each group scales what it has. The loops are
+    // unrolled, so that a thread asks for all numbers before it waits for the first one.
+    __shared__ float all_largest[num_queries][num_groups];
+    __shared__ float all_sums[num_queries][num_groups];
+    __shared__ float all_collected[num_queries][num_groups][n];
+    if (first_element == 0) {
 #pragma unroll
-    for (unsigned q = 0; q < num_queries; ++q) {
-        if (first_element == 0) {
+        for (unsigned q = 0; q < num_queries; ++q) {
             all_largest[q][group] = largest[q];
-            all_sums[q][group] = sum[q];
-        }
-#pragma unroll
-        for (unsigned i = 0; i < Loaded::size; ++i) {
-            all_collected[q][group][first_element + i] = collected[q][i];
         }
     }
     __syncthreads();
+#pragma unroll
+    for (unsigned q = 0; q < num_queries; ++q) {
+        float max = -std::numeric_limits<float>::infinity();
+#pragma unroll
+        for (unsigned i = 0; i < num_groups; ++i) {
+            max = fmaxf(max, all_largest[q][i]);
+        }
+        // If no group has any keys, this must not become NaN
+        const float scale = largest[q] == max ? 1 : expf(largest[q] - max);
+        largest[q] = max;
+        if (first_element == 0) {
+            all_sums[q][group] = scale * sum[q];
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Loaded::size; ++i) {
+            all_collected[q][group][first_element + i] = scale * collected[q][i];
+        }
+    }
+    __syncthreads();
+    // Now each thread has one element of one query
     static_assert(num_queries * n == THREADS_PER_BLOCK);
     const unsigned q = threadIdx.x / n;
     const unsigned element = threadIdx.x % n;
-    AttentionPart<float> &result = out[(first_query + q) * num_parts + part];
-    result.values[element] = combine_shares(
-        num_groups, [&](const unsigned i) { return all_largest[q][i]; },
-        [&](const unsigned i) { return all_sums[q][i]; },
-        [&](const unsigned i) { return all_collected[q][i][element]; },
-        [&](const float max, const float sum) {
-            if (element == 0) {
-                result.max = max;
-                result.sum = sum;
-            }
-        });
+    float total = 0;
+    float value = 0;
+#pragma unroll
+    for (unsigned i = 0; i < num_groups; ++i) {
+        total += all_sums[q][i];
+        value += all_collected[q][i][element];
+    }
+    if (parts == nullptr) {
+        out[(first_query + q) * n + element] = static_cast<In>(value / total);
+        return;
+    }
+    AttentionPart<float> &result = parts[(first_query + q) * num_parts + part];
+    result.values[element] = value;
+    if (element == 0) {
+        result.max = largest[q];
+        result.sum = total;
+    }
 }
 
 /**
@@ -2078,9 +2102,9 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
         normalize_row(out + blockIdx.x * n, x + blockIdx.x * n, weight, n, eps, [] {});                                \
     }
 #define ATTENTION_KERNELS(OF, IN)                                                                                      \
-    __global__ void attention_parts##OF##_float(AttentionPart<float> *out, lofi::NewTokens<float, IN> token,           \
-                                                size_t num_parts, IndexError *error) {                                 \
-        attention_parts(out, token, num_parts, error);                                                                 \
+    __global__ void attention_parts##OF##_float(                                                                       \
+        IN *out, AttentionPart<float> *parts, lofi::NewTokens<float, IN> token, size_t num_parts, IndexError *error) { \
+        attention_parts(out, parts, token, num_parts, error);                                                          \
     }                                                                                                                  \
     __global__ void combine_attention##OF##_float(IN *out, const AttentionPart<float> *parts, size_t num_parts,        \
                                                   size_t num_queries) {                                                \

@@ -1222,12 +1222,18 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
         const size_t queries = num_single * tokens.heads;
         const size_t pairs = queries / lofi::ATTENTION_QUERIES;
         const size_t num_parts = std::max<size_t>(1, 2 * num_cores() / pairs);
-        const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(queries * num_parts);
-        const auto *const all_parts = static_cast<const lofi::AttentionPart<float> *>(parts.get());
-        launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), pairs * num_parts,
-                      threads, parts.get(), tokens, num_parts, index_error());
-        launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"), queries * n,
-               aligned_pointer(out), all_parts, num_parts, queries);
+        constexpr size_t kernel = find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts");
+        lofi::AttentionPart<float> *const no_parts = nullptr;
+        if (num_parts == 1) {
+            launch_blocks(kernel, pairs, threads, aligned_pointer(out), no_parts, tokens, num_parts, index_error());
+        } else {
+            const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(queries * num_parts);
+            const auto *const all_parts = static_cast<const lofi::AttentionPart<float> *>(parts.get());
+            launch_blocks(kernel, pairs * num_parts, threads, aligned_pointer(out), parts.get(), tokens, num_parts,
+                          index_error());
+            launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"), queries * n,
+                   aligned_pointer(out), all_parts, num_parts, queries);
+        }
     }
     if (num_groups > 0) {
         // Tokens also need the keys of their neighbors, so all of them have to be in the cache first
