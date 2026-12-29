@@ -148,6 +148,8 @@ void test_generator(const Model &model, const std::vector<size_t> &tokens) {
     is_equal(generator.decode().empty(), true);
     throws_exception(std::out_of_range, generator.append(0, all));
     throws_exception(std::length_error, generator.add({}));
+    throws_exception(std::out_of_range, generator.add(std::vector<size_t>{1, model.config.vocab_size}));
+    is_equal(generator.num_texts(), 0UZ);
     const size_t other = generator.add(all.first(1));
     const size_t text = generator.add(all.first(2));
     throws_exception(std::length_error, generator.add(all));
@@ -196,12 +198,14 @@ void test_long_text(const Model &model, const std::vector<size_t> &tokens) {
 }
 
 /**
- * @brief Texts that are written together get the same tokens as alone, also if others join and leave in between
+ * @brief Texts that are written together get the same tokens as alone, also if others join and leave in between, and if
+ *        prompts are read in parts
  */
 template <typename Model>
 void test_several_texts(const Model &model, const std::vector<std::vector<size_t>> &prompts,
-                        const std::vector<std::vector<size_t>> &expected, const size_t max_texts) {
-    QwenGenerator generator(model, {.max_texts = max_texts, .context_size = 200});
+                        const std::vector<std::vector<size_t>> &expected, const size_t max_texts,
+                        const size_t prompt_tokens) {
+    QwenGenerator generator(model, {.max_texts = max_texts, .context_size = 200, .prompt_tokens = prompt_tokens});
     struct Written {
         size_t prompt;
         std::vector<size_t> tokens;
@@ -215,7 +219,8 @@ void test_several_texts(const Model &model, const std::vector<std::vector<size_t
             texts[generator.add(prompts[prompt])] = {prompt, {}};
         }
         const auto new_tokens = generator.decode();
-        is_equal(new_tokens.size(), texts.size());
+        is_equal(!new_tokens.empty() && new_tokens.size() <= texts.size(), true);
+        is_equal(generator.num_texts(), texts.size());
         for (const auto &[text, token] : new_tokens) {
             auto &[prompt, tokens] = texts.at(text);
             tokens.push_back(token);
@@ -277,8 +282,8 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
                                  count_same(with_cache, expected))
                   << std::endl;
     }
-    test_several_texts(model, prompts, all_expected, 3);
-    test_several_texts(model, prompts, all_expected, 8);
+    test_several_texts(model, prompts, all_expected, 3, 256);
+    test_several_texts(model, prompts, all_expected, 8, 5); // Most prompts need several parts
 }
 
 /**

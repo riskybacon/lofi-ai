@@ -45,6 +45,7 @@ double time_per_token(auto &generator, const size_t num_texts, const size_t text
     std::vector<size_t> texts;
     for (size_t i = 0; i < num_texts; ++i) {
         texts.push_back(generator.add(std::span(tokens).first(text_size - 2 * num_tokens)));
+        generator.most_likely(texts.back()); // Reads the whole prompt
     }
     const double time = median_time([&] { generator.decode(); }, num_tokens);
     for (const size_t text : texts) {
