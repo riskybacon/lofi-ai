@@ -245,7 +245,7 @@ struct TokenHeads {
  * @brief Attention for one new token: normalize and rotate its queries and keys, put its keys and values into the
  *        cache, and collect the values of all tokens up to this one
  *
- * On the GPU, these are three kernels. They know the position only when they run, so a CudaGraph works for all of them.
+ * On the GPU, these are two kernels. They know the position only when they run, so a CudaGraph works for all of them.
  * This is only possible for float, for heads with 128 elements, and if an even number of queries shares each key.
  *
  * @param cached_keys, cached_values (key_value_heads, context_size, head_size)
@@ -289,7 +289,6 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
             throw std::invalid_argument("attend_with_cache: there are only kernels for heads with 128 elements, and an "
                                         "even number of queries for each key");
         }
-        const auto rotated = Tensor<To, D>::empty(heads);
         const auto out = Tensor<To, D>::empty(heads);
         attend_with_cache(
             out.elements(),
@@ -302,7 +301,6 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
                                   .cos = aligned_pointer(token.cos.elements()),
                                   .sin = aligned_pointer(token.sin.elements()),
                                   .position = token.position.elements().data + token.position.layout().offset(),
-                                  .rotated_queries = aligned_pointer(rotated.elements()),
                                   .cached_keys = aligned_pointer(cached_keys.elements()),
                                   .cached_values = aligned_pointer(cached_values.elements()),
                                   .context_size = cached_keys.extents(1),

@@ -135,7 +135,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 73> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 71> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -186,8 +186,6 @@ inline constexpr std::array<std::string_view, 73> kernel_operations = {"accumula
                                                                        "normalize_and_multiply",
                                                                        "normalize_and_gated_multiply",
                                                                        "normalize_and_gated_multiply_to_bf16",
-                                                                       "prepare_attention",
-                                                                       "prepare_attention_of_bf16",
                                                                        "attention_parts",
                                                                        "attention_parts_of_bf16",
                                                                        "combine_attention",
@@ -219,17 +217,15 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 11> float_kernel_operations = {"aligned_rms_normalize",
-                                                                             "aligned_rms_normalize_to_bf16",
-                                                                             "normalize_and_multiply",
-                                                                             "normalize_and_gated_multiply",
-                                                                             "normalize_and_gated_multiply_to_bf16",
-                                                                             "prepare_attention",
-                                                                             "prepare_attention_of_bf16",
-                                                                             "attention_parts",
-                                                                             "attention_parts_of_bf16",
-                                                                             "combine_attention",
-                                                                             "combine_attention_of_bf16"};
+inline constexpr std::array<std::string_view, 9> float_kernel_operations = {"aligned_rms_normalize",
+                                                                            "aligned_rms_normalize_to_bf16",
+                                                                            "normalize_and_multiply",
+                                                                            "normalize_and_gated_multiply",
+                                                                            "normalize_and_gated_multiply_to_bf16",
+                                                                            "attention_parts",
+                                                                            "attention_parts_of_bf16",
+                                                                            "combine_attention",
+                                                                            "combine_attention_of_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -1020,10 +1016,8 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
 
     constexpr bool is_bf16 = std::same_as<In, std::bfloat16_t>;
     constexpr unsigned threads = lofi::THREADS_PER_BLOCK;
-    launch(find_kernel<float>(is_bf16 ? "prepare_attention_of_bf16" : "prepare_attention"),
-           (token.heads + 2 * token.key_value_heads) * 32, token, index_error());
     launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), groups * num_parts,
-                  threads, parts.get(), token, num_parts);
+                  threads, parts.get(), token, num_parts, index_error());
     launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"),
            token.heads * lofi::ATTENTION_HEAD_SIZE, aligned_pointer(out), all_parts, num_parts, token.heads);
 }

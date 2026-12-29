@@ -147,7 +147,6 @@ struct NewToken {
     const T *cos; //< Of the rotation, for half of a row
     const T *sin;
     const size_t *position; //< Of the token in the text
-    In *rotated_queries;    //< A result
     In *cached_keys;        //< A row for each position, and then the next head
     In *cached_values;
     size_t context_size; //< The number of positions
