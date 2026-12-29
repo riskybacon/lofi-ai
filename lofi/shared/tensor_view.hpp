@@ -128,13 +128,15 @@ struct RowToNormalize {
  * These are compiled into the kernels, because loops with a fixed size are faster. They fit all sizes of Qwen3.
  */
 inline constexpr size_t ATTENTION_HEAD_SIZE = 128;
-inline constexpr size_t ATTENTION_QUERIES = 2; //< That a block computes for the same keys
+inline constexpr size_t ATTENTION_QUERIES = 2;           //< That a block computes for the same keys
+inline constexpr size_t ATTENTION_GROUP = 16;            //< How many neighboring tokens of a prompt a block can compute
+inline constexpr unsigned ATTENTION_GROUP_THREADS = 128; //< In such a block
 
 /**
- * @brief The queries, keys and values of the next token of each text, and the cache with those of the tokens before
+ * @brief The queries, keys and values of new tokens, and the cache with those of the tokens before
  *
  * Every pointer to numbers in T or In is the start of rows with ATTENTION_HEAD_SIZE elements that start at multiples of
- * 16 bytes. There is one for each head, first all of the first text.
+ * 16 bytes. There is one for each head, first all of the first token.
  */
 template <typename T, typename In>
 struct NewTokens {
@@ -144,15 +146,16 @@ struct NewTokens {
     const T *query_weight; //< For the norm
     const T *key_weight;
     T eps;
-    const T *cos; //< Of the rotation, for half of a row, and then the next text
+    const T *cos; //< Of the rotation, for half of a row, and then the next token
     const T *sin;
-    const size_t *position; //< Of the token in each text
-    const size_t *place;    //< Of each text in the cache
+    const size_t *position; //< Of each token in its text
+    const size_t *place;    //< Of its text in the cache
+    const size_t *groups;   //< The first token of each group of neighbors in a text, and the end of the last group
     In *cached_keys;        //< A row for each position, then the next head, and then the next place
     In *cached_values;
     size_t num_places;
     size_t context_size; //< The number of positions
-    size_t heads;        //< Of one text
+    size_t heads;        //< Of one token
     size_t key_value_heads;
 };
 

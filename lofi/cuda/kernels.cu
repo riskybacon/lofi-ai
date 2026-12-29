@@ -1378,6 +1378,392 @@ __device__ void attention_parts(AttentionPart<float> *out, const lofi::NewTokens
 }
 
 /**
+ * @brief The same as TensorCore for float, which tensor cores can't multiply
+ */
+struct FloatCore {
+    static constexpr size_t size = TensorCore::size;
+
+    struct Rows {
+        float x[2][size];
+    };
+    struct Columns {
+        float x[4][size];
+    };
+
+    float sums[2][4] = {}; //< The same elements as in TensorCore
+
+    /**
+     * @brief Read neighbors, four with each instruction, because threads often need rows that start in the same bank
+     */
+    static __device__ void load_row(float (&out)[size], const float *first) {
+#pragma unroll
+        for (unsigned k = 0; k < size; k += 4) {
+            const float4 four = *reinterpret_cast<const float4 *>(first + k);
+            out[k] = four.x;
+            out[k + 1] = four.y;
+            out[k + 2] = four.z;
+            out[k + 3] = four.w;
+        }
+    }
+
+    template <bool Transposed>
+        requires(!Transposed)
+    static __device__ Rows load_a(const float *first, const size_t stride) {
+        const unsigned row = threadIdx.x % 32 / 4;
+        Rows out;
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            load_row(out.x[i], first + (row + i * 8) * stride);
+        }
+        return out;
+    }
+
+    template <bool Transposed>
+    static __device__ Columns load_b(const float *first, const size_t stride) {
+        const unsigned column = threadIdx.x % 4 * 2;
+        Columns out;
+#pragma unroll
+        for (unsigned i = 0; i < 4; i += 2) {
+            const unsigned position = column + i / 2 * 8;
+            if constexpr (Transposed) {
+                load_row(out.x[i], first + position * stride);
+                load_row(out.x[i + 1], first + (position + 1) * stride);
+            } else {
+#pragma unroll
+                for (unsigned k = 0; k < size; ++k) {
+                    const float2 two = *reinterpret_cast<const float2 *>(first + k * stride + position);
+                    out.x[i][k] = two.x;
+                    out.x[i + 1][k] = two.y;
+                }
+            }
+        }
+        return out;
+    }
+
+    __device__ void add_product(const Rows &a, const Columns &b) {
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+#pragma unroll
+                for (unsigned k = 0; k < size; ++k) {
+                    sums[half][i] += a.x[i / 2][k] * b.x[half * 2 + i % 2][k];
+                }
+            }
+        }
+    }
+};
+
+/**
+ * @brief Call func with each element of a product that this thread has, and its row and column
+ */
+template <typename Core>
+__device__ void for_each_sum(Core &core, const auto func) {
+    const unsigned lane = threadIdx.x % 32;
+#pragma unroll
+    for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            func(core.sums[half][i], lane / 4 + i / 2 * 8, lane % 4 * 2 + i % 2 + half * 8);
+        }
+    }
+}
+
+/**
+ * @brief Some rows of a cache, on their way to shared memory. A block of threads reads them together.
+ */
+template <typename In, size_t Rows>
+class CachedRows {
+    using Loaded = Neighbors<In>;
+    static constexpr unsigned per_row = lofi::ATTENTION_HEAD_SIZE / Loaded::size;
+    static constexpr unsigned count = Rows * per_row / lofi::ATTENTION_GROUP_THREADS;
+
+    std::array<Loaded, count> loaded_;
+
+    template <unsigned... I>
+    __device__ CachedRows(const In *first, const unsigned row, const unsigned num_rows,
+                          std::integer_sequence<unsigned, I...>)
+        : loaded_{
+              Loaded(first + (size_t{row} * per_row + threadIdx.x + I * lofi::ATTENTION_GROUP_THREADS) * Loaded::size,
+                     row + (threadIdx.x + I * lofi::ATTENTION_GROUP_THREADS) / per_row < num_rows)...} {}
+
+  public:
+    /**
+     * @param row The first one. Those that aren't before num_rows are 0.
+     */
+    __device__ CachedRows(const In *first, const unsigned row, const unsigned num_rows)
+        : CachedRows(first, row, num_rows, std::make_integer_sequence<unsigned, count>{}) {}
+
+    template <typename Buffer>
+    __device__ void store(Buffer &buffer) const {
+#pragma unroll
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned position = threadIdx.x + i * lofi::ATTENTION_GROUP_THREADS;
+            *reinterpret_cast<uint4 *>(&buffer[position / per_row, position % per_row * Loaded::size]) =
+                loaded_[i].words;
+        }
+    }
+};
+
+/**
+ * @brief Normalize and rotate the keys of new tokens, and put them into the cache, with the values
+ */
+template <typename In>
+__device__ void store_in_cache(const lofi::NewTokens<float, In> &token, const size_t first_token,
+                               const size_t num_tokens, IndexError *error) {
+    using Loaded = Neighbors<In>;
+    constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
+    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / ROW_THREADS<In>;
+    const unsigned first_element = threadIdx.x % ROW_THREADS<In> * Loaded::size;
+    if (row >= num_tokens * token.key_value_heads) {
+        return;
+    }
+    const size_t i = first_token + row / token.key_value_heads;
+    const size_t head = row % token.key_value_heads;
+    const size_t from = (i * token.key_value_heads + head) * n + first_element;
+    const size_t rotation = i * (n / 2) + first_element % (n / 2);
+    const auto value = load_part<In>(token.values + from);
+    const auto key =
+        normalize_and_rotate<In>(load_part<In>(token.keys + from), load_part<In>(token.key_weight + first_element),
+                                 load_part<In>(token.cos + rotation), load_part<In>(token.sin + rotation), token.eps);
+    const auto write = [](In *to, const RowPart<In> &x) {
+        alignas(16) In rounded[Loaded::size];
+#pragma unroll
+        for (unsigned k = 0; k < Loaded::size; ++k) {
+            rounded[k] = static_cast<In>(x[k]);
+        }
+        *reinterpret_cast<uint4 *>(to) = *reinterpret_cast<const uint4 *>(rounded);
+    };
+    with_selected(token.place[i], token.num_places, token.key_value_heads, error, [&](const ssize_t place) {
+        with_selected(token.position[i], token.context_size, n, error, [&](const ssize_t position) {
+            const size_t to = (place + head) * token.context_size * n + position + first_element;
+            write(token.cached_keys + to, key);
+            write(token.cached_values + to, value);
+        });
+    });
+}
+
+/**
+ * @brief The shared memory of a block, see attention_of_group(). The compiler allows 48 KB, which float needs
+ * completely.
+ */
+template <typename In>
+struct AttentionBuffers {
+    static constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
+    static constexpr unsigned num_queries = lofi::ATTENTION_GROUP * lofi::ATTENTION_QUERIES;
+    static constexpr unsigned num_keys = 128 / sizeof(In); // At once
+
+    template <typename T, size_t Rows, size_t Columns>
+    using Buffer = TileBuffer<T, Rows, Columns, std::is_same_v<In, bf16> ? 8 : 0>; // With padding, see TileBuffer
+
+    struct Softmax {
+        union {
+            Buffer<float, num_queries, num_keys> scores;
+            Buffer<In, num_queries, num_keys> shares;
+        };
+        float scale[num_queries];
+    };
+
+    Buffer<In, num_queries, n> queries;
+    Buffer<In, num_keys, n> values;
+    union {
+        Buffer<In, num_keys, n> keys;
+        Softmax softmax; // Replaces the keys after they were used
+    };
+};
+
+/**
+ * @brief Attention for some neighboring tokens of a text, whose keys and values are already in the cache
+ *
+ * A block computes ATTENTION_GROUP tokens, for ATTENTION_QUERIES heads that share keys. It goes through the keys and
+ * values in tiles, and multiplies them with tensor cores if they have 16 bits. The scores stay in shared memory. Like
+ * in attention_parts(), softmax is relative to the largest score so far.
+ *
+ * Neighboring blocks have the same keys, so that they find them in the cache of the GPU.
+ */
+template <typename In>
+__device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &token, const size_t num_groups) {
+    using Buffers = AttentionBuffers<In>;
+    using Core = std::conditional_t<std::is_same_v<In, bf16>, TensorCore, FloatCore>;
+    using KeyRows = CachedRows<In, Buffers::num_keys>;
+    constexpr unsigned n = Buffers::n;
+    constexpr unsigned size = Core::size;
+    constexpr unsigned num_queries = Buffers::num_queries;
+    constexpr unsigned tile_keys = Buffers::num_keys;
+    constexpr unsigned group_size = lofi::ATTENTION_GROUP;
+    constexpr unsigned threads = lofi::ATTENTION_GROUP_THREADS;
+    static_assert(lofi::ATTENTION_GROUP_THREADS == 128 && group_size == size && num_queries == 2 * size);
+
+    const size_t group = blockIdx.x % num_groups;
+    const size_t first_head = blockIdx.x / num_groups * lofi::ATTENTION_QUERIES;
+    const size_t key_head = first_head / (token.heads / token.key_value_heads);
+    const size_t first_token = token.groups[group];
+    const unsigned num_tokens = token.groups[group + 1] - first_token;
+    const size_t position = token.position[first_token];
+    const size_t place = token.place[first_token];
+    const unsigned num_keys = place < token.num_places ? min(position + num_tokens, token.context_size) : 0;
+    const size_t first_cached = (place * token.key_value_heads + key_head) * token.context_size * n;
+    const unsigned warp = threadIdx.x / 32;
+    constexpr float inverse_root = 0.08838834764831845f; // 1 / sqrt(n)
+    static_assert(n == 128);
+    // If there are fewer tokens, the last one is there several times
+    const auto token_of = [&](const unsigned query) { return min(query % group_size, num_tokens - 1); };
+
+    // They are on their way while this block prepares the queries
+    KeyRows loaded_keys(token.cached_keys + first_cached, 0, num_keys);
+    KeyRows loaded_values(token.cached_values + first_cached, 0, num_keys);
+    __shared__ Buffers buffers;
+    {
+        constexpr unsigned row_threads = ROW_THREADS<In>;
+        constexpr unsigned rows_at_once = threads / row_threads;
+        constexpr unsigned num_rows = num_queries / rows_at_once; // For each thread
+        const unsigned first_element = threadIdx.x % row_threads * Neighbors<In>::size;
+        const auto query_of = [&](const unsigned i) { return i * rows_at_once + threadIdx.x / row_threads; };
+        // Ask for all of them before using the first one
+        RowPart<In> rows[num_rows];
+        RowPart<In> cos[num_rows];
+        RowPart<In> sin[num_rows];
+        const auto weight = load_part<In>(token.query_weight + first_element);
+#pragma unroll
+        for (unsigned i = 0; i < num_rows; ++i) {
+            const size_t row = first_token + token_of(query_of(i));
+            const size_t head = first_head + query_of(i) / group_size;
+            const size_t rotation = row * (n / 2) + first_element % (n / 2);
+            rows[i] = load_part<In>(token.queries + (row * token.heads + head) * n + first_element);
+            cos[i] = load_part<In>(token.cos + rotation);
+            sin[i] = load_part<In>(token.sin + rotation);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < num_rows; ++i) {
+            const auto rotated = normalize_and_rotate<In>(rows[i], weight, cos[i], sin[i], token.eps);
+#pragma unroll
+            for (unsigned k = 0; k < rotated.size(); ++k) {
+                buffers.queries[query_of(i), first_element + k] = static_cast<In>(rotated[k]);
+            }
+        }
+    }
+
+    // For softmax, four threads share a query
+    const unsigned query = threadIdx.x / 4;
+    const unsigned last_key = position + token_of(query);
+    const auto combine = [](float x, const auto func) {
+        x = func(x, __shfl_xor_sync(~0u, x, 1));
+        return func(x, __shfl_xor_sync(~0u, x, 2));
+    };
+    float largest = -std::numeric_limits<float>::infinity();
+    float sum = 0;        // Of the shares that this thread has seen
+    Core collected[2][2]; // Each warp has 32 columns of the values, for all queries
+
+    for (unsigned key = 0; key < num_keys; key += tile_keys) {
+        __syncthreads(); // Nobody needs the last tile anymore
+        loaded_keys.store(buffers.keys);
+        loaded_values.store(buffers.values);
+        __syncthreads();
+        // The next tile is on its way while this one is used
+        loaded_keys = KeyRows(token.cached_keys + first_cached, key + tile_keys, num_keys);
+        loaded_values = KeyRows(token.cached_values + first_cached, key + tile_keys, num_keys);
+
+        // Two warps have the queries of one head each, for the first half of the keys, and two for the second half
+        constexpr unsigned warp_products = tile_keys / 2 / size;
+        const unsigned first_query = warp % 2 * size;
+        const unsigned first_key = warp / 2 * (tile_keys / 2);
+        Core scores[warp_products];
+#pragma unroll
+        for (unsigned k = 0; k < n; k += size) {
+            const auto a = Core::template load_a<false>(&buffers.queries[first_query, k], buffers.queries.stride);
+#pragma unroll
+            for (unsigned j = 0; j < warp_products; ++j) {
+                scores[j].add_product(
+                    a, Core::template load_b<true>(&buffers.keys[first_key + j * size, k], buffers.keys.stride));
+            }
+        }
+        __syncthreads(); // The scores replace the keys
+#pragma unroll
+        for (unsigned j = 0; j < warp_products; ++j) {
+            for_each_sum(scores[j], [&](const float score, const unsigned row, const unsigned column) {
+                buffers.softmax.scores[first_query + row, first_key + j * size + column] = score * inverse_root;
+            });
+        }
+        __syncthreads();
+
+        constexpr unsigned thread_keys = tile_keys / 4;
+        const unsigned own_keys = threadIdx.x % 4 * thread_keys;
+        float own_scores[thread_keys];
+        float new_largest = largest;
+#pragma unroll
+        for (unsigned i = 0; i < thread_keys; ++i) {
+            own_scores[i] = key + own_keys + i <= last_key ? buffers.softmax.scores[query, own_keys + i]
+                                                           : -std::numeric_limits<float>::infinity();
+            new_largest = fmaxf(new_largest, own_scores[i]);
+        }
+        new_largest = combine(new_largest, [](const float x, const float y) { return fmaxf(x, y); });
+        const float scale = expf(largest - new_largest);
+        largest = new_largest;
+        sum *= scale;
+        __syncthreads(); // The shares replace the scores
+        buffers.softmax.scale[query] = scale;
+#pragma unroll
+        for (unsigned i = 0; i < thread_keys; ++i) {
+            const In share = static_cast<In>(expf(own_scores[i] - new_largest));
+            buffers.softmax.shares[query, own_keys + i] = share;
+            sum += static_cast<float>(share);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                for_each_sum(collected[i][j], [&](float &value, const unsigned row, unsigned) {
+                    value *= buffers.softmax.scale[i * size + row];
+                });
+            }
+        }
+#pragma unroll
+        for (unsigned k = 0; k < tile_keys; k += size) {
+            const auto left = Core::template load_b<false>(&buffers.values[k, warp * 32], buffers.values.stride);
+            const auto right =
+                Core::template load_b<false>(&buffers.values[k, warp * 32 + size], buffers.values.stride);
+#pragma unroll
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto a =
+                    Core::template load_a<false>(&buffers.softmax.shares[i * size, k], buffers.softmax.shares.stride);
+                collected[i][0].add_product(a, left);
+                collected[i][1].add_product(a, right);
+            }
+        }
+    }
+
+    __syncthreads();
+    buffers.softmax.scale[query] = 1 / combine(sum, [](const float x, const float y) { return x + y; });
+    __syncthreads();
+    // Through shared memory, so that each thread writes 16 bytes at once
+    auto &results = buffers.queries;
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+            for_each_sum(collected[i][j], [&](const float value, const unsigned row, const unsigned column) {
+                results[i * size + row, warp * 32 + j * size + column] =
+                    static_cast<In>(value * buffers.softmax.scale[i * size + row]);
+            });
+        }
+    }
+    __syncthreads();
+    constexpr unsigned neighbors = Neighbors<In>::size;
+#pragma unroll
+    for (unsigned i = threadIdx.x; i < num_queries * n / neighbors; i += lofi::ATTENTION_GROUP_THREADS) {
+        const unsigned row = i * neighbors / n;
+        const unsigned element = i * neighbors % n;
+        if (row % group_size < num_tokens) {
+            In *const to =
+                out + ((first_token + row % group_size) * token.heads + first_head + row / group_size) * n + element;
+            *reinterpret_cast<uint4 *>(to) = *reinterpret_cast<const uint4 *>(&results[row, element]);
+        }
+    }
+}
+
+/**
  * @brief The values that the queries have collected from all keys, with the parts of attention_parts()
  */
 template <typename In>
@@ -1570,6 +1956,13 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
     __global__ void combine_attention##OF##_float(IN *out, const AttentionPart<float> *parts, size_t num_parts,        \
                                                   size_t num_queries) {                                                \
         combine_attention(out, parts, num_parts, num_queries);                                                         \
+    }                                                                                                                  \
+    __global__ void store_in_cache##OF##_float(lofi::NewTokens<float, IN> token, size_t first_token,                   \
+                                               size_t num_tokens, IndexError *error) {                                 \
+        store_in_cache(token, first_token, num_tokens, error);                                                         \
+    }                                                                                                                  \
+    __global__ void attention_of_group##OF##_float(IN *out, lofi::NewTokens<float, IN> token, size_t num_groups) {     \
+        attention_of_group(out, token, num_groups);                                                                    \
     }
 
 extern "C" {

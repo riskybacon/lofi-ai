@@ -12,7 +12,10 @@
 
 #include <array>
 #include <concepts>
+#include <cstddef>
 #include <format>
+#include <limits>
+#include <span>
 #include <stdexcept>
 #include <stdfloat>
 #include <string_view>
@@ -226,31 +229,95 @@ Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate, const Tenso
 }
 
 /**
- * @brief What attention needs of the next token of each text
+ * @brief A mask for new tokens after `before` others. Each may use the ones before it and itself.
+ *
+ * @return (num_tokens, before + num_tokens), with 0 where a token may use another one, and -infinity where not
+ */
+template <std::floating_point T, Device D = Device::CPU>
+Tensor<T, D> make_mask(const size_t num_tokens, const size_t before = 0) {
+    no_grad ng_;
+    const Tensor<T> mask({num_tokens, before + num_tokens});
+    for (size_t i = 0; i < num_tokens; ++i) {
+        mask.slice({{i, i + 1}, {before + i + 1, before + num_tokens}}) = -std::numeric_limits<T>::infinity();
+    }
+    return mask.template to<D>();
+}
+
+/**
+ * @brief Which of some new tokens are neighbors in the same text, for attend_with_cache()
+ *
+ * They are the last ones of all new tokens. A group can have up to lofi::ATTENTION_GROUP tokens, so a long part of a
+ * text is several groups, in the order of the text.
+ */
+template <Device D>
+class TokenGroups {
+    size_t num_single_ = 0;
+    size_t num_tokens_ = 0;
+
+  public:
+    Tensor<size_t, D> first; //< The first token of each group, and the end of the last one. Empty without groups.
+
+    TokenGroups() = default;
+
+    /**
+     * @param num_single The number of tokens before the first group
+     * @param parts How many neighbors there are in each text
+     */
+    TokenGroups(const size_t num_single, const std::span<const size_t> parts) : num_single_(num_single) {
+        std::vector<size_t> firsts = {num_single};
+        for (size_t left : parts) {
+            while (left > 0) {
+                const size_t count = std::min(left, lofi::ATTENTION_GROUP);
+                firsts.push_back(firsts.back() + count);
+                left -= count;
+            }
+        }
+        num_tokens_ = firsts.back() - num_single;
+        if (num_tokens_ > 0) {
+            first = Tensor<size_t>({firsts.size()}, firsts).template to<D>();
+        }
+    }
+
+    size_t size() const { return num_tokens_ > 0 ? first.size() - 1 : 0; }
+    size_t num_tokens() const { return num_tokens_; }
+
+    /**
+     * @brief Whether these can be groups of this many new tokens
+     */
+    bool fit(const size_t num_tokens) const { return num_tokens_ == 0 || num_single_ + num_tokens_ == num_tokens; }
+};
+
+/**
+ * @brief What attention needs of new tokens, which can belong to different texts
+ *
+ * The first ones are each the only new token of their text. After them, there can be groups of neighbors in the same
+ * text, like the parts of a prompt.
  */
 template <std::floating_point T, Device D>
 struct TokenHeads {
-    Tensor<T, D> queries; //< (texts, heads, head_size)
-    Tensor<T, D> keys;    //< (texts, key_value_heads, head_size)
+    Tensor<T, D> queries; //< (tokens, heads, head_size)
+    Tensor<T, D> keys;    //< (tokens, key_value_heads, head_size)
     Tensor<T, D> values;  //< The same
     Tensor<T, D> query_weight;
     Tensor<T, D> key_weight;
     T eps;
-    Tensor<T, D> cos; //< (texts, head_size / 2)
+    Tensor<T, D> cos; //< (tokens, head_size / 2)
     Tensor<T, D> sin;
-    Tensor<size_t, D> position; //< Of the token in each text, as (texts)
-    Tensor<size_t, D> place;    //< Of each text in the cache, as (texts). They have to be different.
+    Tensor<size_t, D> position; //< Of each token in its text, as (tokens)
+    Tensor<size_t, D> place;    //< Of its text in the cache, as (tokens)
+    TokenGroups<D> groups = {};
 };
 
 /**
- * @brief Attention for the next token of each text: normalize and rotate its queries and keys, put its keys and values
- *        into the cache, and collect the values of all tokens of the text up to this one
+ * @brief Attention for new tokens: normalize and rotate their queries and keys, put their keys and values into the
+ *        cache, and collect the values of all tokens of the same text up to each one
  *
- * On the GPU, these are two kernels. They know the positions only when they run, so a CudaGraph works for all of them.
- * This is only possible for float, for heads with 128 elements, and if an even number of queries shares each key.
+ * On the GPU, these are two kernels for the single tokens, and two for the groups. They know the positions only when
+ * they run, so a CudaGraph works for all of them. This is only possible for float, for heads with 128 elements, and if
+ * an even number of queries shares each key.
  *
  * @param cached_keys, cached_values (places, key_value_heads, context_size, head_size)
- * @return (texts, heads, head_size)
+ * @return (tokens, heads, head_size)
  */
 template <std::floating_point To, std::floating_point T, Device D>
 Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cached_keys, Tensor<To, D> cached_values) {
@@ -262,14 +329,14 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
         throw std::invalid_argument("attend_with_cache: the queries and keys need the same even head size, and the "
                                     "number of queries has to be a multiple of the number of keys");
     }
-    const size_t texts = heads[0];
+    const size_t tokens = heads[0];
     const size_t n = heads[2];
     const extent_type weights = {n};
-    const extent_type half = {texts, n / 2};
+    const extent_type half = {tokens, n / 2};
     if (token.values.extents() != shared || token.query_weight.extents() != weights ||
         token.key_weight.extents() != weights || token.cos.extents() != half || token.sin.extents() != half ||
-        token.position.extents() != extent_type{texts} || token.place.extents() != extent_type{texts} ||
-        cached_keys.rank() != 4 ||
+        token.position.extents() != extent_type{tokens} || token.place.extents() != extent_type{tokens} ||
+        !token.groups.fit(tokens) || cached_keys.rank() != 4 ||
         cached_keys.extents() != extent_type{cached_keys.extents(0), shared[1], cached_keys.extents(2), n} ||
         cached_values.extents() != cached_keys.extents()) {
         throw std::invalid_argument("attend_with_cache: the extents don't fit together");
@@ -277,23 +344,38 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
 
     if constexpr (D == Device::CPU) {
         const Tensor<To> out(heads);
-        for (size_t text = 0; text < texts; ++text) {
+        const auto attend = [&](const size_t first, const size_t count) {
+            const Range group = {first, first + count};
+            const Range all_elements = {0, n};
             const auto rotate = [&](const Tensor<T> &x, const Tensor<T> &weight) {
-                return rms_norm_and_rotate_to<To>(x.select(0, text), weight, token.eps, token.cos.select(0, text),
-                                                  token.sin.select(0, text));
+                const auto rows = x.slice({group}).transpose(0, 1); // (heads, count, head_size)
+                return rms_norm_and_rotate_to<To>(rows, weight, token.eps, token.cos.slice({group}),
+                                                  token.sin.slice({group}));
             };
-            const auto position = token.position.slice({{text, text + 1}});
-            auto keys = cached_keys.select(0, token.place.at(text));
-            auto values = cached_values.select(0, token.place.at(text));
-            const extent_type one_token = {shared[1], 1, n};
-            keys.index_copy(1, position, rotate(token.keys, token.key_weight).view(one_token));
-            values.index_copy(1, position, copy_to<To>(token.values.select(0, text)).view(one_token));
-            const Dims<Range> used = {{0, shared[1]}, {0, position.item() + 1}};
-            const auto queries = rotate(token.queries, token.query_weight).view({shared[1], heads[1] / shared[1], n});
-            const auto shares = masked_softmax_to<To>(matmul(queries, keys.slice(used).mT()),
-                                                      std::sqrt(static_cast<T>(n)), Tensor<T>({1}));
-            const auto collected = matmul(shares, values.slice(used));
-            out.select(0, text).copy_from(collected.view({heads[1], n}).template to<To>());
+            const auto position = token.position.slice({group});
+            auto keys = cached_keys.select(0, token.place.at(first));
+            auto values = cached_values.select(0, token.place.at(first));
+            keys.index_copy(1, position, rotate(token.keys, token.key_weight));
+            values.index_copy(1, position, copy_to<To>(token.values.slice({group}).transpose(0, 1)));
+
+            const size_t before = position.at(0);
+            const size_t shared_by = heads[1] / shared[1];
+            const Dims<Range> used = {{0, shared[1]}, {0, before + count}, all_elements};
+            const auto queries = rotate(token.queries, token.query_weight).view({shared[1], shared_by * count, n});
+            const auto scores = matmul(queries, keys.slice(used).mT());
+            const auto shares = masked_softmax_to<To>(scores.view({shared[1], shared_by, count, before + count}),
+                                                      std::sqrt(static_cast<T>(n)), make_mask<T>(count, before));
+            const auto collected =
+                matmul(shares.view({shared[1], shared_by * count, before + count}), values.slice(used));
+            out.slice({group}).copy_from(collected.view({heads[1], count, n}).transpose(0, 1).template to<To>());
+        };
+        const size_t num_single = tokens - token.groups.num_tokens();
+        for (size_t i = 0; i < num_single; ++i) {
+            attend(i, 1);
+        }
+        for (size_t i = 0; i < token.groups.size(); ++i) {
+            const size_t first = token.groups.first.at(i);
+            attend(first, token.groups.first.at(i + 1) - first);
         }
         return out;
     } else {
@@ -305,23 +387,26 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
             return static_cast<const size_t *>(aligned_pointer(x.elements()));
         };
         const auto out = Tensor<To, D>::empty(heads);
-        attend_with_cache(out.elements(),
-                          lofi::NewTokens<T, To>{.queries = aligned_pointer(token.queries.elements()),
-                                                 .keys = aligned_pointer(token.keys.elements()),
-                                                 .values = aligned_pointer(token.values.elements()),
-                                                 .query_weight = aligned_pointer(token.query_weight.elements()),
-                                                 .key_weight = aligned_pointer(token.key_weight.elements()),
-                                                 .eps = token.eps,
-                                                 .cos = aligned_pointer(token.cos.elements()),
-                                                 .sin = aligned_pointer(token.sin.elements()),
-                                                 .position = indexes(token.position),
-                                                 .place = indexes(token.place),
-                                                 .cached_keys = aligned_pointer(cached_keys.elements()),
-                                                 .cached_values = aligned_pointer(cached_values.elements()),
-                                                 .num_places = cached_keys.extents(0),
-                                                 .context_size = cached_keys.extents(2),
-                                                 .heads = heads[1],
-                                                 .key_value_heads = shared[1]});
+        attend_with_cache(
+            out.elements(),
+            lofi::NewTokens<T, To>{.queries = aligned_pointer(token.queries.elements()),
+                                   .keys = aligned_pointer(token.keys.elements()),
+                                   .values = aligned_pointer(token.values.elements()),
+                                   .query_weight = aligned_pointer(token.query_weight.elements()),
+                                   .key_weight = aligned_pointer(token.key_weight.elements()),
+                                   .eps = token.eps,
+                                   .cos = aligned_pointer(token.cos.elements()),
+                                   .sin = aligned_pointer(token.sin.elements()),
+                                   .position = indexes(token.position),
+                                   .place = indexes(token.place),
+                                   .groups = token.groups.size() > 0 ? indexes(token.groups.first) : nullptr,
+                                   .cached_keys = aligned_pointer(cached_keys.elements()),
+                                   .cached_values = aligned_pointer(cached_values.elements()),
+                                   .num_places = cached_keys.extents(0),
+                                   .context_size = cached_keys.extents(2),
+                                   .heads = heads[1],
+                                   .key_value_heads = shared[1]},
+            tokens, tokens - token.groups.num_tokens(), token.groups.size());
         return out;
     }
 }

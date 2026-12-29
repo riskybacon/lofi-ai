@@ -114,16 +114,18 @@ class QwenWeights {
  */
 template <std::floating_point T, Device D>
 struct QwenPositions {
-    Tensor<T, D> cos;              //< The rotation for each token, as (tokens, head_size / 2)
-    Tensor<T, D> sin;              //< The same
-    Tensor<T, D> mask;             //< (tokens, keys), with 0 where a token may use a key, and -infinity where not
-    Tensor<size_t, D> rows;        //< Where the tokens are in the text. Only needed for a cache.
-    Tensor<size_t, D> places = {}; //< If each token is the next one of another text: the places of these texts in the
-                                   //< cache. The mask isn't used then.
+    Tensor<T, D> cos;       //< The rotation for each token, as (tokens, head_size / 2)
+    Tensor<T, D> sin;       //< The same
+    Tensor<T, D> mask = {}; //< Only without a cache, see make_mask()
+
+    // Only for a cache
+    Tensor<size_t, D> position = {}; //< Of each token in its text
+    Tensor<size_t, D> place = {};    //< Of its text in the cache
+    TokenGroups<D> groups = {};      //< Which tokens are neighbors in the same text
 };
 
 /**
- * @brief The rotations for the first positions of a text, without a mask
+ * @brief Only the rotations, for the first positions of a text
  */
 template <std::floating_point T, Device D>
 QwenPositions<T, D> make_rotations(const QwenConfig &config, const size_t num_tokens) {
@@ -138,20 +140,7 @@ QwenPositions<T, D> make_rotations(const QwenConfig &config, const size_t num_to
             sin.at(i, j) = static_cast<T>(std::sin(angle));
         }
     }
-    return {.cos = cos.template to<D>(), .sin = sin.template to<D>(), .mask = {}, .rows = {}};
-}
-
-/**
- * @brief A mask for new tokens after `before` others. Each may use the ones before it and itself.
- */
-template <std::floating_point T, Device D>
-Tensor<T, D> make_mask(const size_t num_tokens, const size_t before = 0) {
-    no_grad ng_;
-    const Tensor<T> mask({num_tokens, before + num_tokens});
-    for (size_t i = 0; i < num_tokens; ++i) {
-        mask.slice({{i, i + 1}, {before + i + 1, before + num_tokens}}) = -std::numeric_limits<T>::infinity();
-    }
-    return mask.template to<D>();
+    return {.cos = cos.template to<D>(), .sin = sin.template to<D>()};
 }
 
 /**
@@ -167,13 +156,6 @@ struct QwenCache {
 
     QwenCache(const QwenConfig &config, const size_t num_places, const size_t context_size)
         : keys({num_places, config.key_value_heads, context_size, config.head_size}), values(keys.extents()) {}
-
-    QwenCache(const Tensor<InProducts, D> &keys, const Tensor<InProducts, D> &values) : keys(keys), values(values) {}
-
-    /**
-     * @brief A view of the cache of a single text
-     */
-    QwenCache place(const size_t i) const { return {keys.slice({{i, i + 1}}), values.slice({{i, i + 1}})}; }
 };
 
 /**
@@ -205,25 +187,24 @@ struct QwenAttention : Module {
      *
      * @param before Is added to the result
      * @param x (batch, tokens, channels), after the norm. Can be RmsNormed, so that the first products compute it.
-     * @param cache Gets the keys and values of these tokens, and has those of the tokens before them. Without it, the
-     *        text starts with these tokens. With it, the batch size is 1.
+     * @param cache Gets the keys and values of these tokens, and has those of the tokens before them. Then the batch
+     *        size is 1, but the tokens can belong to different texts. Without it, each text starts with these tokens.
      */
     Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
                             const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
         const auto new_heads = matmul_each(x, queries.weight, keys.weight, values.weight);
-        const auto collected = cache && positions.places.size() > 0 ? collect_for_next(new_heads, positions, *cache)
-                                                                    : collect(new_heads, positions, cache);
+        const auto collected = cache ? collect_with_cache(new_heads, positions, *cache) : collect(new_heads, positions);
         return matmul_add(collected.view({x.extents(0), x.extents(1), heads * head_size}), projection.weight, before);
     }
 
   private:
     /**
-     * @brief What each token collects from the values of the tokens before it, for any number of new tokens
+     * @brief What each token collects from the values of the tokens before it
      *
      * @param new_heads The queries, keys and values, as (batch, tokens, heads * head_size)
      */
-    Tensor<InProducts, D> collect(const std::array<Tensor<T, D>, 3> &new_heads, const QwenPositions<T, D> &positions,
-                                  QwenCache<D, InProducts> *cache) const {
+    Tensor<InProducts, D> collect(const std::array<Tensor<T, D>, 3> &new_heads,
+                                  const QwenPositions<T, D> &positions) const {
         const size_t batch = new_heads[0].extents(0);
         const size_t tokens = new_heads[0].extents(1);
         const size_t shared_by = heads / key_value_heads;
@@ -241,33 +222,22 @@ struct QwenAttention : Module {
 
         // Queries that share keys are rows of the same matrix, so that a product needs only one kernel for all heads
         const size_t rows = shared_by * tokens;
-        const size_t num_keys = positions.mask.extents(1);
-        const auto with_earlier = [&](Tensor<InProducts, D> x, Tensor<InProducts, D> *earlier) {
-            if (earlier) {
-                earlier->index_copy(2, positions.rows, x);
-                x = *earlier;
-            }
-            return x.slice({{0, batch}, {0, key_value_heads}, {0, num_keys}});
-        };
-        const auto all_keys = with_earlier(k, cache ? &cache->keys : nullptr);
-        const auto all_values = with_earlier(v, cache ? &cache->values : nullptr);
-
-        const auto scores = matmul(q.view({batch, key_value_heads, rows, head_size}), all_keys.mT());
+        const auto scores = matmul(q.view({batch, key_value_heads, rows, head_size}), k.mT());
         const auto shares =
-            masked_softmax_to<InProducts>(scores.view({batch, key_value_heads, shared_by, tokens, num_keys}),
+            masked_softmax_to<InProducts>(scores.view({batch, key_value_heads, shared_by, tokens, tokens}),
                                           std::sqrt(static_cast<T>(head_size)), positions.mask);
-        const auto collected = matmul(shares.view({batch, key_value_heads, rows, num_keys}), all_values);
+        const auto collected = matmul(shares.view({batch, key_value_heads, rows, tokens}), v);
         return copy_to<InProducts>(collected.view({batch, heads, tokens, head_size}).transpose(1, 2));
     }
 
     /**
-     * @brief The same if each token is the next one of another text, which is faster and needs no mask
+     * @brief The same with a cache, which is faster and needs no mask
      */
-    Tensor<InProducts, D> collect_for_next(const std::array<Tensor<T, D>, 3> &new_heads,
-                                           const QwenPositions<T, D> &positions,
-                                           QwenCache<D, InProducts> &cache) const {
+    Tensor<InProducts, D> collect_with_cache(const std::array<Tensor<T, D>, 3> &new_heads,
+                                             const QwenPositions<T, D> &positions,
+                                             QwenCache<D, InProducts> &cache) const {
         const auto divide = [&](const Tensor<T, D> &all, const size_t num_heads) {
-            return all.view({positions.places.size(), num_heads, head_size});
+            return all.view({positions.position.size(), num_heads, head_size});
         };
         const TokenHeads<T, D> token{.queries = divide(new_heads[0], heads),
                                      .keys = divide(new_heads[1], key_value_heads),
@@ -277,8 +247,9 @@ struct QwenAttention : Module {
                                      .eps = query_norm.eps,
                                      .cos = positions.cos,
                                      .sin = positions.sin,
-                                     .position = positions.rows,
-                                     .place = positions.places};
+                                     .position = positions.position,
+                                     .place = positions.place,
+                                     .groups = positions.groups};
         return attend_with_cache(token, cache.keys, cache.values);
     }
 
@@ -383,7 +354,7 @@ struct QwenModel : Module {
     /**
      * @brief The same for tokens that continue a text, for logits(). Only inside of no_grad.
      *
-     * @param tokens (1, tokens), of one text or, with positions.places, the next ones of several texts
+     * @param tokens (1, tokens), which can belong to several texts, see TokenHeads
      * @param caches One for each layer
      */
     Tensor<InProducts, D> operator()(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,

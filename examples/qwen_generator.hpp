@@ -92,7 +92,11 @@ class QwenGenerator {
                              const Tensor<size_t, D> &places) {
         // The model gets them like the tokens of one text, so that their products are one product of matrices
         return predict(model_(tokens.view({1, tokens.size()}),
-                              {rotations_.cos[positions], rotations_.sin[positions], {}, positions, places}, caches_));
+                              {.cos = rotations_.cos[positions],
+                               .sin = rotations_.sin[positions],
+                               .position = positions,
+                               .place = places},
+                              caches_));
     }
 
     /**
@@ -147,16 +151,16 @@ class QwenGenerator {
         const auto end = waiting.begin() + static_cast<ssize_t>(count);
         const std::vector<size_t> tokens(waiting.begin(), end);
         waiting.erase(waiting.begin(), end);
-        const Tensor<size_t> cpu_rows({count});
-        std::ranges::iota(cpu_rows.elements().data, cpu_rows.elements().data + count, before);
-        const auto rows = cpu_rows.template to<D>();
-        std::vector<QwenCache<D, InProducts>> caches;
-        for (const auto &cache : caches_) {
-            caches.push_back(cache.place(text));
-        }
-        const auto h =
-            model_(Tensor<size_t>({1, count}, tokens).template to<D>(),
-                   {rotations_.cos[rows], rotations_.sin[rows], make_mask<T, D>(count, before), rows}, caches);
+        const Tensor<size_t> cpu_position({count});
+        std::ranges::iota(cpu_position.elements().data, cpu_position.elements().data + count, before);
+        const auto position = cpu_position.template to<D>();
+        const auto h = model_(Tensor<size_t>({1, count}, tokens).template to<D>(),
+                              {.cos = rotations_.cos[position],
+                               .sin = rotations_.sin[position],
+                               .position = position,
+                               .place = (Tensor<size_t>::ones({count}) * text).template to<D>(),
+                               .groups = TokenGroups<D>(0, std::array{count})},
+                              caches_);
         before += count;
         if (!waiting.empty()) {
             return {};

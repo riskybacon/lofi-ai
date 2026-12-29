@@ -888,7 +888,7 @@ void test_argmax_of_long_rows() {
 }
 
 /**
- * @brief The next tokens of several texts, compared with the CPU
+ * @brief New tokens of several texts, one or many for each, compared with the CPU
  */
 template <typename To>
 void test_attend_with_cache() {
@@ -903,7 +903,7 @@ void test_attend_with_cache() {
         const auto gpu_keys = keys.template to<CUDA>();
         const auto gpu_values = values.template to<CUDA>();
         const auto check = [&](const std::vector<size_t> &positions, const std::vector<size_t> &places,
-                               const float scale) {
+                               const float scale, const size_t num_single, const std::vector<size_t> &parts) {
             const size_t texts = positions.size();
             const TokenHeads<float, CPU> token{.queries = randn({texts, heads, n}),
                                                .keys = randn({texts, shared, n}),
@@ -914,7 +914,8 @@ void test_attend_with_cache() {
                                                .cos = randn({texts, n / 2}),
                                                .sin = randn({texts, n / 2}),
                                                .position = Tensor<size_t>({texts}, positions),
-                                               .place = Tensor<size_t>({texts}, places)};
+                                               .place = Tensor<size_t>({texts}, places),
+                                               .groups = TokenGroups<CPU>(num_single, parts)};
             const TokenHeads<float, CUDA> on_gpu{.queries = token.queries.to<CUDA>(),
                                                  .keys = token.keys.to<CUDA>(),
                                                  .values = token.values.to<CUDA>(),
@@ -924,7 +925,8 @@ void test_attend_with_cache() {
                                                  .cos = token.cos.to<CUDA>(),
                                                  .sin = token.sin.to<CUDA>(),
                                                  .position = token.position.to<CUDA>(),
-                                                 .place = token.place.to<CUDA>()};
+                                                 .place = token.place.to<CUDA>(),
+                                                 .groups = TokenGroups<CUDA>(num_single, parts)};
             const auto result = attend_with_cache(on_gpu, gpu_keys, gpu_values).template to<CPU>();
             const auto expected = attend_with_cache(token, keys, values);
             const auto are_near = [](const Tensor<To> &x, const Tensor<To> &y, const float error,
@@ -933,19 +935,54 @@ void test_attend_with_cache() {
                     x.template to<float>(), y.template to<float>(),
                     [&](const float a, const float b) { return std::abs(a - b) <= error + relative * std::abs(b); });
             };
-            // The CPU also rounds the shares to BF16, so with this type, the results are a bit different
-            is_equal(are_near(result, expected, std::same_as<To, float> ? 1e-4 : 0.03, 0), true);
-            // With BF16, a new key can be rounded in the other direction, which is a step of at most 1 / 128
-            is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, std::same_as<To, float> ? 0 : 1.f / 128), true);
+            // With BF16, a number can be rounded in the other direction, which is a step of at most 1 / 128 of it. The
+            // CPU also rounds the shares, so the results are a bit more different.
+            constexpr bool is_float = std::same_as<To, float>;
+            constexpr float step = is_float ? 0 : 1.f / 128;
+            is_equal(are_near(result, expected, is_float ? 1e-4 : 0.02, step), true);
+            is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, step), true);
             is_equal(gpu_values.template to<CPU>(), values);
         };
         const std::vector<size_t> interesting = {0, 1, 2, 7, 8, 9, 31, 63, 64, 65, 255, 256, 511, 598, 599};
         if (num_places == 1) {
             for (const size_t position : interesting) {
-                check({position}, {0}, 1);
-                check({position}, {0}, 30); // One key gets almost everything
+                check({position}, {0}, 1, 1, {});
+                check({position}, {0}, 30, 1, {}); // One key gets almost everything
+            }
+            // A part of a prompt after some other tokens
+            for (const auto &[before, count] : std::vector<std::array<size_t, 2>>{{0, 1},
+                                                                                  {0, 2},
+                                                                                  {0, 15},
+                                                                                  {0, 16},
+                                                                                  {0, 17},
+                                                                                  {1, 63},
+                                                                                  {47, 17},
+                                                                                  {48, 16},
+                                                                                  {63, 2},
+                                                                                  {100, 200},
+                                                                                  {0, 600},
+                                                                                  {599, 1}}) {
+                std::vector<size_t> positions(count);
+                std::ranges::iota(positions, before);
+                check(positions, std::vector<size_t>(count, 0), 1, 0, {count});
+                check(positions, std::vector<size_t>(count, 0), 30, 0, {count});
             }
             continue;
+        }
+        // Two texts with one new token, and then parts of all others
+        if (num_places > 2) {
+            std::vector<size_t> positions = {37, 599};
+            std::vector<size_t> places = {1, 0};
+            std::vector<size_t> parts;
+            for (size_t place = num_places - 1; place > 1; --place) {
+                parts.push_back(1 + 23 * place % 50);
+                for (size_t i = 0; i < parts.back(); ++i) {
+                    positions.push_back(70 * (place % 7) + i);
+                    places.push_back(place);
+                }
+            }
+            check(positions, places, 1, 2, parts);
+            check(positions, places, 30, 2, parts);
         }
         // Texts of different lengths, in places without any order
         std::vector<size_t> places(num_places);
@@ -957,8 +994,8 @@ void test_attend_with_cache() {
                 position = interesting[std::uniform_int_distribution<size_t>(0, interesting.size() - 1)(gen)];
             }
             const std::vector<size_t> used(places.begin(), places.begin() + static_cast<ssize_t>(texts));
-            check(positions, used, 1);
-            check(positions, used, 30);
+            check(positions, used, 1, texts, {});
+            check(positions, used, 30, texts, {});
         }
     }
 }

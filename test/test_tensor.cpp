@@ -432,6 +432,48 @@ void test_fused() {
     throws_exception(std::invalid_argument, attend_with_cache(token, keys, values));
 }
 
+/**
+ * @brief Neighbors in a text get the same results at once as one after the other, next to a token of another text
+ */
+void test_attention_of_groups() {
+    no_grad ng_;
+    std::mt19937 gen(1);
+    const auto randn = [&](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
+    constexpr size_t count = 20;
+    constexpr size_t before = 3;
+    auto keys = randn({2, 2, 30, 4});
+    auto values = randn({2, 2, 30, 4});
+    std::vector<size_t> position = {7};
+    std::vector<size_t> place = {0};
+    for (size_t i = 0; i < count; ++i) {
+        position.push_back(before + i);
+        place.push_back(1);
+    }
+    constexpr size_t n = 1 + count;
+    TokenHeads<float, Device::CPU> tokens{.queries = randn({n, 4, 4}),
+                                          .keys = randn({n, 2, 4}),
+                                          .values = randn({n, 2, 4}),
+                                          .query_weight = randn({4}),
+                                          .key_weight = randn({4}),
+                                          .eps = 0.1f,
+                                          .cos = randn({n, 2}),
+                                          .sin = randn({n, 2}),
+                                          .position = Tensor<size_t>({n}, position),
+                                          .place = Tensor<size_t>({n}, place)};
+    auto expected_keys = keys.copy();
+    auto expected_values = values.copy();
+    const auto expected = attend_with_cache(tokens, expected_keys, expected_values);
+    tokens.groups = TokenGroups<Device::CPU>(1, std::array{count});
+    is_equal(tokens.groups.first, Tensor<size_t>({3}, {1, 17, 21}));
+    is_equal(tokens.groups.num_tokens(), count);
+    is_close(attend_with_cache(tokens, keys, values), expected);
+    is_equal(keys, expected_keys);
+    is_equal(values, expected_values);
+    tokens.groups = TokenGroups<Device::CPU>(2, std::array{count});
+    throws_exception(std::invalid_argument, attend_with_cache(tokens, keys, values));
+    is_equal(TokenGroups<Device::CPU>(5, {}).size(), 0UZ);
+}
+
 template <typename T>
 void test_rotate() {
     // The points (1, 3) and (2, 4), by 90 degrees and by one with a sine of 0.6
@@ -803,6 +845,7 @@ int main(int argc, char **argv) {
     test_gelu<double>();
     test_index_copy();
     test_fused();
+    test_attention_of_groups();
     test_silu<float>();
     test_silu<double>();
     test_rotate<float>();
