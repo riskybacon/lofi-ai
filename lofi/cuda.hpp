@@ -135,7 +135,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 75> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 77> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -194,6 +194,8 @@ inline constexpr std::array<std::string_view, 75> kernel_operations = {"accumula
                                                                        "store_in_cache_of_bf16",
                                                                        "attention_of_group",
                                                                        "attention_of_group_of_bf16",
+                                                                       "gated_matmul_to_bf16",
+                                                                       "large_gated_matmul_to_bf16",
                                                                        "multiply_with_vector",
                                                                        "gated_multiply_with_vector",
                                                                        "gated_multiply_with_vector_to_bf16",
@@ -221,7 +223,7 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 13> float_kernel_operations = {"aligned_rms_normalize",
+inline constexpr std::array<std::string_view, 15> float_kernel_operations = {"aligned_rms_normalize",
                                                                              "aligned_rms_normalize_to_bf16",
                                                                              "normalize_and_multiply",
                                                                              "normalize_and_gated_multiply",
@@ -233,7 +235,9 @@ inline constexpr std::array<std::string_view, 13> float_kernel_operations = {"al
                                                                              "store_in_cache",
                                                                              "store_in_cache_of_bf16",
                                                                              "attention_of_group",
-                                                                             "attention_of_group_of_bf16"};
+                                                                             "attention_of_group_of_bf16",
+                                                                             "gated_matmul_to_bf16",
+                                                                             "large_gated_matmul_to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -1011,6 +1015,55 @@ inline void check_index_error() {
                                             "{} elements, so its result is wrong",
                                             error.index, error.size));
     }
+}
+
+/**
+ * @brief out = silu(x @ gate) * (x @ y) with tensor cores, as one kernel
+ *
+ * @return Whether this was possible. It needs a single matrix x, weights that are transposed in memory, and rows that
+ *         start at multiples of 16 bytes.
+ */
+inline bool gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
+                         const Elements<std::bfloat16_t, Device::CUDA> &x,
+                         const Elements<std::bfloat16_t, Device::CUDA> &gate,
+                         const Elements<std::bfloat16_t, Device::CUDA> &y) {
+    const extent_type extents = matmul_extents(x.layout.extents(), y.layout.extents());
+    const extent_type batch = batch_extents(extents);
+    if (num_elements(extents) == 0 || num_elements(batch) != 1 || y.layout.rank() != 2) {
+        return false;
+    }
+    using In = const std::bfloat16_t;
+    const auto transposed = [](const auto &weight) {
+        return matrix_view(Elements<In, Device::CUDA>{weight.data, or_throw(weight.layout.transpose(0, 1))}, {});
+    };
+    const auto out_view = matrix_view(out, batch);
+    const auto x_view = matrix_view(Elements<In, Device::CUDA>{x.data, x.layout}, batch);
+    const auto gate_view = transposed(gate);
+    const auto y_view = transposed(y);
+    if (!out_view.has_aligned_rows() || !x_view.has_aligned_rows() || !gate_view.has_aligned_rows() ||
+        !y_view.has_aligned_rows()) {
+        return false;
+    }
+    const size_t rows = extents[extents.size() - 2];
+    const size_t columns = 2 * extents[extents.size() - 1]; // Of both products, which share the tiles
+    constexpr size_t small = find_kernel<float>("gated_matmul_to_bf16");
+    constexpr size_t large = find_kernel<float>("large_gated_matmul_to_bf16");
+    static const size_t active_small = max_active_blocks(get_kernel(small), lofi::SMALL_MATMUL_TILES.threads);
+    static const size_t active_large = max_active_blocks(get_kernel(large), lofi::LARGE_MATMUL_TILES.threads);
+    const size_t small_blocks = num_matmul_blocks(lofi::SMALL_MATMUL_TILES, 1, rows, columns);
+    const size_t large_blocks = num_matmul_blocks(lofi::LARGE_MATMUL_TILES, 1, rows, columns);
+    const size_t small_rounds = (small_blocks + active_small - 1) / active_small;
+    const size_t large_rounds = (large_blocks + active_large - 1) / active_large;
+    // Like in launch_matmul(). For the sizes of Qwen3 and 2 to 1,024 rows on an Orin, this chose the faster tiles,
+    // except for 96 rows, which took 1.1 times as long.
+    if (2 * small_rounds < 3 * large_rounds) {
+        launch_blocks(small, small_blocks, lofi::SMALL_MATMUL_TILES.threads, out_view, x_view, gate_view, y_view,
+                      matmul_group_rows(active_small));
+    } else {
+        launch_blocks(large, large_blocks, lofi::LARGE_MATMUL_TILES.threads, out_view, x_view, gate_view, y_view,
+                      matmul_group_rows(active_large));
+    }
+    return true;
 }
 
 /**

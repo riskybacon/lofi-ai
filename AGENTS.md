@@ -234,6 +234,7 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Blocks that run at the same time should read the same tiles, see `matmul()` in `lofi/cuda/kernels.cu`. Going through the
   results in squares and not in rows made large matmuls up to 1.1 times faster.
 - Copy 16 bytes as one `uint4`. If four numbers are read and then put together, the compiler can split the write again.
+  Eight BF16 numbers also have to be put together first. This made `gated_matmul()` up to 1.5 times faster.
 - Warm up the GPU before each measurement. It runs at a quarter of its clock when it was idle, also after the CPU has
   prepared the next input.
 - A batch of matrices only needs one kernel if its layout allows it. If several matrices are multiplied with the same one,

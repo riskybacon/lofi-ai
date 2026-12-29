@@ -814,6 +814,43 @@ void test_products_with_vector() {
 }
 
 /**
+ * @brief Two products and SiLU with many rows are one kernel, if the result is in BF16. It has to round only once.
+ *
+ * The numbers are small multiples of 1/8, so all sums are exact, and their order doesn't matter.
+ */
+void test_gated_matmul() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    const auto eighths = [](const extent_type &extents) {
+        return (Tensor<size_t>::randint(0, 9, extents, gen).to<float>() / 8 - 0.5f).to<Bf16>().to<CUDA>();
+    };
+    const auto check = [](const auto &x, const auto &gate, const auto &weight) {
+        const auto expected = silu_multiply_to<Bf16>(matmul(x, gate), matmul(x, weight));
+        is_equal(gated_matmul_to<Bf16>(x, gate, weight).template to<CPU>(), expected.template to<CPU>());
+    };
+    // Whole tiles, parts of them, and enough rows for small and large tiles
+    for (const size_t rows : {2, 16, 63, 64, 65, 128, 200, 256, 513}) {
+        for (const auto &[columns, k] :
+             {std::pair<size_t, size_t>{8, 8}, {33, 64}, {64, 72}, {200, 100}, {3072, 256}}) {
+            const auto gate = eighths({columns, k});
+            const auto weight = eighths({columns, k});
+            check(eighths({rows, k}), gate.mT(), weight.mT());
+            check(eighths({1, rows, k}), gate.mT(), weight.mT());
+        }
+    }
+    // Parts of larger matrices, with starts that are aligned or aren't, weights that aren't transposed, and a batch
+    const auto numbers = eighths({300, 400});
+    for (const size_t first : {0, 8, 3}) {
+        const auto x = numbers.slice({{5, 205}, {first, first + 96}});
+        const auto gate = numbers.slice({{10, 150}, {first, first + 96}});
+        const auto weight = numbers.slice({{160, 300}, {first + 96, first + 192}});
+        check(x, gate.mT(), weight.mT());
+        check(x, numbers.slice({{0, 96}, {first, first + 80}}), numbers.slice({{96, 192}, {first, first + 80}}));
+    }
+    check(eighths({3, 70, 96}), eighths({40, 96}).mT(), eighths({40, 96}).mT());
+}
+
+/**
  * @brief Products that normalize their row first give the same as a norm and then a product
  */
 void test_normalized_products() {
@@ -1222,6 +1259,7 @@ int main(int, char **argv) {
     test_fused<float>();
     test_fused<double>();
     test_products_with_vector();
+    test_gated_matmul();
     test_normalized_products();
     test_argmax_of_long_rows();
     test_attend_with_cache<float>();

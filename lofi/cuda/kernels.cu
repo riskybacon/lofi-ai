@@ -721,10 +721,13 @@ __device__ void write_products(T *out, const Tile &tile, const TensorCore (&prod
                     *reinterpret_cast<uint4 *>(&out[part[row, column]]) =
                         *reinterpret_cast<const uint4 *>(&buffer[row, column]);
                 } else if constexpr (Whole) {
+                    // Also as one value. This made gated_matmul() up to 1.5 times faster than a write for each number.
+                    alignas(16) T rounded[neighbors];
 #pragma unroll
                     for (unsigned k = 0; k < neighbors; ++k) {
-                        out[part[row, column + k]] = buffer[row, column + k];
+                        rounded[k] = buffer[row, column + k];
                     }
+                    *reinterpret_cast<uint4 *>(&out[part[row, column]]) = *reinterpret_cast<const uint4 *>(rounded);
                 } else if (part.contains(row, column)) {
                     out[part[row, column]] = buffer[row, column];
                 }
@@ -860,6 +863,127 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
     __shared__ Buffers buffers;
     matmul_tile<Config>(buffers, out.first(i, j, k), a.first(i, j, k), b.first(i, j, k), out_tiles[row, column],
                         Buffers::A::tiles(a.matrix, row), Buffers::B::tiles(b.matrix, column));
+}
+
+/**
+ * @brief out = silu(x @ gate) * (x @ y), like two matmul() that share the tiles of x, and then SiluMultiply
+ *
+ * Each warp computes the same results of both products, so the two numbers that belong together are in the same thread,
+ * and the products are never in GPU memory.
+ *
+ * @tparam Sizes The rows, and the columns of both products together. This has the same number of sums in registers as
+ *               a matmul with these tiles.
+ * @param x With aligned rows
+ * @param gate, y Transposed in memory, also with aligned rows
+ */
+template <MatmulTiles Sizes, typename To>
+__device__ void gated_matmul(const MatrixView<To> &out, const MatrixView<const bf16> &x,
+                             const MatrixView<const bf16> &gate, const MatrixView<const bf16> &y,
+                             const unsigned group_rows) {
+    constexpr unsigned size = TensorCore::size;
+    constexpr unsigned rows = Sizes.block;
+    constexpr unsigned columns = Sizes.block / 2;
+    constexpr unsigned warp_rows = Sizes.warp_rows;
+    constexpr unsigned warp_columns = Sizes.warp_columns / 2;
+    constexpr unsigned part_rows = warp_rows / size;
+    constexpr unsigned part_columns = warp_columns / size;
+    constexpr unsigned terms = 64; // In shared memory at once
+    static_assert(warp_columns % size == 0 && Sizes.threads / 32 * warp_rows * warp_columns == rows * columns);
+
+    // Blocks that run at the same time form squares, see matmul()
+    const Tiles<rows, columns> out_tiles(out.matrix);
+    const unsigned all_rows = out_tiles.count(0);
+    const unsigned all_columns = out_tiles.count(1);
+    const unsigned first_row = blockIdx.x / (group_rows * all_columns) * group_rows;
+    const unsigned rows_here = min(group_rows, all_rows - first_row);
+    const unsigned row = first_row + blockIdx.x % (group_rows * all_columns) % rows_here;
+    const unsigned column = blockIdx.x % (group_rows * all_columns) / rows_here;
+
+    struct Buffers {
+        TileBuffer<bf16, rows, terms, 8> x; // With padding, see TileBuffer
+        TileBuffer<bf16, columns, terms, 8> gate;
+        TileBuffer<bf16, columns, terms, 8> y;
+        TileBuffer<float, size, size> out[Sizes.threads / 32];
+    };
+    __shared__ Buffers buffers;
+
+    using WeightTiles = Tiles<columns, terms>;
+    auto x_tile = Tiles<rows, terms>(x.matrix).template along<1>(row).begin();
+    auto gate_tile = WeightTiles(gate.matrix).template along<1>(column).begin();
+    auto y_tile = WeightTiles(y.matrix).template along<1>(column).begin();
+    TileCopy<bf16, rows, terms, Sizes.threads, true> next_x;
+    TileCopy<bf16, columns, terms, Sizes.threads, true> next_gate;
+    TileCopy<bf16, columns, terms, Sizes.threads, true> next_y;
+    const auto read = [&] {
+        next_x.read(x.first(0, 0, 0), *x_tile);
+        next_gate.read(gate.first(0, 0, 0), *gate_tile);
+        next_y.read(y.first(0, 0, 0), *y_tile);
+    };
+
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned warp_row = warp / (columns / warp_columns);
+    const unsigned warp_column = warp % (columns / warp_columns);
+    TensorCore gates[part_rows][part_columns];
+    TensorCore others[part_rows][part_columns];
+    constexpr auto end = std::default_sentinel;
+    if (x_tile != end) {
+        read();
+    }
+    while (x_tile != end) {
+        next_x.write(buffers.x);
+        next_gate.write(buffers.gate);
+        next_y.write(buffers.y);
+        __syncthreads();
+        ++x_tile;
+        ++gate_tile;
+        ++y_tile;
+        if (x_tile != end) {
+            read(); // The elements arrive while the tensor cores work
+        }
+#pragma unroll
+        for (unsigned k = 0; k < terms; k += size) {
+            TensorCore::Input x_parts[part_rows];
+#pragma unroll
+            for (unsigned i = 0; i < part_rows; ++i) {
+                x_parts[i] =
+                    TensorCore::load_a<false>(&buffers.x[warp_row * warp_rows + i * size, k], buffers.x.stride);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < part_columns; ++j) {
+                const unsigned first = warp_column * warp_columns + j * size;
+                const auto gate_part = TensorCore::load_b<true>(&buffers.gate[first, k], buffers.gate.stride);
+                const auto y_part = TensorCore::load_b<true>(&buffers.y[first, k], buffers.y.stride);
+#pragma unroll
+                for (unsigned i = 0; i < part_rows; ++i) {
+                    gates[i][j].add_product(x_parts[i], gate_part);
+                    others[i][j].add_product(x_parts[i], y_part);
+                }
+            }
+        }
+        __syncthreads(); // Before the next step changes the buffers
+    }
+
+#pragma unroll
+    for (unsigned i = 0; i < part_rows; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < part_columns; ++j) {
+#pragma unroll
+            for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+                for (unsigned k = 0; k < 4; ++k) {
+                    float &sum = gates[i][j].sums[half][k];
+                    sum = lofi::SiluMultiply{}(sum, others[i][j].sums[half][k]);
+                }
+            }
+        }
+    }
+    const auto tile = out_tiles[row, column].template divide<warp_rows, warp_columns>()[warp_row, warp_column];
+    To *const first = out.first(0, 0, 0);
+    if (tile.extents(0) == warp_rows && tile.extents(1) == warp_columns) {
+        write_products<true>(first, tile, gates, buffers.out[warp]);
+    } else {
+        write_products<false>(first, tile, gates, buffers.out[warp]);
+    }
 }
 
 /**
@@ -1971,6 +2095,16 @@ KERNELS(double)
 BASIC_KERNELS(bf16)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize, float)
 ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize_to_bf16, bf16)
+// Only with BF16 results, because nothing else needs this so far
+__global__ void gated_matmul_to_bf16_float(MatrixView<bf16> out, MatrixView<const bf16> x, MatrixView<const bf16> gate,
+                                           MatrixView<const bf16> y, unsigned group_rows) {
+    gated_matmul<lofi::SMALL_MATMUL_TILES>(out, x, gate, y, group_rows);
+}
+__global__ void large_gated_matmul_to_bf16_float(MatrixView<bf16> out, MatrixView<const bf16> x,
+                                                 MatrixView<const bf16> gate, MatrixView<const bf16> y,
+                                                 unsigned group_rows) {
+    gated_matmul<lofi::LARGE_MATMUL_TILES>(out, x, gate, y, group_rows);
+}
 __global__ void normalize_and_multiply_float(lofi::MatrixTimesVector<float, bf16> a,
                                              lofi::MatrixTimesVector<float, bf16> b,
                                              lofi::MatrixTimesVector<float, bf16> c, lofi::RowToNormalize x, size_t n) {

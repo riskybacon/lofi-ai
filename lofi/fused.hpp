@@ -203,7 +203,8 @@ std::array<Tensor<product_type<In>, D>, 1 + sizeof...(More)> matmul_each(const X
 /**
  * @brief (silu(matmul(x, gate)) * matmul(x, weight)).to<To>(), the first part of an MLP with a gate
  *
- * With BF16 and a single row, this is one kernel on the GPU, see matmul_each().
+ * With BF16 and a single row, this is one kernel on the GPU, see matmul_each(). With more rows, it is one if the result
+ * is also BF16.
  *
  * @param x A tensor, or RmsNormed
  */
@@ -224,8 +225,18 @@ Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate, const Tenso
             return out;
         }
     }
-    const auto x_in_products = x.template to<In>();
-    return silu_multiply_to<To>(matmul(x_in_products, gate), matmul(x_in_products, weight));
+    if constexpr (!std::same_as<X, Tensor<In, D>>) {
+        // Normalized first, a single row can still have a fast kernel
+        return gated_matmul_to<To>(x.template to<In>(), gate, weight);
+    } else {
+        if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t> && std::same_as<To, In>) {
+            const auto out = Tensor<To, D>::empty(matmul_extents(x.extents(), weight.extents()));
+            if (gated_matmul(out.elements(), x.elements(), gate.elements(), weight.elements())) {
+                return out;
+            }
+        }
+        return silu_multiply_to<To>(matmul(x, gate), matmul(x, weight));
+    }
 }
 
 /**
