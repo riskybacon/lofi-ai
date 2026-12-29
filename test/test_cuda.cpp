@@ -768,6 +768,12 @@ void test_products_with_vector() {
         is_equal(xa.to<CPU>(), matmul(x, a.mT()));
         is_equal(xb.to<CPU>(), matmul(x, b.mT()));
         is_equal(xc.to<CPU>(), matmul(x, c.mT()));
+        // With an addition, also of something that has to be broadcast
+        const auto z = eighths(xa.extents()).to<float>();
+        const auto last = z.select(0, 0);
+        is_equal(matmul_add(x.to<CUDA>(), a.to<CUDA>().mT(), z.to<CUDA>()).to<CPU>(), matmul_add(x, a.mT(), z));
+        is_equal(matmul_add(x.to<CUDA>(), a.to<CUDA>().mT(), last.copy().to<CUDA>()).to<CPU>(),
+                 matmul_add(x, a.mT(), last));
         const auto gated = [&]<typename To>(std::type_identity<To>) {
             return gated_matmul_to<To>(x.to<CUDA>(), a.to<CUDA>().mT(), c.to<CUDA>().mT());
         };

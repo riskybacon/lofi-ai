@@ -76,6 +76,11 @@ Tensor<To, D> rms_norm_to(const Tensor<T, D> &x, const Tensor<T, D> &weight, con
             throw std::invalid_argument("rms_norm_to: needs one weight for each element of the last dimension");
         }
         const auto out = Tensor<To, D>::empty(x.extents());
+        if constexpr (std::same_as<T, float>) {
+            if (aligned_rms_normalize(out.elements(), x.elements(), weight.elements(), eps)) {
+                return out;
+            }
+        }
         compute_rows(lofi::RmsNormalize<T>{eps}, x.rank() - 1, out.elements(), x.elements(),
                      weight.elements().broadcast(x.extents()));
         return out;

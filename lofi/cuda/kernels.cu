@@ -4,6 +4,7 @@
  * Each name is an operation and an element type. The operation has to be in kernel_operations in
  * lofi/cuda.hpp.
  */
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <iterator>
@@ -848,6 +849,49 @@ __device__ void matmul(const MatrixView<T> &out, const MatrixView<const In> &a, 
 }
 
 /**
+ * @brief 16 bytes that a thread reads with one instruction, as several numbers
+ *
+ * They stay as they are until one of them is used, because taking them apart waits for them.
+ */
+template <typename T>
+struct Neighbors {
+    static constexpr unsigned size = 16 / sizeof(T);
+
+    uint4 words;
+
+    /**
+     * @param x Starts at a multiple of 16 bytes
+     * @param exists Without it, all of them are 0
+     */
+    __device__ Neighbors(const T *x, const bool exists)
+        : words(exists ? *reinterpret_cast<const uint4 *>(x) : uint4{0, 0, 0, 0}) {}
+
+    /**
+     * @param i Has to be known when this is compiled, like in an unrolled loop
+     */
+    __device__ float operator[](const unsigned i) const {
+        const unsigned word = i * sizeof(T) / 4;
+        const unsigned bits = word == 0 ? words.x : word == 1 ? words.y : word == 2 ? words.z : words.w;
+        if constexpr (std::is_same_v<T, bf16>) {
+            return __uint_as_float(i % 2 == 0 ? bits << 16 : bits & 0xffff0000);
+        } else {
+            return __uint_as_float(bits);
+        }
+    }
+};
+
+/**
+ * @brief The sum of the numbers of all 32 threads in a warp
+ */
+__device__ float sum_of_warp(float x) {
+#pragma unroll
+    for (unsigned other = 1; other < 32; other *= 2) {
+        x += __shfl_xor_sync(0xffffffff, x, other);
+    }
+    return x;
+}
+
+/**
  * @brief The sum of x[i] * y[i], which a warp computes together. All of its threads get the result.
  *
  * With a single row, tensor cores have little to do, and reading the matrix from memory takes almost all of the time.
@@ -860,39 +904,23 @@ __device__ float dot_product(const bf16 *x, const bf16 *y, const size_t n) {
     // or 2.
     constexpr size_t num_loads = 4;
     constexpr size_t warp = 32;
-    const auto *const x_parts = reinterpret_cast<const uint4 *>(x);
-    const auto *const y_parts = reinterpret_cast<const uint4 *>(y);
-    const auto lower = [](const unsigned bits) { return __uint_as_float(bits << 16); };
-    const auto upper = [](const unsigned bits) { return __uint_as_float(bits & 0xffff0000); };
-    const auto add_products = [&](float &sum, const unsigned x, const unsigned y) {
-        sum += lower(x) * lower(y);
-        sum += upper(x) * upper(y);
-    };
-
-    const size_t num_parts = n / 8;
+    using Loaded = Neighbors<bf16>;
     float sum = 0;
-    for (size_t first = threadIdx.x % warp; first < num_parts; first += num_loads * warp) {
-        uint4 x_loaded[num_loads];
-        uint4 y_loaded[num_loads];
+    for (size_t first = threadIdx.x % warp * Loaded::size; first < n; first += num_loads * warp * Loaded::size) {
+        const auto load = [&]<size_t... I>(const bf16 *from, std::index_sequence<I...>) {
+            return std::array{Loaded(from + first + I * warp * Loaded::size, first + I * warp * Loaded::size < n)...};
+        };
+        const auto x_loaded = load(x, std::make_index_sequence<num_loads>{});
+        const auto y_loaded = load(y, std::make_index_sequence<num_loads>{});
 #pragma unroll
         for (size_t i = 0; i < num_loads; ++i) {
-            const size_t part = first + i * warp;
-            x_loaded[i] = part < num_parts ? x_parts[part] : uint4{0, 0, 0, 0};
-            y_loaded[i] = part < num_parts ? y_parts[part] : uint4{0, 0, 0, 0};
-        }
 #pragma unroll
-        for (size_t i = 0; i < num_loads; ++i) {
-            add_products(sum, x_loaded[i].x, y_loaded[i].x);
-            add_products(sum, x_loaded[i].y, y_loaded[i].y);
-            add_products(sum, x_loaded[i].z, y_loaded[i].z);
-            add_products(sum, x_loaded[i].w, y_loaded[i].w);
+            for (unsigned j = 0; j < Loaded::size; ++j) {
+                sum += x_loaded[i][j] * y_loaded[i][j];
+            }
         }
     }
-#pragma unroll
-    for (unsigned distance = warp / 2; distance > 0; distance /= 2) {
-        sum += __shfl_xor_sync(0xffffffff, sum, distance);
-    }
-    return sum;
+    return sum_of_warp(sum);
 }
 
 /**
@@ -912,7 +940,7 @@ __device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
     const auto compute = [&](const lofi::MatrixTimesVector<T, bf16> &product) {
         const float sum = dot_product(product.matrix + row * product.stride, x, n);
         if (threadIdx.x % 32 == 0) {
-            product.out[row] = static_cast<T>(sum);
+            product.out[row] = static_cast<T>(product.addend ? product.addend[row] + sum : sum);
         }
     };
     if (row < a.rows) {
@@ -938,6 +966,55 @@ __device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf1
             gate.out[row] = static_cast<To>(lofi::SiluMultiply{}(gate_sum, y_sum));
         }
     }
+}
+
+/**
+ * @brief The same as RmsNormalize for rows without gaps, whose threads read four neighbors at once. A block of threads
+ *        works on each row.
+ *
+ * @param x, weight Start at multiples of 16 bytes
+ * @param n A multiple of 4
+ */
+template <typename To>
+__device__ void aligned_rms_normalize(To *out, const float *x, const float *weight, const size_t n, const float eps) {
+    using Loaded = Neighbors<float>;
+    constexpr size_t num_loads = 2;
+    const size_t step = blockDim.x * Loaded::size;
+    const size_t begin = threadIdx.x * Loaded::size;
+    x += blockIdx.x * n;
+    out += blockIdx.x * n;
+
+    const auto for_each_two = [&](const auto func) {
+        for (size_t first = begin; first < n; first += num_loads * step) {
+            func(first, first + step);
+        }
+    };
+    const auto sum_of_squares = [](const Loaded &x) { return x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]; };
+    float sum = 0;
+    for_each_two([&](const size_t i, const size_t j) {
+        const Loaded a(x + i, true);
+        const Loaded b(x + j, j < n);
+        sum += sum_of_squares(a) + sum_of_squares(b);
+    });
+    sum = Team(blockDim.x).combine(sum, [](const float x, const float y) { return x + y; });
+    const float size = sqrtf(sum / static_cast<float>(n) + eps);
+
+    const auto write = [&](const size_t i, const Loaded &x, const Loaded &weight) {
+        if (i < n) {
+#pragma unroll
+            for (unsigned k = 0; k < Loaded::size; ++k) {
+                out[i + k] = static_cast<To>(x[k] / size * weight[k]);
+            }
+        }
+    };
+    for_each_two([&](const size_t i, const size_t j) {
+        const Loaded x_i(x + i, true);
+        const Loaded x_j(x + j, j < n);
+        const Loaded weight_i(weight + i, true);
+        const Loaded weight_j(weight + j, j < n);
+        write(i, x_i, weight_i);
+        write(j, x_j, weight_j);
+    });
 }
 
 // One input
@@ -1099,8 +1176,16 @@ __device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf1
     ROW_KERNEL_4(standardize, T, lofi::Standardize<T>)                                                                 \
     ROW_KERNEL_4(standardize_gradient, T, lofi::StandardizeGradient)
 
+// Only for float, because it reads four neighbors at once
+#define ALIGNED_RMS_NORMALIZE_KERNEL(NAME, TO)                                                                         \
+    __global__ void NAME##_float(TO *out, const float *x, const float *weight, size_t n, float eps) {                  \
+        aligned_rms_normalize(out, x, weight, n, eps);                                                                 \
+    }
+
 extern "C" {
 KERNELS(float)
 KERNELS(double)
 BASIC_KERNELS(bf16)
+ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize, float)
+ALIGNED_RMS_NORMALIZE_KERNEL(aligned_rms_normalize_to_bf16, bf16)
 }

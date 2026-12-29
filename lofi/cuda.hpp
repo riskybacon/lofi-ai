@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -134,7 +135,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 62> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 64> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -180,6 +181,8 @@ inline constexpr std::array<std::string_view, 62> kernel_operations = {"accumula
                                                                        "rms_normalize_and_rotate_to_bf16",
                                                                        "masked_softmax",
                                                                        "masked_softmax_to_bf16",
+                                                                       "aligned_rms_normalize",
+                                                                       "aligned_rms_normalize_to_bf16",
                                                                        "multiply_with_vector",
                                                                        "gated_multiply_with_vector",
                                                                        "gated_multiply_with_vector_to_bf16",
@@ -204,6 +207,12 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
     "accumulate_float", "accumulate_double", "accumulate_bf16", "sum", "gather", "index_copy", "fill", "copy",
     "to_float",         "to_double",         "to_bf16"};
 
+/**
+ * @brief Operations that only have a kernel for float
+ */
+inline constexpr std::array<std::string_view, 2> float_kernel_operations = {"aligned_rms_normalize",
+                                                                            "aligned_rms_normalize_to_bf16"};
+
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
                                                                                                     "bf16"};
@@ -226,6 +235,9 @@ consteval size_t kernel_type() {
 }
 
 constexpr bool has_kernel(const std::string_view operation, const std::string_view type) {
+    if (std::ranges::contains(float_kernel_operations, operation)) {
+        return type == "float";
+    }
     return type != "bf16" || std::ranges::contains(bf16_kernel_operations, operation);
 }
 
@@ -239,7 +251,7 @@ consteval size_t find_kernel(const std::string_view operation) {
         throw "this operation is not in kernel_operations";
     }
     if (!has_kernel(operation, kernel_type_names[kernel_type<T>()])) {
-        throw "this operation has no kernel for BF16. Convert to float before it.";
+        throw "this operation has no kernel for this element type. For BF16, convert to float before it.";
     }
     return static_cast<size_t>(found - kernel_operations.begin()) * kernel_type_names.size() + kernel_type<T>();
 }
@@ -837,6 +849,21 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
 }
 
 /**
+ * @brief out = a @ b + c. For a single row of a, this is one kernel.
+ */
+inline void matmul_plus(const Elements<float, Device::CUDA> &out, const Elements<std::bfloat16_t, Device::CUDA> &a,
+                        const Elements<std::bfloat16_t, Device::CUDA> &b, const Elements<float, Device::CUDA> &c) {
+    auto product = times_vector(out, a, b);
+    if (product && c.layout.size() == out.layout.size() && c.layout.is_compact()) {
+        product->matrix.addend = c.data + c.layout.offset();
+        multiply_with_vector<float>({product});
+        return;
+    }
+    add_matmul(out, a, b, Before::Overwrite);
+    add_elements(out, c.broadcast(out.layout.extents()));
+}
+
+/**
  * @brief The index of the largest element along an axis, see the version for the CPU
  */
 template <typename T>
@@ -888,6 +915,29 @@ inline void check_index_error() {
                                             "{} elements, so its result is wrong",
                                             error.index, error.size));
     }
+}
+
+/**
+ * @brief Divide each row by the root of its mean square, and multiply it with the weight, see RmsNormalize
+ *
+ * @return Whether this was possible. It needs rows without gaps, and a multiple of 4 elements in each.
+ */
+template <typename To>
+bool aligned_rms_normalize(const Elements<To, Device::CUDA> &out, const Elements<float, Device::CUDA> &x,
+                           const Elements<float, Device::CUDA> &weight, const float eps) {
+    const auto is_aligned = [](const Elements<float, Device::CUDA> &x) {
+        return x.layout.is_compact() && reinterpret_cast<uintptr_t>(x.data + x.layout.offset()) % 16 == 0;
+    };
+    const size_t n = weight.layout.size();
+    if (n == 0 || n % 4 != 0 || !is_aligned(x) || !is_aligned(weight)) {
+        return false;
+    }
+    // Each thread reads 8 elements at once
+    const auto threads = static_cast<unsigned>(std::clamp<size_t>(std::bit_ceil(n / 8), 32, lofi::THREADS_PER_BLOCK));
+    launch_blocks(find_kernel<float, To>("aligned_rms_normalize"), x.layout.size() / n, threads,
+                  out.data + out.layout.offset(), static_cast<const float *>(x.data + x.layout.offset()),
+                  static_cast<const float *>(weight.data + weight.layout.offset()), n, eps);
+    return true;
 }
 
 /**

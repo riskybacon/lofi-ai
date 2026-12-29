@@ -255,3 +255,13 @@ void add_matmul(const Elements<T, D> &out, const Elements<In, D> &a, const Eleme
                      }
                  });
 }
+
+/**
+ * @brief out = a @ b + c, where c is broadcast. The sums need at least one term.
+ */
+template <typename T, typename In, Device D>
+void matmul_plus(const Elements<T, D> &out, const Elements<In, D> &a, const Elements<In, D> &b,
+                 const Elements<T, D> &c) {
+    add_matmul(out, a, b, Before::Overwrite);
+    add_elements(out, c.broadcast(out.layout.extents()));
+}

@@ -107,7 +107,8 @@ struct MatrixTimesVector {
     T *out;           //< One element for each row
     const In *matrix; //< The elements of a row are next to each other, and it starts at a multiple of 16 bytes
     size_t rows;
-    size_t stride; //< From one row to the next, a multiple of 16 bytes
+    size_t stride;             //< From one row to the next, a multiple of 16 bytes
+    const T *addend = nullptr; //< Is added to the results, if there is one
 };
 
 /**

@@ -270,16 +270,23 @@ class Tensor {
     }
 
     /**
-     * @brief This tensor @ y, without adding it to the graph
+     * @brief This tensor @ y, or this tensor @ y + z, without adding it to the graph
      */
-    Tensor<product_type<T>, D> product(const Tensor &y) const {
+    template <std::same_as<Tensor<product_type<T>, D>>... Z>
+    Tensor<product_type<T>, D> product(const Tensor &y, const Z &...z) const {
         using Out = Tensor<product_type<T>, D>;
         const extent_type extents = matmul_extents(this->extents(), y.extents());
         if (y.extents(y.rank() - 2) == 0) {
-            return Out(extents); // Sums without terms are 0
+            const Out out(extents); // Sums without terms are 0
+            (out.node_->data->template add<product_type<T>>(out.layout(), z.elements().broadcast(extents)), ...);
+            return out;
         }
         const Out out = Out::empty(extents);
-        ::add_matmul(out.elements(), elements(), y.elements(), Before::Overwrite);
+        if constexpr (sizeof...(Z) == 0) {
+            ::add_matmul(out.elements(), elements(), y.elements(), Before::Overwrite);
+        } else {
+            matmul_plus(out.elements(), elements(), y.elements(), z.elements()...);
+        }
         return out;
     }
 
@@ -288,8 +295,7 @@ class Tensor {
      */
     template <std::same_as<Tensor<product_type<T>, D>>... Z>
     Tensor<product_type<T>, D> recorded_product(const Tensor &y, const Z &...z) const {
-        const auto out = product(y);
-        (out.node_->data->template add<product_type<T>>(out.layout(), z.elements().broadcast(out.extents())), ...);
+        const auto out = product(y, z...);
         return Tensor<product_type<T>, D>::record(
             sizeof...(Z) == 0 ? "@" : "@+", out,
             [](auto out, auto x, auto y, auto... z) {

@@ -193,14 +193,28 @@ struct QwenAttention : Module {
     /**
      * Only possible inside of no_grad, because it uses operations from lofi/fused.hpp.
      *
+     * @param before Is added to the result
      * @param x (batch, tokens, channels), after the norm
      * @param cache Gets the keys and values of these tokens, and has those of the tokens before them. Without it, the
      *        text starts with these tokens.
      */
-    Tensor<T, D> operator()(const Tensor<InProducts, D> &x, const QwenPositions<T, D> &positions,
-                            QwenCache<D, InProducts> *cache = nullptr) const {
-        const size_t batch = x.extents(0);
-        const size_t tokens = x.extents(1);
+    Tensor<T, D> operator()(const Tensor<T, D> &before, const Tensor<InProducts, D> &x,
+                            const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
+        const auto new_heads = matmul_each(x, queries.weight, keys.weight, values.weight);
+        const auto collected = collect(new_heads, positions, cache);
+        return matmul_add(collected.view({x.extents(0), x.extents(1), heads * head_size}), projection.weight, before);
+    }
+
+  private:
+    /**
+     * @brief What each token collects from the values of the tokens before it, for any number of new tokens
+     *
+     * @param new_heads The queries, keys and values, as (batch, tokens, heads * head_size)
+     */
+    Tensor<InProducts, D> collect(const std::array<Tensor<T, D>, 3> &new_heads, const QwenPositions<T, D> &positions,
+                                  QwenCache<D, InProducts> *cache) const {
+        const size_t batch = new_heads[0].extents(0);
+        const size_t tokens = new_heads[0].extents(1);
         const size_t shared_by = heads / key_value_heads;
 
         // (batch, heads, tokens, head_size)
@@ -210,10 +224,9 @@ struct QwenAttention : Module {
         const auto norm_and_rotate = [&](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
             return rms_norm_and_rotate_to<InProducts>(x, norm.weight, norm.eps, positions.cos, positions.sin);
         };
-        const auto [new_queries, new_keys, new_values] = matmul_each(x, queries.weight, keys.weight, values.weight);
-        const auto q = norm_and_rotate(divide(new_queries, heads), query_norm);
-        const auto k = norm_and_rotate(divide(new_keys, key_value_heads), key_norm);
-        const auto v = copy_to<InProducts>(divide(new_values, key_value_heads));
+        const auto q = norm_and_rotate(divide(new_heads[0], heads), query_norm);
+        const auto k = norm_and_rotate(divide(new_heads[1], key_value_heads), key_norm);
+        const auto v = copy_to<InProducts>(divide(new_heads[2], key_value_heads));
 
         // Queries that share keys are rows of the same matrix, so that a product needs only one kernel for all heads
         const size_t rows = shared_by * tokens;
@@ -233,10 +246,10 @@ struct QwenAttention : Module {
             masked_softmax_to<InProducts>(scores.view({batch, key_value_heads, shared_by, tokens, num_keys}),
                                           std::sqrt(static_cast<T>(head_size)), positions.mask);
         const auto collected = matmul(shares.view({batch, key_value_heads, rows, num_keys}), all_values);
-        const auto by_token = copy_to<InProducts>(collected.view({batch, heads, tokens, head_size}).transpose(1, 2));
-        return projection(by_token.view({batch, tokens, heads * head_size}));
+        return copy_to<InProducts>(collected.view({batch, heads, tokens, head_size}).transpose(1, 2));
     }
 
+  public:
     auto members(this auto &self) {
         return std::tie(self.queries, self.keys, self.values, self.query_norm, self.key_norm, self.projection);
     }
@@ -256,8 +269,11 @@ struct QwenMlp : Module {
           expand(weights.linear(name + ".up_proj", config.channels, config.mlp_channels)),
           shrink(weights.linear(name + ".down_proj", config.mlp_channels, config.channels)) {}
 
-    Tensor<T, D> operator()(const Tensor<InProducts, D> &x) const {
-        return shrink(gated_matmul_to<InProducts>(x, gate.weight, expand.weight));
+    /**
+     * @param before Is added to the result
+     */
+    Tensor<T, D> operator()(const Tensor<T, D> &before, const Tensor<InProducts, D> &x) const {
+        return matmul_add(gated_matmul_to<InProducts>(x, gate.weight, expand.weight), shrink.weight, before);
     }
 
     auto members(this auto &self) { return std::tie(self.gate, self.expand, self.shrink); }
@@ -281,8 +297,8 @@ struct QwenBlock : Module {
         const auto norm = [](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
             return rms_norm_to<InProducts>(x, norm.weight, norm.eps);
         };
-        const auto h = x + attention(norm(x, attention_norm), positions, cache);
-        return h + mlp(norm(h, mlp_norm));
+        const auto h = attention(x, norm(x, attention_norm), positions, cache);
+        return mlp(h, norm(h, mlp_norm));
     }
 
     auto members(this auto &self) { return std::tie(self.attention_norm, self.attention, self.mlp_norm, self.mlp); }
