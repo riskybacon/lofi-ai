@@ -7,10 +7,10 @@
 #include <concepts>
 #include <cstddef>
 #include <format>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <examples/device.hpp>
@@ -80,99 +80,113 @@ class QwenGenerator {
     std::vector<Graph> graphs_; //< For 1, 2, 4, 8, 16, 24... texts
 #endif
 
+    /**
+     * @param h The rows of the model for the last token of some texts
+     */
     Prediction predict(const Tensor<InProducts, D> &h) const {
-        const auto logits = model_.logits(h).view({h.extents(1), model_.config.vocab_size});
+        const auto logits = model_.logits(h);
         return {logits, logits.argmax(1)};
     }
 
     /**
-     * @brief Read one token for each text
+     * @brief What the model knows about each of these tokens, see TokenHeads
+     *
+     * It gets them like the tokens of one text, so that their products with the weights are one product of matrices.
      */
-    Prediction read_one_each(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &positions,
-                             const Tensor<size_t, D> &places) {
-        // The model gets them like the tokens of one text, so that their products are one product of matrices
-        return predict(model_(tokens.view({1, tokens.size()}),
-                              {.cos = rotations_.cos[positions],
-                               .sin = rotations_.sin[positions],
-                               .position = positions,
-                               .place = places},
-                              caches_));
+    Tensor<InProducts, D> read_tokens(const Tensor<size_t, D> &tokens, const Tensor<size_t, D> &positions,
+                                      const Tensor<size_t, D> &places, const TokenGroups<D> &groups = {}) {
+        return model_(tokens.view({1, tokens.size()}),
+                      {.cos = rotations_.cos[positions],
+                       .sin = rotations_.sin[positions],
+                       .position = positions,
+                       .place = places,
+                       .groups = groups},
+                      caches_)
+            .select(0, 0);
     }
 
     /**
-     * @brief What the GPU computes for some texts
+     * @brief The next waiting tokens of a text
      */
+    struct Part {
+        size_t text;
+        size_t count;
+    };
+
     struct Result {
         std::vector<size_t> texts;
-        Prediction prediction; //< With a row for each text, and maybe more
+        Prediction prediction; //< With a row for each of these texts, and maybe more
     };
 
     /**
-     * @brief Read the only waiting token of each of these texts
+     * @brief Read parts of different texts in one pass through the model, so that they share the reads of the weights
+     *
+     * @return For the texts that have no more waiting tokens, and maybe others
      */
-    Result read_one_each(const std::vector<size_t> &texts) {
-        std::vector<size_t> places = texts;
-        std::vector<size_t> positions;
+    Result read(std::vector<Part> parts) {
+        // First the ones with a single token, see TokenHeads
+        const auto longer = std::ranges::stable_partition(parts, [](const Part &part) { return part.count == 1; });
+        const size_t num_single = parts.size() - longer.size();
         std::vector<size_t> tokens;
-        for (const size_t text : texts) {
-            positions.push_back(texts_[text]->size++);
-            tokens.push_back(texts_[text]->waiting.front());
-            texts_[text]->waiting.clear();
+        std::vector<size_t> positions;
+        std::vector<size_t> places;
+        std::vector<size_t> counts; // Of the longer parts
+        std::vector<size_t> texts;  // That have no more waiting tokens
+        std::vector<size_t> last;   // Their last token here
+        for (const auto &[text, count] : parts) {
+            auto &[size, waiting, most_likely] = *texts_[text];
+            for (size_t i = 0; i < count; ++i) {
+                tokens.push_back(waiting[i]);
+                positions.push_back(size++);
+                places.push_back(text);
+            }
+            waiting.erase(waiting.begin(), waiting.begin() + static_cast<ssize_t>(count));
+            if (count > 1) {
+                counts.push_back(count);
+            }
+            if (waiting.empty()) {
+                texts.push_back(text);
+                last.push_back(tokens.size() - 1);
+            }
         }
         const auto to_tensor = [](const std::vector<size_t> &x) { return Tensor<size_t>({x.size()}, x); };
 #ifdef RUN_ON_GPU
-        auto &graph = *std::ranges::find_if(graphs_, [&](const Graph &x) { return x.places.size() >= texts.size(); });
-        // The other rows compute something that nobody needs. They write to places without a text, or behind a text
-        // that still waits for its next tokens, which will replace it.
-        for (size_t place = 0; places.size() < graph.places.size(); ++place) {
-            if (!std::ranges::contains(texts, place)) {
-                places.push_back(place);
-                positions.push_back(texts_[place] ? texts_[place]->size : 0);
-                tokens.push_back(0);
+        if (counts.empty()) {
+            auto &graph =
+                *std::ranges::find_if(graphs_, [&](const Graph &x) { return x.places.size() >= parts.size(); });
+            texts = places;
+            // The other rows compute something that nobody needs. They write to places without a text, or behind a text
+            // that still waits for its next tokens, which will replace it.
+            for (size_t place = 0; places.size() < graph.places.size(); ++place) {
+                if (!std::ranges::contains(texts, place)) {
+                    tokens.push_back(0);
+                    positions.push_back(texts_[place] ? texts_[place]->size : 0);
+                    places.push_back(place);
+                }
             }
+            graph.tokens.copy_from(to_tensor(tokens));
+            graph.positions.copy_from(to_tensor(positions));
+            graph.places.copy_from(to_tensor(places));
+            graph.graph->run();
+            return {texts, graph.prediction};
         }
-        graph.tokens.copy_from(to_tensor(tokens));
-        graph.positions.copy_from(to_tensor(positions));
-        graph.places.copy_from(to_tensor(places));
-        graph.graph->run();
-        return {texts, graph.prediction};
-#else
-        return {texts, read_one_each(to_tensor(tokens), to_tensor(positions), to_tensor(places))};
 #endif
-    }
-
-    /**
-     * @brief Read the next `count` waiting tokens of a text
-     *
-     * @return Nothing if there are more
-     */
-    std::optional<Result> read_part(const size_t text, const size_t count) {
-        auto &[before, waiting, most_likely] = *texts_[text];
-        const auto end = waiting.begin() + static_cast<ssize_t>(count);
-        const std::vector<size_t> tokens(waiting.begin(), end);
-        waiting.erase(waiting.begin(), end);
-        const Tensor<size_t> cpu_position({count});
-        std::ranges::iota(cpu_position.elements().data, cpu_position.elements().data + count, before);
-        const auto position = cpu_position.template to<D>();
-        const auto h = model_(Tensor<size_t>({1, count}, tokens).template to<D>(),
-                              {.cos = rotations_.cos[position],
-                               .sin = rotations_.sin[position],
-                               .position = position,
-                               .place = (Tensor<size_t>::ones({count}) * text).template to<D>(),
-                               .groups = TokenGroups<D>(0, std::array{count})},
-                              caches_);
-        before += count;
-        if (!waiting.empty()) {
+        const auto h = read_tokens(to_tensor(tokens).template to<D>(), to_tensor(positions).template to<D>(),
+                                   to_tensor(places).template to<D>(), TokenGroups<D>(num_single, counts));
+        if (texts.empty()) {
             return {};
         }
-        // There are many different tokens, so this is only for the last one of the text
-        return Result{{text}, predict(h.slice({{0, 1}, {count - 1, count}}))};
+        // There are many different tokens, so this is only for the last token of each text
+        return {texts, predict(h[to_tensor(last).template to<D>()])};
     }
 
     /**
      * @brief Wait for the GPU, and give each text its most likely token
      */
     void finish(const Result &result) {
+        if (result.texts.empty()) {
+            return;
+        }
         const auto tokens = result.prediction.most_likely.template to<Device::CPU>();
         for (size_t i = 0; i < result.texts.size(); ++i) {
             texts_[result.texts[i]]->most_likely = tokens.at(i);
@@ -186,8 +200,7 @@ class QwenGenerator {
      */
     Tensor<T, D> read_all(const size_t text) {
         std::erase(prompts_, text);
-        const size_t count = texts_[text]->waiting.size();
-        const Result result = count == 1 ? read_one_each({text}) : *read_part(text, count);
+        const Result result = read({{text, texts_[text]->waiting.size()}});
         finish(result);
         return result.prediction.logits.select(0, 0);
     }
@@ -196,28 +209,26 @@ class QwenGenerator {
      * @brief Read one token of each text that waits with one, and the next parts of the prompts
      */
     void read_next() {
-        std::vector<size_t> texts;
+        std::vector<Part> parts;
         for (size_t i = 0; i < texts_.size(); ++i) {
             if (texts_[i] && texts_[i]->waiting.size() == 1) {
-                texts.push_back(i);
+                parts.push_back({i, 1});
             }
-        }
-        std::vector<Result> results;
-        if (!texts.empty()) {
-            results.push_back(read_one_each(texts));
         }
         for (size_t left = limits_.prompt_tokens; left > 0 && !prompts_.empty();) {
             const size_t text = prompts_.front();
-            const size_t count = std::min(left, texts_[text]->waiting.size());
-            if (const auto result = read_part(text, count)) {
-                results.push_back(*result);
+            const size_t waiting = texts_[text]->waiting.size();
+            const size_t count = std::min(left, waiting);
+            parts.push_back({text, count});
+            if (waiting - count > 1) {
+                break; // The next part of this prompt is for the next step
             }
-            if (texts_[text]->waiting.size() <= 1) {
-                prompts_.erase(prompts_.begin());
-            }
+            prompts_.erase(prompts_.begin());
             left -= count;
         }
-        std::ranges::for_each(results, [&](const Result &result) { finish(result); });
+        if (!parts.empty()) {
+            finish(read(std::move(parts)));
+        }
     }
 
     /**
@@ -261,7 +272,8 @@ class QwenGenerator {
             Graph graph{.tokens = Tensor<size_t, D>(texts),
                         .positions = Tensor<size_t, D>(texts),
                         .places = Tensor<size_t, D>(texts)};
-            graph.graph.emplace([&] { graph.prediction = read_one_each(graph.tokens, graph.positions, graph.places); });
+            graph.graph.emplace(
+                [&] { graph.prediction = predict(read_tokens(graph.tokens, graph.positions, graph.places)); });
             graphs_.push_back(std::move(graph));
         }
 #endif
