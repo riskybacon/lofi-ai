@@ -226,6 +226,10 @@ void test_in_place() {
     x /= 2;
     is_equal(x.to<CPU>(), Tensor<float>({2, 3}, {0, 0, 0, 1.5, 1.5, 6}));
 
+    // Rounds like PyTorch on the GPU, which multiplies with the reciprocal
+    const Tensor<float> numbers({4}, {0.1f, 0.7f, 1.9f, -5.3f});
+    is_equal((numbers.to<CUDA>() / 3.7f).to<CPU>(), numbers * (1 / 3.7f));
+
     // Replaces columns
     const auto columns = Tensor<float>::randn({2, 2}, gen);
     x.index_copy(1, Tensor<size_t>({2}, {2, 0}).to<CUDA>(), columns.to<CUDA>());

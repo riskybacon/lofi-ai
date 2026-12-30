@@ -237,6 +237,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   keys and values of Qwen3 took 0.9 of the time of three on an Orin, for up to 64 rows.
 - Divide once, and then multiply with the reciprocal. A division in a kernel is a call of a slow function. Dividing each
   element by the same root took a third of the time that attention needs for a new token without earlier ones.
+- Look for `FCHK` in the generated code: it is the check before a division, and most jumps in the main loops came from it. If
+  the divisor is different for each element and the last digit doesn't matter, use `divide_fast()`. This made
+  `silu_multiply_to()` 1.35 times faster.
 - Unroll short loops that read shared memory, with a number of steps that the compiler knows. A thread then asks for all
   numbers before it waits for the first one. Look at what a kernel needs for empty inputs, too: attention for short texts
   spent most of its time on that.

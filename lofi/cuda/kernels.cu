@@ -2065,7 +2065,6 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
     MATMUL_KERNEL(large_matmul_of_transposed_b, T, bf16, lofi::LARGE_MATMUL_TILES, true, false, true)                  \
     KERNEL_1(add_number, T, lofi::AddNumber<T>)                                                                        \
     KERNEL_1(multiply_number, T, lofi::MultiplyNumber<T>)                                                              \
-    KERNEL_1(divide_number, T, lofi::DivideNumber<T>)                                                                  \
     KERNEL_1(number_subtract, T, lofi::NumberSubtract<T>)                                                              \
     KERNEL_1(number_divide, T, lofi::NumberDivide<T>)                                                                  \
     KERNEL_1(pow, T, lofi::Pow<T>)                                                                                     \

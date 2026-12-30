@@ -137,7 +137,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 77> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 76> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -155,7 +155,6 @@ inline constexpr std::array<std::string_view, 77> kernel_operations = {"accumula
                                                                        "divide",
                                                                        "add_number",
                                                                        "multiply_number",
-                                                                       "divide_number",
                                                                        "number_subtract",
                                                                        "number_divide",
                                                                        "pow",

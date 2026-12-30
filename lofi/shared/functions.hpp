@@ -14,6 +14,7 @@
 #include <cmath>
 #include <concepts>
 #include <numbers>
+#include <type_traits>
 
 namespace lofi {
 
@@ -80,6 +81,9 @@ struct MultiplyNumber {
     constexpr T operator()(const T x) const { return x * number; }
 };
 
+/**
+ * @brief Only for the CPU. On the GPU, Tensor multiplies with 1 / number, like PyTorch, which divides on the CPU.
+ */
 template <typename T>
 struct DivideNumber {
     static constexpr const char *name = "divide_number";
@@ -153,7 +157,8 @@ struct Erf {
  */
 template <std::floating_point T>
 constexpr T normal_cdf(const T x) {
-    return T(0.5) * (1 + std::erf(x / std::numbers::sqrt2_v<T>));
+    constexpr T inverse_root = std::numbers::sqrt2_v<T> / 2; // 1 / sqrt(2). A division takes much longer on the GPU.
+    return T(0.5) * (1 + std::erf(x * inverse_root));
 }
 
 /**
@@ -161,7 +166,8 @@ constexpr T normal_cdf(const T x) {
  */
 template <std::floating_point T>
 constexpr T normal_pdf(const T x) {
-    return std::exp(T(-0.5) * x * x) * std::numbers::inv_sqrtpi_v<T> / std::numbers::sqrt2_v<T>;
+    constexpr T inverse_root = std::numbers::inv_sqrtpi_v<T> / std::numbers::sqrt2_v<T>; // 1 / sqrt(2 * pi)
+    return std::exp(T(-0.5) * x * x) * inverse_root;
 }
 
 struct Gelu {
@@ -184,6 +190,22 @@ struct GeluGradient {
         return y_grad * (normal_cdf(x) + x * normal_pdf(x));
     }
 };
+
+/**
+ * @brief x / y, but the last digit can be wrong on the GPU, and the result is 0 if y is larger than 2^126
+ *
+ * A normal division checks each element for a slow case, and this one doesn't. Only for results that are rounded again,
+ * or where nobody needs the last digit.
+ */
+template <std::floating_point T>
+constexpr T divide_fast(const T x, const T y) {
+#ifdef __CUDA_ARCH__
+    if constexpr (std::is_same_v<T, float>) {
+        return __fdividef(x, y);
+    }
+#endif
+    return x / y;
+}
 
 struct Silu {
     static constexpr const char *name = "silu";
@@ -215,7 +237,7 @@ struct SiluMultiply {
 
     template <std::floating_point T>
     constexpr T operator()(const T x, const T y) const {
-        const T share = Silu{}(x);
+        const T share = divide_fast(x, 1 + std::exp(-x)); // Silu, which has the same bits as in PyTorch
         return share * y;
     }
 };

@@ -124,6 +124,17 @@ class Tensor {
     T *values() const { return node_->data->values<T, D>(); }
 
     /**
+     * @brief The formula for x / y, with the same rounding as PyTorch on this device
+     */
+    static auto divide_by(const T &y) {
+        if constexpr (D == Device::CUDA) {
+            return lofi::MultiplyNumber<T>{1 / y};
+        } else {
+            return lofi::DivideNumber<T>{y};
+        }
+    }
+
+    /**
      * @brief Another view of the elements of this tensor
      *
      * The view also uses the gradient of this tensor, with a layout that is changed in the same way.
@@ -547,7 +558,7 @@ class Tensor {
     Tensor &operator+=(const T &y) { return update(lofi::AddNumber<T>{y}); }
     Tensor &operator-=(const T &y) { return update(lofi::AddNumber<T>{static_cast<T>(-y)}); }
     Tensor &operator*=(const T &y) { return update(lofi::MultiplyNumber<T>{y}); }
-    Tensor &operator/=(const T &y) { return update(lofi::DivideNumber<T>{y}); }
+    Tensor &operator/=(const T &y) { return update(divide_by(y)); }
 
     // Views. They never copy elements.
 
@@ -1099,8 +1110,7 @@ class Tensor {
     }
 
     friend Tensor operator/(const Tensor &x, const T &y) {
-        return record(
-            "/", elementwise(lofi::DivideNumber<T>{y}, x), [y](auto out, auto x) { x.add_grad(out.grad() / y); }, x);
+        return record("/", elementwise(divide_by(y), x), [y](auto out, auto x) { x.add_grad(out.grad() / y); }, x);
     }
 
     friend Tensor operator-(const T &x, const Tensor &y) {

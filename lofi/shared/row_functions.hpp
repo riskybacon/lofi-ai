@@ -45,8 +45,8 @@ struct Softmax {
         // Subtracting this doesn't change the result, but the largest exponent is 0, so that it can't overflow
         const auto max = axis.max([&](const size_t i) { return x[i]; });
         axis.for_each([&](const size_t i) { out[i] = exp(x[i] - max); });
-        const auto sum = axis.sum([&](const size_t i) { return out[i]; });
-        axis.for_each([&](const size_t i) { out[i] /= sum; });
+        const auto inverse_sum = 1 / axis.sum([&](const size_t i) { return out[i]; });
+        axis.for_each([&](const size_t i) { out[i] = out[i] * inverse_sum; });
     }
 };
 
@@ -103,7 +103,8 @@ struct Standardize {
             return distance * distance;
         });
         const auto row_stddev = sqrt(variance + eps);
-        axis.for_each([&](const size_t i) { out[i] = (x[i] - row_mean) / row_stddev; });
+        const auto inverse_stddev = 1 / row_stddev;
+        axis.for_each([&](const size_t i) { out[i] = (x[i] - row_mean) * inverse_stddev; });
         axis.once([&] {
             mean[0] = row_mean;
             stddev[0] = row_stddev;
@@ -120,7 +121,8 @@ struct StandardizeGradient {
         // The mean and the variance also depend on x, which gives the second and the third part
         const auto mean = axis.mean([&](const size_t i) { return y_grad[i]; });
         const auto product = axis.mean([&](const size_t i) { return y_grad[i] * y[i]; });
-        axis.for_each([&](const size_t i) { x_grad[i] = (y_grad[i] - mean - y[i] * product) / stddev[0]; });
+        const auto inverse_stddev = 1 / stddev[0];
+        axis.for_each([&](const size_t i) { x_grad[i] = (y_grad[i] - mean - y[i] * product) * inverse_stddev; });
     }
 };
 
@@ -183,10 +185,11 @@ struct MaskedSoftmax {
 
     constexpr void operator()(const auto &axis, const auto out, const auto x, const auto mask) const {
         using std::exp;
-        const auto masked = [&](const size_t i) { return x[i] / divisor + mask[i]; };
+        const T factor = 1 / divisor;
+        const auto masked = [&](const size_t i) { return x[i] * factor + mask[i]; };
         const auto max = axis.max(masked);
-        const auto sum = axis.sum([&](const size_t i) { return exp(masked(i) - max); });
-        axis.for_each([&](const size_t i) { out[i] = exp(masked(i) - max) / sum; });
+        const auto inverse_sum = 1 / axis.sum([&](const size_t i) { return exp(masked(i) - max); });
+        axis.for_each([&](const size_t i) { out[i] = exp(masked(i) - max) * inverse_sum; });
     }
 };
 
