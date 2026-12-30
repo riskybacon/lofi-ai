@@ -59,7 +59,7 @@ class QwenGenerator {
     const QwenModel<T, D, InProducts> &model_;
     QwenLimits limits_;
     QwenPositions<T, D> rotations_;
-    std::vector<QwenCache<D, InProducts>> caches_;
+    std::vector<QwenCache<T, D, InProducts>> caches_;
 
     struct Text {
         size_t size = 0;             //< The number of tokens that the model has read
@@ -160,15 +160,10 @@ class QwenGenerator {
             auto &graph =
                 *std::ranges::find_if(graphs_, [&](const Graph &x) { return x.places.size() >= parts.size(); });
             texts = places;
-            // The other rows compute something that nobody needs. They write to places without a text, or behind a text
-            // that still waits for its next tokens, which will replace it.
-            for (size_t place = 0; places.size() < graph.places.size(); ++place) {
-                if (!std::ranges::contains(texts, place)) {
-                    tokens.push_back(0);
-                    positions.push_back(texts_[place] ? texts_[place]->size : 0);
-                    places.push_back(place);
-                }
-            }
+            // The other rows compute something that nobody needs, at the start of a text in the place after all others
+            tokens.resize(graph.places.size(), 0);
+            positions.resize(graph.places.size(), 0);
+            places.resize(graph.places.size(), limits_.max_texts);
             graph.tokens.copy_from(to_tensor(tokens));
             graph.positions.copy_from(to_tensor(positions));
             graph.places.copy_from(to_tensor(places));
@@ -266,8 +261,9 @@ class QwenGenerator {
             throw std::invalid_argument("QwenGenerator: the limits can't be 0");
         }
         no_grad ng_;
+        const size_t num_places = limits.max_texts > 1 ? limits.max_texts + 1 : 1; // See read()
         for (size_t i = 0; i < model.config.layers; ++i) {
-            caches_.emplace_back(model.config, limits.max_texts, limits.context_size);
+            caches_.emplace_back(model.config, i, num_places, limits.context_size);
         }
 #ifdef RUN_ON_GPU
         // Rows without a text cost time. On an Orin, 40 texts took 2.4 ms less with a graph for 40 than for 64.

@@ -114,6 +114,34 @@ void test_safetensors() {
 }
 
 /**
+ * @brief A model that is divided into several files
+ */
+void test_folder() {
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / ("lofi_test_" + std::to_string(getpid()));
+    std::filesystem::create_directory(folder);
+    const auto write = [&](const std::string &file, const std::string &tensor, const float value) {
+        const std::string contents = with_header(
+            R"({")" + tensor + R"(": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}})", bytes_of(value));
+        std::ofstream(folder / file, std::ios::binary).write(contents.data(), static_cast<ssize_t>(contents.size()));
+    };
+    throws_exception(std::runtime_error, SafetensorsFolder{folder}); // Without any files
+    std::ofstream(folder / "model.safetensors.index.json") << "{}";
+    write("model-1.safetensors", "x", 1);
+    write("model-2.safetensors", "y", 2);
+    const SafetensorsFolder files(folder);
+    is_equal((files.names() == std::vector{"x"s, "y"s}), true);
+    is_equal(files.contains("x") && !files.contains("z"), true);
+    is_equal(files.type("y"), "F32"s);
+    is_equal(files.read<float>("x"), Tensor<float>({1}, {1}));
+    is_equal(files.read<float>("y"), Tensor<float>({1}, {2}));
+    throws_exception(std::runtime_error, files.read<float>("z"));
+    write("model-3.safetensors", "y", 3);
+    throws_exception(std::runtime_error, SafetensorsFolder{folder}); // Two files have the same tensor
+    std::filesystem::remove_all(folder);
+}
+
+/**
  * @brief Broken files are errors, and never read other memory
  */
 void test_broken_files() {
@@ -145,6 +173,7 @@ void test_broken_files() {
 int main(int, char **argv) {
     test_json();
     test_safetensors();
+    test_folder();
     test_broken_files();
 
     return report_results(argv[0]);

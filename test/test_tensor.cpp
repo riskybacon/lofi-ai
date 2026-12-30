@@ -380,6 +380,7 @@ void test_fused() {
     throws_exception(std::logic_error, rms_norm_and_rotate_to<Bf16>(x, one, 0.f, zero, zero));
     throws_exception(std::logic_error, masked_softmax_to<Bf16>(x, 1.f, zero));
     throws_exception(std::logic_error, silu_multiply_to<Bf16>(x, x));
+    throws_exception(std::logic_error, sigmoid_multiply_to<float>(x, x));
     throws_exception(std::logic_error, matmul_each(x, x));
     throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x, x));
     throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x));
@@ -394,6 +395,8 @@ void test_fused() {
              Tensor<float>({2, 2}, {1 / (1 + std::exp(0.5f)), 1 / (1 + std::exp(-0.5f)), 1 / (1 + std::exp(0.5f)),
                                     1 / (1 + std::exp(-0.5f))}));
     is_equal(silu_multiply_to<Bf16>(x, x), (silu(x) * x).to<Bf16>());
+    is_close(sigmoid_multiply_to<float>(x, one * 2.f),
+             Tensor<float>({2, 2}, {2 / (1 + std::exp(-3.f)), 2 / (1 + std::exp(-4.f)), 1, 2 / (1 + std::exp(-1.f))}));
     const auto [xx, xy] = matmul_each(x, x, x.mT());
     is_equal(xx, matmul(x, x));
     is_equal(xy, matmul(x, x.mT()));
@@ -482,6 +485,100 @@ void test_attention_of_groups() {
     tokens.groups = TokenGroups<Device::CPU>(2, std::array{count});
     throws_exception(std::invalid_argument, attend_with_cache(tokens, keys, values));
     is_equal(TokenGroups<Device::CPU>(5, {}).size(), 0UZ);
+}
+
+/**
+ * @brief Linear attention against its formulas, number by number
+ */
+void test_linear_attention() {
+    no_grad ng_;
+    std::mt19937 gen(3);
+    const auto randn = [&](const extent_type &extents) { return Tensor<double>::randn(extents, gen); };
+    constexpr size_t n = 4;
+    constexpr size_t key_heads = 2;
+    constexpr size_t value_heads = 6;
+    constexpr size_t channels = (2 * key_heads + value_heads) * n;
+    constexpr size_t mixed_tokens = 3;
+    constexpr size_t size = 9;
+    const LinearTokens<double, Device::CPU> tokens{.queries_keys_values = randn({size, channels}),
+                                                   .key_heads = key_heads,
+                                                   .head_size = n,
+                                                   .mix = randn({channels, mixed_tokens}),
+                                                   .decay = randn({size, value_heads}),
+                                                   .step = randn({size, value_heads}),
+                                                   .rate = randn({value_heads}).exp(),
+                                                   .rate_bias = randn({value_heads}),
+                                                   .position = Tensor<size_t>({size}, {0, 1, 2, 3, 4, 5, 6, 7, 8}),
+                                                   .place = Tensor<size_t>({size})};
+    const auto input = [&](const size_t i, const size_t channel) {
+        double sum = 0;
+        for (size_t k = 0; k < mixed_tokens; ++k) {
+            if (i + k + 1 >= mixed_tokens) {
+                sum += tokens.queries_keys_values.at(i + k + 1 - mixed_tokens, channel) * tokens.mix.at(channel, k);
+            }
+        }
+        return sum / (1 + std::exp(-sum));
+    };
+    Tensor<double> expected({size, value_heads, n});
+    for (size_t head = 0; head < value_heads; ++head) {
+        double matrix[n][n] = {};
+        for (size_t i = 0; i < size; ++i) {
+            const size_t key_head = head / (value_heads / key_heads);
+            double query[n];
+            double key[n];
+            double query_size = 1e-6;
+            double key_size = 1e-6;
+            for (size_t k = 0; k < n; ++k) {
+                query[k] = input(i, key_head * n + k);
+                key[k] = input(i, (key_heads + key_head) * n + k);
+                query_size += query[k] * query[k];
+                key_size += key[k] * key[k];
+            }
+            const double softplus = std::log(1 + std::exp(tokens.decay.at(i, head) + tokens.rate_bias.at(head)));
+            const double decay = std::exp(-tokens.rate.at(head) * softplus);
+            const double step = 1 / (1 + std::exp(-tokens.step.at(i, head)));
+            for (size_t column = 0; column < n; ++column) {
+                double known = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    matrix[k][column] *= decay;
+                    known += key[k] / std::sqrt(key_size) * matrix[k][column];
+                }
+                const double missing = input(i, (2 * key_heads + head) * n + column) - known;
+                double out = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    matrix[k][column] += step * key[k] / std::sqrt(key_size) * missing;
+                    out += query[k] / std::sqrt(query_size * n) * matrix[k][column];
+                }
+                expected.at(i, head, column) = out;
+            }
+        }
+    }
+    const auto new_memory = [&] {
+        return LinearMemory<double, Device::CPU>(2, key_heads, value_heads, n, mixed_tokens);
+    };
+    const auto memory = new_memory();
+    is_close(linear_attention(tokens, memory), expected);
+
+    // Parts of two texts at once, after the memory was used for other texts
+    auto parts = tokens;
+    parts.position = Tensor<size_t>({size}, {0, 0, 1, 2, 3, 4, 0, 1, 2});
+    parts.place = Tensor<size_t>({size}, {1, 0, 0, 0, 0, 0, 1, 1, 1});
+    parts.groups = TokenGroups<Device::CPU>(1, std::array<size_t, 2>{5, 3});
+    is_equal(parts.groups.parts, Tensor<size_t>({3}, {1, 6, 9}));
+    const auto together = linear_attention(parts, memory);
+    parts.groups = {};
+    is_close(linear_attention(parts, new_memory()), together);
+
+    parts.place = Tensor<size_t>({size}, {2, 0, 0, 0, 0, 0, 1, 1, 1});
+    throws_exception(std::out_of_range, linear_attention(parts, memory));
+    parts.groups = TokenGroups<Device::CPU>(2, std::array<size_t, 2>{5, 3});
+    throws_exception(std::invalid_argument, linear_attention(parts, memory));
+    parts = tokens;
+    parts.mix = randn({channels, mixed_tokens + 1});
+    throws_exception(std::invalid_argument, linear_attention(parts, memory));
+    parts = tokens;
+    parts.key_heads = 4;
+    throws_exception(std::invalid_argument, linear_attention(parts, memory));
 }
 
 template <typename T>
@@ -856,6 +953,7 @@ int main(int argc, char **argv) {
     test_index_copy();
     test_fused();
     test_attention_of_groups();
+    test_linear_attention();
     test_silu<float>();
     test_silu<double>();
     test_rotate<float>();

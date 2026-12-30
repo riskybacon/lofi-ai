@@ -243,6 +243,18 @@ struct SiluMultiply {
 };
 
 /**
+ * @brief The same with a share between 0 and 1. y can have another type.
+ */
+struct SigmoidMultiply {
+    static constexpr const char *name = "sigmoid_multiply";
+
+    template <std::floating_point T, typename Y>
+    constexpr T operator()(const T x, const Y y) const {
+        return divide_fast(static_cast<T>(y), 1 + std::exp(-x));
+    }
+};
+
+/**
  * @brief Rotates the point (x, y) around (0, 0), by an angle with this cosine and sine
  */
 struct Rotate {

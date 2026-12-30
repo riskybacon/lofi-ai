@@ -1,10 +1,10 @@
 /**
- * @brief Continues a text with Qwen3
+ * @brief Continues a text with Qwen3 or a later version
  *
  * Usage: qwen FOLDER TEXT [number of tokens] [context size]
  *
- * FOLDER has config.json, model.safetensors and tokenizer.json of Qwen3-0.6B-Base, see README.md. The context is the
- * largest number of tokens that the whole text can have, 1,024 by default.
+ * FOLDER has config.json, tokenizer.json and the safetensors files of a model like Qwen3-0.6B-Base, see README.md. The
+ * context is the largest number of tokens that the whole text can have, 1,024 by default.
  */
 #include <chrono>
 #include <cstddef>

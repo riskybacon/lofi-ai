@@ -727,6 +727,9 @@ void test_fused() {
             check([]<typename To>(std::type_identity<To>, const auto &x,
                                   const auto &y) { return silu_multiply_to<To>(x, y); },
                   x, random({4, 1}));
+            check([]<typename To>(std::type_identity<To>, const auto &x,
+                                  const auto &y) { return sigmoid_multiply_to<To>(x, y.template to<To>()); },
+                  x, random({4, 1}).template to<Bf16>().template to<T>()); // So that y is the same in both types
             // Rows that are columns in memory
             check(
                 []<typename To>(std::type_identity<To>, const auto &x, const auto &mask) {
@@ -1067,10 +1070,9 @@ void test_argmax_of_long_rows() {
 /**
  * @brief New tokens of several texts, one or many for each, compared with the CPU
  */
-template <typename To>
+template <typename To, size_t n>
 void test_attend_with_cache() {
     no_grad ng_;
-    constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
     constexpr size_t context = 600;
     const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
     for (const auto &[heads, shared, num_places] :
@@ -1225,6 +1227,105 @@ void test_attend_errors() {
     throws_exception(std::invalid_argument, attend(4, 2, 64, {0}, {0})); // No kernel for this size
     throws_exception(std::invalid_argument, attend(2, 2, 128, {0}, {0}));
     throws_exception(std::invalid_argument, attend(3, 2, 128, {0}, {0}));
+}
+
+/**
+ * @brief Linear attention for new tokens of several texts, compared with the CPU
+ */
+template <typename InProducts>
+void test_linear_attention() {
+    no_grad ng_;
+    constexpr size_t n = lofi::LINEAR_HEAD_SIZE;
+    constexpr size_t mixed_tokens = lofi::MIXED_TOKENS;
+    constexpr size_t num_places = 5;
+    const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
+    for (const auto &[key_heads, value_heads] : {std::array<size_t, 2>{2, 2}, {2, 6}, {1, 3}}) {
+        const size_t channels = (2 * key_heads + value_heads) * n;
+        const LinearMemory<float, CPU> memory(num_places, key_heads, value_heads, n, mixed_tokens);
+        const LinearMemory<float, CUDA> gpu_memory(num_places, key_heads, value_heads, n, mixed_tokens);
+        const auto mix = randn({channels, mixed_tokens});
+        const auto rate = randn({value_heads}).exp();
+        const auto rate_bias = randn({value_heads}) - 3.f;
+        std::array<size_t, num_places> sizes{};
+        // Each step reads some new tokens of each text. The first ones of all texts have a single one.
+        const auto step = [&](const size_t num_single, const std::vector<size_t> &parts) {
+            std::vector<size_t> positions;
+            std::vector<size_t> places;
+            for (size_t text = 0; text < num_single + parts.size(); ++text) {
+                const size_t place = num_places - 1 - text;
+                for (size_t i = 0; i < (text < num_single ? 1 : parts[text - num_single]); ++i) {
+                    positions.push_back(sizes[place]++);
+                    places.push_back(place);
+                }
+            }
+            const size_t tokens = positions.size();
+            // One product computes all of them
+            const auto all = randn({tokens, channels + 2 * value_heads});
+            const auto compute = [&]<Device D>(std::integral_constant<Device, D>,
+                                               const LinearMemory<float, D> &memory) {
+                const auto on_device = all.template to<D>();
+                const auto part = [&](const size_t first, const size_t count) {
+                    return on_device.slice({{0, tokens}, {first, first + count}});
+                };
+                return linear_attention<InProducts>(
+                           LinearTokens<float, D>{.queries_keys_values = part(0, channels),
+                                                  .key_heads = key_heads,
+                                                  .head_size = n,
+                                                  .mix = mix.template to<D>(),
+                                                  .decay = part(channels, value_heads),
+                                                  .step = part(channels + value_heads, value_heads),
+                                                  .rate = rate.template to<D>(),
+                                                  .rate_bias = rate_bias.template to<D>(),
+                                                  .position = Tensor<size_t>({tokens}, positions).template to<D>(),
+                                                  .place = Tensor<size_t>({tokens}, places).template to<D>(),
+                                                  .groups = TokenGroups<D>(num_single, parts)},
+                           memory)
+                    .template to<CPU>();
+            };
+            const auto near = [](const Tensor<float> &x, const Tensor<float> &y) {
+                if constexpr (std::is_same_v<InProducts, float>) {
+                    return std::ranges::equal(x, y,
+                                              [](const float a, const float b) { return std::abs(a - b) < 2e-5f; });
+                } else { // The inputs of products are rounded
+                    const auto difference = x - y;
+                    return (difference * difference).sum().item() < 1e-4f * (y * y).sum().item();
+                }
+            };
+            const auto expected = compute(std::integral_constant<Device, CPU>{}, memory);
+            is_equal(near(compute(std::integral_constant<Device, CUDA>{}, gpu_memory), expected), true);
+            is_equal(near(gpu_memory.matrices.to<CPU>(), memory.matrices), true);
+            is_equal(gpu_memory.recent.to<CPU>(), memory.recent);
+        };
+        step(5, {});
+        step(5, {});
+        step(1, {2, 3});
+        step(0, {1, 4, 5, 17});
+        step(0, {16, 32});
+        step(5, {});
+        step(2, {100});
+        sizes[4] = 0; // Another text in the same place
+        step(3, {7});
+        step(1, {});
+    }
+    // An index that is out of range is an error, and doesn't write anywhere
+    const LinearMemory<float, CUDA> memory(2, 1, 1, n, mixed_tokens);
+    const auto attend = [&](const size_t place) {
+        const auto zeros = [](const extent_type &extents) { return Tensor<float, CUDA>::zeros(extents); };
+        return linear_attention(LinearTokens<float, CUDA>{.queries_keys_values = zeros({1, 3 * n}),
+                                                          .key_heads = 1,
+                                                          .head_size = n,
+                                                          .mix = zeros({3 * n, mixed_tokens}),
+                                                          .decay = zeros({1, 1}),
+                                                          .step = zeros({1, 1}),
+                                                          .rate = zeros({1}),
+                                                          .rate_bias = zeros({1}),
+                                                          .position = Tensor<size_t, CUDA>({1}),
+                                                          .place = Tensor<size_t>({1}, {place}).to<CUDA>()},
+                                memory)
+            .to<CPU>();
+    };
+    is_equal(attend(1), Tensor<float>({1, 1, n}));
+    throws_exception(std::out_of_range, attend(2));
 }
 
 /**
@@ -1421,9 +1522,13 @@ int main(int, char **argv) {
     test_normalized_products();
     test_products_of_rows();
     test_argmax_of_long_rows();
-    test_attend_with_cache<float>();
-    test_attend_with_cache<std::bfloat16_t>();
+    test_attend_with_cache<float, 128>();
+    test_attend_with_cache<float, 256>();
+    test_attend_with_cache<std::bfloat16_t, 128>();
+    test_attend_with_cache<std::bfloat16_t, 256>();
     test_attend_errors();
+    test_linear_attention<float>();
+    test_linear_attention<std::bfloat16_t>();
     test_graph();
     test_wrong_index();
     test_in_place();

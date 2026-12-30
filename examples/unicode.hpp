@@ -86,6 +86,7 @@ const Range *find_range(const Range (&table)[N], const char32_t c) {
 }
 
 inline bool is_letter(const char32_t c) { return find_range(LETTERS, c) != nullptr; }
+inline bool is_mark(const char32_t c) { return find_range(MARKS, c) != nullptr; }
 inline bool is_number(const char32_t c) { return find_range(NUMBERS, c) != nullptr; }
 
 inline bool is_space(const char32_t c) {

@@ -131,6 +131,23 @@ Tensor<To, D> silu_multiply_to(const Tensor<T, D> &x, const Tensor<T, D> &y) {
 }
 
 /**
+ * @brief (sigmoid(x) * y).to<To>(), where x decides how much of y is used
+ */
+template <std::floating_point To, std::floating_point T, Device D>
+Tensor<To, D> sigmoid_multiply_to(const Tensor<T, D> &x, const Tensor<To, D> &y) {
+    check_no_grad("sigmoid_multiply_to");
+    if constexpr (D == Device::CPU) {
+        return (y.template to<T>() / ((-x).exp() + T(1))).template to<To>();
+    } else {
+        const extent_type extents = or_throw(broadcast_extents(x.extents(), y.extents()));
+        const auto out = Tensor<To, D>::empty(extents);
+        compute_elements(lofi::SigmoidMultiply{}, out.elements(), x.elements().broadcast(extents),
+                         y.elements().broadcast(extents));
+        return out;
+    }
+}
+
+/**
  * @brief rms_norm(x, weight, eps), which the operation that gets this can compute together with its own result
  */
 template <std::floating_point T, Device D>
@@ -331,6 +348,7 @@ class TokenGroups {
 
   public:
     Tensor<size_t, D> first; //< The first token of each group, and the end of the last one. Empty without groups.
+    Tensor<size_t, D> parts; //< The same for whole parts of texts, for linear_attention()
 
     TokenGroups() = default;
 
@@ -340,20 +358,24 @@ class TokenGroups {
      */
     TokenGroups(const size_t num_single, const std::span<const size_t> parts) : num_single_(num_single) {
         std::vector<size_t> firsts = {num_single};
+        std::vector<size_t> first_of_parts = {num_single};
         for (size_t left : parts) {
             while (left > 0) {
                 const size_t count = std::min(left, lofi::ATTENTION_GROUP);
                 firsts.push_back(firsts.back() + count);
                 left -= count;
             }
+            first_of_parts.push_back(firsts.back());
         }
         num_tokens_ = firsts.back() - num_single;
         if (num_tokens_ > 0) {
             first = Tensor<size_t>({firsts.size()}, firsts).template to<D>();
+            this->parts = Tensor<size_t>({first_of_parts.size()}, first_of_parts).template to<D>();
         }
     }
 
     size_t size() const { return num_tokens_ > 0 ? first.size() - 1 : 0; }
+    size_t num_parts() const { return num_tokens_ > 0 ? parts.size() - 1 : 0; }
     size_t num_tokens() const { return num_tokens_; }
 
     /**
@@ -388,8 +410,8 @@ struct TokenHeads {
  *        cache, and collect the values of all tokens of the same text up to each one
  *
  * On the GPU, this is one kernel for the single tokens, and two for the groups. They know the positions only when
- * they run, so a CudaGraph works for all of them. This is only possible for float, for heads with 128 elements, and if
- * an even number of queries shares each key.
+ * they run, so a CudaGraph works for all of them. This is only possible for float, for heads with 128 or 256 elements,
+ * and if an even number of queries shares each key.
  *
  * @param cached_keys, cached_values (places, key_value_heads, context_size, head_size)
  * @return (tokens, heads, head_size)
@@ -454,9 +476,10 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
         }
         return out;
     } else {
-        if (n != lofi::ATTENTION_HEAD_SIZE || heads[1] / shared[1] % lofi::ATTENTION_QUERIES != 0) {
-            throw std::invalid_argument("attend_with_cache: there are only kernels for heads with 128 elements, and an "
-                                        "even number of queries for each key");
+        if ((n != 128 && n != 256) || heads[1] / shared[1] % lofi::ATTENTION_QUERIES != 0) {
+            throw std::invalid_argument(
+                "attend_with_cache: there are only kernels for heads with 128 or 256 elements, and an "
+                "even number of queries for each key");
         }
         const auto indexes = [](const Tensor<size_t, D> &x) {
             return static_cast<const size_t *>(aligned_pointer(x.elements()));
@@ -468,28 +491,226 @@ Tensor<To, D> attend_with_cache(const TokenHeads<T, D> &token, Tensor<To, D> cac
         if (key_distance != value_distance) {
             throw std::invalid_argument("attend_with_cache: the keys and values need the same strides");
         }
-        attend_with_cache(
+        const lofi::NewTokens<T, To> new_tokens{.queries = queries,
+                                                .keys = keys,
+                                                .values = values,
+                                                .query_weight = aligned_pointer(token.query_weight.elements()),
+                                                .key_weight = aligned_pointer(token.key_weight.elements()),
+                                                .eps = token.eps,
+                                                .cos = aligned_pointer(token.cos.elements()),
+                                                .sin = aligned_pointer(token.sin.elements()),
+                                                .position = indexes(token.position),
+                                                .place = indexes(token.place),
+                                                .groups =
+                                                    token.groups.size() > 0 ? indexes(token.groups.first) : nullptr,
+                                                .cached_keys = aligned_pointer(cached_keys.elements()),
+                                                .cached_values = aligned_pointer(cached_values.elements()),
+                                                .num_places = cached_keys.extents(0),
+                                                .context_size = cached_keys.extents(2),
+                                                .heads = heads[1],
+                                                .key_value_heads = shared[1],
+                                                .query_distance = query_distance,
+                                                .key_value_distance = key_distance};
+        const auto attend = [&]<size_t N>(std::integral_constant<size_t, N>) {
+            attend_with_cache<N>(out.elements(), new_tokens, tokens, tokens - token.groups.num_tokens(),
+                                 token.groups.size());
+        };
+        if (n == 128) {
+            attend(std::integral_constant<size_t, 128>{});
+        } else {
+            attend(std::integral_constant<size_t, 256>{});
+        }
+        return out;
+    }
+}
+
+/**
+ * @brief What linear attention needs of new tokens, which can belong to different texts like in TokenHeads
+ */
+template <std::floating_point T, Device D>
+struct LinearTokens {
+    Tensor<T, D> queries_keys_values; //< (tokens, channels), with key_heads, key_heads and value_heads heads
+    size_t key_heads;                 //< Also the number of heads with queries
+    size_t head_size;
+    Tensor<T, D> mix;       //< (channels, k): how much of the last k tokens each channel gets, the new one last
+    Tensor<T, D> decay;     //< (tokens, value_heads), before softplus
+    Tensor<T, D> step;      //< (tokens, value_heads), before the sigmoid
+    Tensor<T, D> rate;      //< (value_heads)
+    Tensor<T, D> rate_bias; //< (value_heads)
+    Tensor<size_t, D> position;
+    Tensor<size_t, D> place;
+    TokenGroups<D> groups = {};
+};
+
+/**
+ * @brief What linear attention knows about each text. The size doesn't depend on the length of the text.
+ */
+template <std::floating_point T, Device D>
+struct LinearMemory {
+    Tensor<T, D> matrices; //< (places, value_heads, head_size, head_size). A key times this is about its value.
+    /**
+     * @brief (places, k, channels): the last tokens, which are mixed with the next ones
+     *
+     * The token at position i is in row i % k. A new token replaces the only one that it doesn't need.
+     */
+    Tensor<T, D> recent;
+
+    LinearMemory() = default;
+
+    LinearMemory(const size_t num_places, const size_t key_heads, const size_t value_heads, const size_t head_size,
+                 const size_t mixed_tokens)
+        : matrices({num_places, value_heads, head_size, head_size}),
+          recent({num_places, mixed_tokens, (2 * key_heads + value_heads) * head_size}) {}
+};
+
+/**
+ * @brief Linear attention with the gated delta rule (https://arxiv.org/abs/2412.06464) for new tokens
+ *
+ * Attention compares a query with the keys of all tokens before it. Here, each head instead has a matrix M that stores
+ * all keys and values so far. A new token first changes it, so that its own key gives its value, and then reads it:
+ *
+ *     M = decay * M
+ *     M = M + step * key^T @ (value - key @ M)
+ *     out = query @ M
+ *
+ * @tparam InProducts The GPU can round the inputs of products of matrices to this type, if a text has several new
+ *         tokens. The matrix of a head stays T.
+ * @return (tokens, value_heads, head_size)
+ */
+template <typename InProducts = float, std::floating_point T, Device D>
+Tensor<T, D> linear_attention(const LinearTokens<T, D> &token, const LinearMemory<T, D> &memory) {
+    check_no_grad("linear_attention");
+    const size_t n = token.head_size;
+    const size_t key_heads = token.key_heads;
+    const extent_type all = token.queries_keys_values.extents();
+    const size_t tokens = token.position.size();
+    const size_t value_heads = token.rate.size();
+    if (n == 0 || key_heads == 0 || value_heads == 0 || value_heads % key_heads != 0 || token.mix.rank() != 2 ||
+        token.mix.extents(1) == 0) {
+        throw std::invalid_argument(
+            "linear_attention: the number of values has to be a multiple of the number of keys");
+    }
+    const size_t channels = (2 * key_heads + value_heads) * n;
+    const size_t mixed_tokens = token.mix.extents(1);
+    const extent_type heads = {tokens, value_heads};
+    if (all != extent_type{tokens, channels} || token.mix.extents(0) != channels || token.decay.extents() != heads ||
+        token.step.extents() != heads || token.rate.rank() != 1 || token.rate_bias.extents() != token.rate.extents() ||
+        token.position.rank() != 1 || token.place.extents() != token.position.extents() || !token.groups.fit(tokens) ||
+        memory.matrices.rank() != 4 ||
+        memory.matrices.extents() != extent_type{memory.matrices.extents(0), value_heads, n, n} ||
+        memory.recent.extents() != extent_type{memory.matrices.extents(0), mixed_tokens, channels}) {
+        throw std::invalid_argument("linear_attention: the extents don't fit together");
+    }
+
+    if constexpr (D == Device::CPU) {
+        const Tensor<T> out({tokens, value_heads, n});
+        const size_t shared_by = value_heads / key_heads;
+        const auto decay = (-token.rate * ((token.decay + token.rate_bias).exp() + T(1)).log()).exp();
+        const auto step = T(1) / ((-token.step).exp() + T(1));
+        // The rows for one group of neighbors, or for a single token
+        const auto attend = [&](const size_t first, const size_t count) {
+            auto matrices = memory.matrices.select(0, token.place.at(first));
+            auto recent = memory.recent.select(0, token.place.at(first));
+            if (token.position.at(first) == 0) { // A new text
+                matrices = T(0);
+            }
+
+            const size_t before = mixed_tokens - 1;
+            const Tensor<T> inputs({before + count, channels});
+            const size_t position = token.position.at(first);
+            const auto row_of = [&](const size_t i) {
+                return recent.slice({{i % mixed_tokens, i % mixed_tokens + 1}});
+            };
+            for (size_t i = 1; i <= std::min(position, before); ++i) {
+                inputs.slice({{before - i, before - i + 1}}).copy_from(row_of(position - i));
+            }
+            inputs.slice({{before, before + count}})
+                .copy_from(token.queries_keys_values.slice({{first, first + count}}));
+            for (size_t i = count - std::min(count, mixed_tokens); i < count; ++i) {
+                row_of(position + i).copy_from(inputs.slice({{before + i, before + i + 1}}));
+            }
+            auto mixed = Tensor<T>::zeros({count, channels});
+            for (size_t i = 0; i < mixed_tokens; ++i) {
+                mixed = mixed + inputs.slice({{i, i + count}}) * token.mix.select(1, i);
+            }
+            mixed = silu(mixed);
+
+            const auto part = [&](const size_t first_head, const size_t num_heads) {
+                return mixed.slice({{0, count}, {first_head * n, (first_head + num_heads) * n}})
+                    .view({count, num_heads, n});
+            };
+            // Keys have the size 1, and queries 1 / sqrt(n)
+            const auto normalize = [&](const Tensor<T> &x, const double size) {
+                const Tensor<T> weight({n},
+                                       std::vector<T>(n, static_cast<T>(size / std::sqrt(static_cast<double>(n)))));
+                return rms_norm(x, weight, static_cast<T>(1e-6 / static_cast<double>(n)));
+            };
+            const auto queries = normalize(part(0, key_heads), 1 / std::sqrt(static_cast<double>(n)));
+            const auto keys = normalize(part(key_heads, key_heads), 1);
+            const auto values = part(2 * key_heads, value_heads);
+
+            for (size_t i = 0; i < count; ++i) {
+                // As (key_heads, shared_by, 1, n), because several heads with values share a key
+                const auto row = [&](const Tensor<T> &x) {
+                    return x.select(0, i).view({key_heads, 1, 1, n}).broadcast({key_heads, shared_by, 1, n});
+                };
+                const auto number = [&](const Tensor<T> &x) {
+                    return x.select(0, first + i).view({key_heads, shared_by, 1, 1});
+                };
+                auto m = matrices.view({key_heads, shared_by, n, n});
+                const auto key = row(keys);
+                const auto faded = m * number(decay);
+                const auto missing = values.select(0, i).view({key_heads, shared_by, 1, n}) - matmul(key, faded);
+                m.copy_from(faded + key.mT() * (missing * number(step)));
+                out.select(0, first + i).copy_from(matmul(row(queries), m).view({value_heads, n}));
+            }
+        };
+        const size_t num_single = tokens - token.groups.num_tokens();
+        for (size_t i = 0; i < num_single; ++i) {
+            attend(i, 1);
+        }
+        for (size_t i = 0; i < token.groups.num_parts(); ++i) {
+            const size_t first = token.groups.parts.at(i);
+            attend(first, token.groups.parts.at(i + 1) - first);
+        }
+        return out;
+    } else {
+        if (n != lofi::LINEAR_HEAD_SIZE || mixed_tokens != lofi::MIXED_TOKENS) {
+            throw std::invalid_argument("linear_attention: there is only a kernel for heads with 128 elements, and for "
+                                        "4 mixed tokens");
+        }
+        const size_t distance = tokens > 1 ? static_cast<size_t>(token.queries_keys_values.layout().strides(0)) : 0;
+        // The first number of each token, if the numbers of a token have no gaps
+        const auto first = [&](const Tensor<T, D> &x) {
+            const auto &strides = x.layout().strides();
+            if ((x.extents(1) > 1 && strides[1] != 1) ||
+                (tokens > 1 && (strides[0] < 0 || static_cast<size_t>(strides[0]) != distance))) {
+                throw std::invalid_argument("linear_attention: needs tokens with the same distance everywhere");
+            }
+            return static_cast<const T *>(x.elements().data + x.layout().offset());
+        };
+        const auto indexes = [](const Tensor<size_t, D> &x) {
+            return static_cast<const size_t *>(aligned_pointer(x.elements()));
+        };
+        const auto out = Tensor<T, D>::empty({tokens, value_heads, n});
+        linear_attention<InProducts>(
             out.elements(),
-            lofi::NewTokens<T, To>{.queries = queries,
-                                   .keys = keys,
-                                   .values = values,
-                                   .query_weight = aligned_pointer(token.query_weight.elements()),
-                                   .key_weight = aligned_pointer(token.key_weight.elements()),
-                                   .eps = token.eps,
-                                   .cos = aligned_pointer(token.cos.elements()),
-                                   .sin = aligned_pointer(token.sin.elements()),
-                                   .position = indexes(token.position),
-                                   .place = indexes(token.place),
-                                   .groups = token.groups.size() > 0 ? indexes(token.groups.first) : nullptr,
-                                   .cached_keys = aligned_pointer(cached_keys.elements()),
-                                   .cached_values = aligned_pointer(cached_values.elements()),
-                                   .num_places = cached_keys.extents(0),
-                                   .context_size = cached_keys.extents(2),
-                                   .heads = heads[1],
-                                   .key_value_heads = shared[1],
-                                   .query_distance = query_distance,
-                                   .key_value_distance = key_distance},
-            tokens, tokens - token.groups.num_tokens(), token.groups.size());
+            lofi::NewLinearTokens<T>{.queries_keys_values = first(token.queries_keys_values),
+                                     .decay = first(token.decay),
+                                     .step = first(token.step),
+                                     .distance = distance,
+                                     .mix = aligned_pointer(token.mix.elements()),
+                                     .rate = aligned_pointer(token.rate.elements()),
+                                     .rate_bias = aligned_pointer(token.rate_bias.elements()),
+                                     .position = indexes(token.position),
+                                     .place = indexes(token.place),
+                                     .parts = token.groups.num_parts() > 0 ? indexes(token.groups.parts) : nullptr,
+                                     .matrices = aligned_pointer(memory.matrices.elements()),
+                                     .recent = aligned_pointer(memory.recent.elements()),
+                                     .num_places = memory.matrices.extents(0),
+                                     .key_heads = key_heads,
+                                     .value_heads = value_heads},
+            tokens - token.groups.num_tokens(), token.groups.num_parts());
         return out;
     }
 }

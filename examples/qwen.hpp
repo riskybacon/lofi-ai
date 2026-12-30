@@ -1,5 +1,5 @@
 /**
- * @brief Qwen3 (https://arxiv.org/abs/2505.09388), a language model with open weights
+ * @brief Qwen3 (https://arxiv.org/abs/2505.09388) and Qwen3.5 to 3.8, language models with open weights
  *
  * It is built like the GPT in gpt.hpp, with these differences:
  *
@@ -8,7 +8,9 @@
  * - Several heads with queries share a head with keys and values, which makes the cache for these smaller.
  * - RmsNorm replaces LayerNorm, also for the queries and keys, and no layer has a bias.
  * - The layers after attention multiply their channels with others, see QwenMlp.
- * - The table of the embeddings is also the weight of the last layer.
+ * - The table of the embeddings is also the weight of the last layer, except in large models.
+ *
+ * Since Qwen3.5, three of four layers have linear attention instead, see QwenLinearAttention. Images aren't supported.
  */
 #pragma once
 
@@ -20,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <stdfloat>
 #include <string>
@@ -39,8 +42,20 @@ struct QwenConfig {
     size_t heads;           //< With queries
     size_t key_value_heads; //< With keys and values
     size_t head_size;
+    size_t rotated_size;  //< Only this many numbers of a head tell attention where a token is
     double rotation_base; //< The slowest rotation takes about 2 pi times this many tokens
     double norm_eps;
+    bool ties_embeddings;   //< Whether their table is also the weight of the last layer
+    std::string name;       //< What the names of all weights start with
+    bool has_gates = false; //< Whether attention decides how much of its result is used
+    bool adds_one = false;  //< Whether 1 has to be added to the weights of norms
+
+    // For linear attention
+    std::vector<bool> is_linear; //< Which layers have it
+    size_t linear_key_heads = 0;
+    size_t linear_value_heads = 0;
+    size_t linear_head_size = 0;
+    size_t mixed_tokens = 0; //< How many tokens it mixes before anything else
 
     /**
      * @brief Read config.json of a model from Hugging Face
@@ -50,13 +65,22 @@ struct QwenConfig {
         if (!file) {
             throw std::runtime_error(std::format("`{}`: can't open the file", path.string()));
         }
-        const Json json = Json::parse(std::string(std::istreambuf_iterator<char>(file), {}));
-        if (json["model_type"].string() != "qwen3" || json["attention_bias"].boolean() ||
-            !json["rope_scaling"].is_null() || !json["tie_word_embeddings"].boolean() ||
-            json["use_sliding_window"].boolean() || json["hidden_act"].string() != "silu") {
+        const Json all = Json::parse(std::string(std::istreambuf_iterator<char>(file), {}));
+        const bool is_new = all["model_type"].string() == "qwen3_5";
+        const Json &json = is_new ? all["text_config"] : all;
+        const auto is_supported = [&] {
+            if (json["attention_bias"].boolean() || json["hidden_act"].string() != "silu") {
+                return false;
+            }
+            return is_new ? json["rope_parameters"]["rope_type"].string() == "default" &&
+                                json["linear_key_head_dim"].size_value() == json["linear_value_head_dim"].size_value()
+                          : json["model_type"].string() == "qwen3" && json["rope_scaling"].is_null() &&
+                                !json["use_sliding_window"].boolean();
+        };
+        if (!is_supported()) {
             throw std::runtime_error(std::format("`{}`: this kind of model isn't supported", path.string()));
         }
-        const QwenConfig out = {
+        QwenConfig out = {
             .vocab_size = json["vocab_size"].size_value(),
             .channels = json["hidden_size"].size_value(),
             .mlp_channels = json["intermediate_size"].size_value(),
@@ -64,10 +88,32 @@ struct QwenConfig {
             .heads = json["num_attention_heads"].size_value(),
             .key_value_heads = json["num_key_value_heads"].size_value(),
             .head_size = json["head_dim"].size_value(),
-            .rotation_base = json["rope_theta"].number(),
+            .rotated_size = json["head_dim"].size_value(),
+            .rotation_base = (is_new ? json["rope_parameters"] : json)["rope_theta"].number(),
             .norm_eps = json["rms_norm_eps"].number(),
+            .ties_embeddings = all["tie_word_embeddings"].boolean(),
+            .name = is_new ? "model.language_model" : "model",
+            .is_linear = std::vector<bool>(json["num_hidden_layers"].size_value()),
         };
-        if (out.key_value_heads == 0 || out.heads % out.key_value_heads != 0 || out.head_size % 2 != 0) {
+        if (is_new) {
+            out.rotated_size = static_cast<size_t>(static_cast<double>(out.head_size) *
+                                                   json["rope_parameters"]["partial_rotary_factor"].number());
+            out.has_gates = json["attn_output_gate"].boolean();
+            out.adds_one = true;
+            const auto &types = json["layer_types"].array();
+            if (types.size() != out.layers) {
+                throw std::runtime_error(std::format("`{}`: needs a type for each layer", path.string()));
+            }
+            for (size_t i = 0; i < types.size(); ++i) {
+                out.is_linear[i] = types[i].string() == "linear_attention";
+            }
+            out.linear_key_heads = json["linear_num_key_heads"].size_value();
+            out.linear_value_heads = json["linear_num_value_heads"].size_value();
+            out.linear_head_size = json["linear_key_head_dim"].size_value();
+            out.mixed_tokens = json["linear_conv_kernel_dim"].size_value();
+        }
+        if (out.key_value_heads == 0 || out.heads % out.key_value_heads != 0 || out.head_size % 2 != 0 ||
+            out.rotated_size % 2 != 0) {
             throw std::runtime_error(std::format("`{}`: these numbers of heads don't fit", path.string()));
         }
         return out;
@@ -79,20 +125,28 @@ struct QwenConfig {
  */
 template <std::floating_point T, Device D, std::floating_point InProducts>
 class QwenWeights {
-    const SafetensorsFile &file_;
+    const SafetensorsFolder &files_;
+    bool adds_one_;
+
+  public:
+    QwenWeights(const QwenConfig &config, const SafetensorsFolder &files) : files_(files), adds_one_(config.adds_one) {}
 
     template <std::floating_point To>
     Tensor<To, D> read(const std::string &name, const extent_type &extents) const {
         no_grad ng_;
-        const auto values = file_.read<std::bfloat16_t>(name);
-        if (values.extents() != extents) {
-            throw std::runtime_error(std::format("`{}` has other extents than config.json says", name));
+        const auto convert = [&](const auto &values) {
+            if (values.extents() != extents) {
+                throw std::runtime_error(std::format("`{}` has other extents than config.json says", name));
+            }
+            return values.template to<D>().template to<To>();
+        };
+        if constexpr (std::same_as<To, float>) { // A few small ones aren't in BF16
+            if (files_.type(name) == "F32") {
+                return convert(files_.read<float>(name));
+            }
         }
-        return values.template to<D>().template to<To>();
+        return convert(files_.read<std::bfloat16_t>(name));
     }
-
-  public:
-    explicit QwenWeights(const SafetensorsFile &file) : file_(file) {}
 
     Linear<T, D, InProducts, InProducts> linear(const std::string &name, const size_t in, const size_t out) const {
         no_grad ng_;
@@ -124,8 +178,72 @@ class QwenWeights {
         return Linear<T, D, InProducts, InProducts>(weight.mT());
     }
 
+    /**
+     * @brief The first layer of attention: the queries, keys and values of all heads, and then the gates if there are
+     * any
+     */
+    Linear<T, D, InProducts, InProducts> heads(const QwenConfig &config, const std::string &name) const {
+        no_grad ng_;
+        const size_t n = config.head_size;
+        const size_t in = config.channels;
+        const size_t num_shared = config.key_value_heads;
+        const size_t with_gate = config.has_gates ? 2 : 1;
+        // In the file, the gate of a head comes right after its queries
+        const auto queries = read<InProducts>(name + ".q_proj.weight", {config.heads * with_gate * n, in});
+        const auto keys = read<InProducts>(name + ".k_proj.weight", {num_shared * n, in});
+        const auto values = read<InProducts>(name + ".v_proj.weight", {num_shared * n, in});
+        Tensor<InProducts, D> weight({(config.heads * with_gate + 2 * num_shared) * n, in});
+        const auto rows = [n](const Tensor<InProducts, D> &x, const size_t i) {
+            return x.slice({{i * n, (i + 1) * n}});
+        };
+        for (size_t i = 0; i < config.heads; ++i) {
+            rows(weight, i).copy_from(pair_rotated(rows(queries, i * with_gate), config.rotated_size));
+            if (config.has_gates) {
+                rows(weight, config.heads + 2 * num_shared + i).copy_from(rows(queries, 2 * i + 1));
+            }
+        }
+        for (size_t i = 0; i < num_shared; ++i) {
+            rows(weight, config.heads + i).copy_from(pair_rotated(rows(keys, i), config.rotated_size));
+            rows(weight, config.heads + num_shared + i).copy_from(rows(values, i));
+        }
+        return Linear<T, D, InProducts, InProducts>(weight.mT());
+    }
+
+    /**
+     * @brief Put the rows of a head into the order that rotate() needs
+     *
+     * If only the first numbers of a head are rotated, a model pairs number i of the first half of those with number i
+     * of the second half. rotate() pairs the halves of the whole head. Attention gives the same result in any order, if
+     * it is the same for queries and keys.
+     */
+    template <std::floating_point To>
+    static Tensor<To, D> pair_rotated(const Tensor<To, D> &x, const size_t rotated_size) {
+        const size_t half = x.extents(0) / 2;
+        const size_t pairs = rotated_size / 2;
+        if (pairs == half) {
+            return x;
+        }
+        const auto out = x.copy();
+        const auto move = [&](const Range &to, const Range &from) { out.slice({to}).copy_from(x.slice({from})); };
+        move({pairs, half}, {2 * pairs, half + pairs});
+        move({half, half + pairs}, {pairs, 2 * pairs});
+        return out;
+    }
+
+    /**
+     * @brief The norm for the queries or keys of a head
+     */
+    RmsNorm<T, D> head_norm(const std::string &name, const QwenConfig &config) const {
+        no_grad ng_;
+        auto out = norm(name, config.head_size, config.norm_eps);
+        out.weight = pair_rotated(out.weight, config.rotated_size);
+        return out;
+    }
+
     RmsNorm<T, D> norm(const std::string &name, const size_t channels, const double eps) const {
-        return RmsNorm<T, D>(read<T>(name + ".weight", {channels}), static_cast<T>(eps));
+        no_grad ng_;
+        const auto weight = read<T>(name + ".weight", {channels});
+        return RmsNorm<T, D>(adds_one_ ? weight + T(1) : weight, static_cast<T>(eps));
     }
 
     Embedding<T, D, InProducts> embedding(const std::string &name, const size_t tokens, const size_t channels) const {
@@ -158,8 +276,9 @@ QwenPositions<T, D> make_rotations(const QwenConfig &config, const size_t num_to
     Tensor<T> sin({num_tokens, config.head_size / 2});
     for (size_t i = 0; i < num_tokens; ++i) {
         for (size_t j = 0; j < config.head_size / 2; ++j) {
-            const double exponent = 2 * static_cast<double>(j) / static_cast<double>(config.head_size);
-            const double angle = static_cast<double>(i) * std::pow(config.rotation_base, -exponent);
+            const double exponent = 2 * static_cast<double>(j) / static_cast<double>(config.rotated_size);
+            const bool is_rotated = 2 * j < config.rotated_size;
+            const double angle = is_rotated ? static_cast<double>(i) * std::pow(config.rotation_base, -exponent) : 0;
             cos.at(i, j) = static_cast<T>(std::cos(angle));
             sin.at(i, j) = static_cast<T>(std::sin(angle));
         }
@@ -171,15 +290,23 @@ QwenPositions<T, D> make_rotations(const QwenConfig &config, const size_t num_to
  * @brief The keys and values of all tokens so far, for one layer, so that new tokens don't compute them again
  *
  * Both are (places, key_value_heads, context_size, head_size), with a place for each text. The size doesn't change,
- * because a CudaGraph needs that.
+ * because a CudaGraph needs that. A layer with linear attention has a memory instead, which is smaller for long texts.
  */
-template <Device D, std::floating_point InProducts>
+template <std::floating_point T, Device D, std::floating_point InProducts>
 struct QwenCache {
-    Tensor<InProducts, D> keys;
-    Tensor<InProducts, D> values;
+    Tensor<InProducts, D> keys = {};
+    Tensor<InProducts, D> values = {};
+    LinearMemory<T, D> memory = {};
 
-    QwenCache(const QwenConfig &config, const size_t num_places, const size_t context_size)
-        : keys({num_places, config.key_value_heads, context_size, config.head_size}), values(keys.extents()) {}
+    QwenCache(const QwenConfig &config, const size_t layer, const size_t num_places, const size_t context_size) {
+        if (config.is_linear[layer]) {
+            memory = LinearMemory<T, D>(num_places, config.linear_key_heads, config.linear_value_heads,
+                                        config.linear_head_size, config.mixed_tokens);
+        } else {
+            keys = Tensor<InProducts, D>({num_places, config.key_value_heads, context_size, config.head_size});
+            values = Tensor<InProducts, D>(keys.extents());
+        }
+    }
 };
 
 /**
@@ -190,19 +317,18 @@ struct QwenAttention : Module {
     size_t heads;
     size_t key_value_heads;
     size_t head_size;
-    Linear<T, D, InProducts, InProducts> queries_keys_values;
+    size_t rotated_size;
+    bool has_gates;
+    Linear<T, D, InProducts, InProducts> queries_keys_values; //< And the gates, if there are any
     RmsNorm<T, D> query_norm;
     RmsNorm<T, D> key_norm;
     Linear<T, D, InProducts, InProducts> projection;
 
     QwenAttention(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name)
         : heads(config.heads), key_value_heads(config.key_value_heads), head_size(config.head_size),
-          queries_keys_values(weights.joined({{name + ".q_proj", heads * head_size},
-                                              {name + ".k_proj", key_value_heads * head_size},
-                                              {name + ".v_proj", key_value_heads * head_size}},
-                                             config.channels)),
-          query_norm(weights.norm(name + ".q_norm", head_size, config.norm_eps)),
-          key_norm(weights.norm(name + ".k_norm", head_size, config.norm_eps)),
+          rotated_size(config.rotated_size), has_gates(config.has_gates),
+          queries_keys_values(weights.heads(config, name)), query_norm(weights.head_norm(name + ".q_norm", config)),
+          key_norm(weights.head_norm(name + ".k_norm", config)),
           projection(weights.linear(name + ".o_proj", heads * head_size, config.channels)) {}
 
     /**
@@ -214,11 +340,22 @@ struct QwenAttention : Module {
      *        size is 1, but the tokens can belong to different texts. Without it, each text starts with these tokens.
      */
     Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
-                            const QwenPositions<T, D> &positions, QwenCache<D, InProducts> *cache = nullptr) const {
+                            const QwenPositions<T, D> &positions, QwenCache<T, D, InProducts> *cache = nullptr) const {
         const auto [all] = matmul_each(x, queries_keys_values.weight);
         const auto new_heads = divide_heads(all);
-        const auto collected = cache ? collect_with_cache(new_heads, positions, *cache) : collect(new_heads, positions);
-        return matmul_add(collected.view({x.extents(0), x.extents(1), heads * head_size}), projection.weight, before);
+        const auto collected =
+            (cache ? collect_with_cache(new_heads, positions, *cache) : collect(new_heads, positions))
+                .view({x.extents(0), x.extents(1), heads * head_size});
+        return matmul_add(has_gates ? sigmoid_multiply_to<InProducts>(gates(all), collected) : collected,
+                          projection.weight, before);
+    }
+
+    /**
+     * @brief How much of each number that attention has collected is used, before the sigmoid
+     */
+    Tensor<T, D> gates(const Tensor<T, D> &all) const {
+        const size_t first = (heads + 2 * key_value_heads) * head_size;
+        return all.slice({{0, all.extents(0)}, {0, all.extents(1)}, {first, first + heads * head_size}});
     }
 
     /**
@@ -270,7 +407,7 @@ struct QwenAttention : Module {
      */
     Tensor<InProducts, D> collect_with_cache(const std::array<Tensor<T, D>, 3> &new_heads,
                                              const QwenPositions<T, D> &positions,
-                                             QwenCache<D, InProducts> &cache) const {
+                                             QwenCache<T, D, InProducts> &cache) const {
         const auto divide = [&](const Tensor<T, D> &all, const size_t num_heads) {
             return all.view({positions.position.size(), num_heads, head_size});
         };
@@ -291,6 +428,94 @@ struct QwenAttention : Module {
   public:
     auto members(this auto &self) {
         return std::tie(self.queries_keys_values, self.query_norm, self.key_norm, self.projection);
+    }
+};
+
+/**
+ * @brief Attention that doesn't compare each token with all tokens before it, see linear_attention()
+ *
+ * It stores what it knows about a text in a few matrices, so a token takes the same time in a long text. Three layers
+ * have this for each one with normal attention, which is better at finding details.
+ */
+template <std::floating_point T, Device D, std::floating_point InProducts>
+struct QwenLinearAttention : Module {
+    size_t key_heads;
+    size_t value_heads;
+    size_t head_size;
+    Linear<T, D, InProducts, InProducts> inputs; //< The queries, keys, values, gates, decay and step
+    Tensor<T, D> mix;
+    Tensor<T, D> rate;
+    Tensor<T, D> rate_bias;
+    RmsNorm<T, D> norm;
+    Linear<T, D, InProducts, InProducts> projection;
+
+    QwenLinearAttention(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name)
+        : key_heads(config.linear_key_heads), value_heads(config.linear_value_heads),
+          head_size(config.linear_head_size),
+          inputs(weights.joined({{name + ".in_proj_qkv", (2 * key_heads + value_heads) * head_size},
+                                 {name + ".in_proj_z", value_heads * head_size},
+                                 {name + ".in_proj_a", value_heads},
+                                 {name + ".in_proj_b", value_heads}},
+                                config.channels)),
+          mix(weights
+                  .template read<T>(name + ".conv1d.weight",
+                                    {(2 * key_heads + value_heads) * head_size, 1, config.mixed_tokens})
+                  .squeeze({1})),
+          rate(weights.template read<T>(name + ".A_log", {value_heads}).exp()),
+          rate_bias(weights.template read<T>(name + ".dt_bias", {value_heads})),
+          norm(weights.template read<T>(name + ".norm.weight", {head_size}), static_cast<T>(config.norm_eps)),
+          projection(weights.linear(name + ".out_proj", value_heads * head_size, config.channels)) {}
+
+    /**
+     * Like QwenAttention, only possible inside of no_grad
+     *
+     * @param memory For several texts, which can continue later. Without it, x has to be the start of each text.
+     */
+    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
+                            const QwenPositions<T, D> &positions, const LinearMemory<T, D> *memory = nullptr) const {
+        const auto [all] = matmul_each(x, inputs.weight);
+        const auto collected = collect(all, positions, memory ? *memory : make_memory(x.extents(0)));
+        const auto normed = norm(collected).view({x.extents(0), x.extents(1), value_heads * head_size});
+        return matmul_add(silu_multiply_to<InProducts>(gates(all), normed), projection.weight, before);
+    }
+
+    LinearMemory<T, D> make_memory(const size_t num_places) const {
+        return {num_places, key_heads, value_heads, head_size, mix.extents(1)};
+    }
+
+    /**
+     * @brief What each token reads from the memory, as (tokens, value_heads, head_size)
+     */
+    Tensor<T, D> collect(const Tensor<T, D> &all, const QwenPositions<T, D> &positions,
+                         const LinearMemory<T, D> &memory) const {
+        const size_t tokens = positions.position.size();
+        const auto rows = all.view({tokens, all.extents(2)});
+        const auto part = [&](const size_t first, const size_t count) {
+            return rows.slice({{0, tokens}, {first, first + count}});
+        };
+        const size_t channels = (2 * key_heads + value_heads) * head_size;
+        const size_t numbers = channels + value_heads * head_size; // After the gates
+        return linear_attention<InProducts>(LinearTokens<T, D>{.queries_keys_values = part(0, channels),
+                                                               .key_heads = key_heads,
+                                                               .head_size = head_size,
+                                                               .mix = mix,
+                                                               .decay = part(numbers, value_heads),
+                                                               .step = part(numbers + value_heads, value_heads),
+                                                               .rate = rate,
+                                                               .rate_bias = rate_bias,
+                                                               .position = positions.position,
+                                                               .place = positions.place,
+                                                               .groups = positions.groups},
+                                            memory);
+    }
+
+    Tensor<T, D> gates(const Tensor<T, D> &all) const {
+        const size_t first = (2 * key_heads + value_heads) * head_size;
+        return all.slice({{0, all.extents(0)}, {0, all.extents(1)}, {first, first + value_heads * head_size}});
+    }
+
+    auto members(this auto &self) {
+        return std::tie(self.inputs, self.mix, self.rate, self.rate_bias, self.norm, self.projection);
     }
 };
 
@@ -321,26 +546,37 @@ struct QwenMlp : Module {
 template <std::floating_point T, Device D, std::floating_point InProducts>
 struct QwenBlock : Module {
     RmsNorm<T, D> attention_norm;
-    QwenAttention<T, D, InProducts> attention;
+    std::optional<QwenAttention<T, D, InProducts>> attention;
+    std::optional<QwenLinearAttention<T, D, InProducts>> linear_attention; //< Instead of the other one
     RmsNorm<T, D> mlp_norm;
     QwenMlp<T, D, InProducts> mlp;
 
-    QwenBlock(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name)
+    QwenBlock(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights, const std::string &name,
+              const bool is_linear)
         : attention_norm(weights.norm(name + ".input_layernorm", config.channels, config.norm_eps)),
-          attention(config, weights, name + ".self_attn"),
           mlp_norm(weights.norm(name + ".post_attention_layernorm", config.channels, config.norm_eps)),
-          mlp(config, weights, name + ".mlp") {}
+          mlp(config, weights, name + ".mlp") {
+        if (is_linear) {
+            linear_attention.emplace(config, weights, name + ".linear_attn");
+        } else {
+            attention.emplace(config, weights, name + ".self_attn");
+        }
+    }
 
     Tensor<T, D> operator()(const Tensor<T, D> &x, const QwenPositions<T, D> &positions,
-                            QwenCache<D, InProducts> *cache = nullptr) const {
+                            QwenCache<T, D, InProducts> *cache = nullptr) const {
         const auto norm = [](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
             return RmsNormed<T, D>{x, norm.weight, norm.eps};
         };
-        const auto h = attention(x, norm(x, attention_norm), positions, cache);
+        const auto normed = norm(x, attention_norm);
+        const auto h = attention ? (*attention)(x, normed, positions, cache)
+                                 : (*linear_attention)(x, normed, positions, cache ? &cache->memory : nullptr);
         return mlp(h, norm(h, mlp_norm));
     }
 
-    auto members(this auto &self) { return std::tie(self.attention_norm, self.attention, self.mlp_norm, self.mlp); }
+    auto members(this auto &self) {
+        return std::tie(self.attention_norm, self.attention, self.linear_attention, self.mlp_norm, self.mlp);
+    }
 };
 
 /**
@@ -352,21 +588,27 @@ struct QwenModel : Module {
     Embedding<T, D, InProducts> embeddings;
     std::vector<QwenBlock<T, D, InProducts>> blocks;
     RmsNorm<T, D> norm;
+    Tensor<InProducts, D> to_logits; //< (channels, vocab_size)
 
     /**
-     * @param folder With config.json and model.safetensors
+     * @param folder With config.json and the safetensors files
      */
     explicit QwenModel(const std::filesystem::path &folder)
-        : QwenModel(QwenConfig::read(folder / "config.json"), SafetensorsFile(folder / "model.safetensors")) {}
+        : QwenModel(QwenConfig::read(folder / "config.json"), SafetensorsFolder(folder)) {}
 
-    QwenModel(const QwenConfig &config, const SafetensorsFile &file)
-        : QwenModel(config, QwenWeights<T, D, InProducts>(file)) {}
+    QwenModel(const QwenConfig &config, const SafetensorsFolder &files)
+        : QwenModel(config, QwenWeights<T, D, InProducts>(config, files)) {}
 
     QwenModel(const QwenConfig &config, const QwenWeights<T, D, InProducts> &weights)
-        : config(config), embeddings(weights.embedding("model.embed_tokens", config.vocab_size, config.channels)),
-          norm(weights.norm("model.norm", config.channels, config.norm_eps)) {
+        : config(config),
+          embeddings(weights.embedding(config.name + ".embed_tokens", config.vocab_size, config.channels)),
+          norm(weights.norm(config.name + ".norm", config.channels, config.norm_eps)),
+          to_logits((config.ties_embeddings
+                         ? embeddings.weight
+                         : weights.template read<InProducts>("lm_head.weight", {config.vocab_size, config.channels}))
+                        .mT()) {
         for (size_t i = 0; i < config.layers; ++i) {
-            blocks.emplace_back(config, weights, std::format("model.layers.{}", i));
+            blocks.emplace_back(config, weights, std::format("{}.layers.{}", config.name, i), config.is_linear[i]);
         }
     }
 
@@ -376,13 +618,31 @@ struct QwenModel : Module {
      * @param tokens (batch, tokens)
      */
     Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const {
-        auto positions = make_rotations<T, D>(config, tokens.extents(1));
-        positions.mask = make_mask<T, D>(tokens.extents(1));
+        const auto positions = positions_of(tokens.extents(0), tokens.extents(1));
         auto h = embeddings(tokens);
         for (const auto &block : blocks) {
             h = block(h, positions);
         }
         return norm(h);
+    }
+
+    /**
+     * @brief The positions of the tokens if every text starts with them, and all of them have the same size
+     */
+    QwenPositions<T, D> positions_of(const size_t num_texts, const size_t num_tokens) const {
+        auto out = make_rotations<T, D>(config, num_tokens);
+        out.mask = make_mask<T, D>(num_tokens);
+        std::vector<size_t> position;
+        std::vector<size_t> place;
+        for (size_t i = 0; i < num_texts * num_tokens; ++i) {
+            position.push_back(i % num_tokens);
+            place.push_back(i / num_tokens);
+        }
+        const extent_type extents = {position.size()};
+        out.position = Tensor<size_t>(extents, position).template to<D>();
+        out.place = Tensor<size_t>(extents, place).template to<D>();
+        out.groups = TokenGroups<D>(0, std::vector<size_t>(num_texts, num_tokens));
+        return out;
     }
 
     /**
@@ -392,7 +652,7 @@ struct QwenModel : Module {
      * @param caches One for each layer
      */
     Tensor<InProducts, D> operator()(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,
-                                     std::vector<QwenCache<D, InProducts>> &caches) const {
+                                     std::vector<QwenCache<T, D, InProducts>> &caches) const {
         auto h = embeddings(tokens);
         for (size_t i = 0; i < blocks.size(); ++i) {
             h = blocks[i](h, positions, &caches[i]);
@@ -407,8 +667,8 @@ struct QwenModel : Module {
      */
     template <std::floating_point In>
     Tensor<T, D> logits(const Tensor<In, D> &h) const {
-        return matmul(h.template to<InProducts>(), embeddings.weight.mT());
+        return matmul(h.template to<InProducts>(), to_logits);
     }
 
-    auto members(this auto &self) { return std::tie(self.embeddings, self.blocks, self.norm); }
+    auto members(this auto &self) { return std::tie(self.embeddings, self.blocks, self.norm, self.to_logits); }
 };

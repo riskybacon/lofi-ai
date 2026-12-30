@@ -2,7 +2,7 @@
 
     python3 examples/make_unicode_tables.py > examples/unicode_tables.hpp
 
-The tokenizers library of Hugging Face (0.23) finds letters and numbers with version 16, but normalizes with version 9.
+The tokenizers library of Hugging Face (0.23) finds letters, marks and numbers with version 16, but normalizes with version 9.
 With other versions, characters that were added later would get other tokens.
 """
 import urllib.request
@@ -42,7 +42,7 @@ def print_table(comment, declaration, rows):
     print(line + "\n};")
 
 
-letters, numbers, classes, decompositions = {}, {}, {}, {}
+letters, marks, numbers, classes, decompositions = {}, {}, {}, {}, {}
 first = None
 for fields in read("UnicodeData.txt", VERSION):
     code = int(fields[0], 16)
@@ -52,6 +52,8 @@ for fields in read("UnicodeData.txt", VERSION):
     for c in range(code if first is None else first, code + 1):
         if fields[2][0] == "L":
             letters[c] = 0
+        elif fields[2][0] == "M":
+            marks[c] = 0
         elif fields[2][0] == "N":
             numbers[c] = 0
     first = None
@@ -67,7 +69,7 @@ print(f"""/**
  * @brief Properties of characters, for the tokenizer of Qwen3
  *
  * Created by make_unicode_tables.py from the Unicode Character Database, so don't change it here.
- * Letters and numbers are from version {VERSION}, and what normalization needs from version {NORMALIZATION_VERSION}.
+ * Letters, marks and numbers are from version {VERSION}, and what normalization needs from version {NORMALIZATION_VERSION}.
  * Copyright 1991-2024 Unicode, Inc., see https://www.unicode.org/license.txt
  */
 #pragma once
@@ -98,6 +100,7 @@ struct Decomposition {{
     bool composes; //< Whether normalization also replaces the two by this one
 }};""")
 print_table("Letters, the general category L", "Range LETTERS", [r[:2] for r in ranges(letters)])
+print_table("Marks like accents, the general category M", "Range MARKS", [r[:2] for r in ranges(marks)])
 print_table("Numbers, the general category N", "Range NUMBERS", [r[:2] for r in ranges(numbers)])
 print_table("The order of characters that change the one before them. All others have the class 0.",
             "CombiningClass COMBINING_CLASSES", ranges(classes))

@@ -688,23 +688,56 @@ __device__ void gated_multiply_with_vector(const lofi::MatrixTimesVector<To, bf1
 }
 
 /**
- * @brief A row of attention that a group of threads shares. Each of them has these elements in registers.
+ * @brief The elements that a thread loads if a group of threads shares a row of attention with N elements
  *
- * With BF16, these are as many as a thread can load at once, and half of a warp shares a row.
+ * These are as many as it can load at once, or more if the row is too long for a warp. With BF16, half of a warp shares
+ * 128 elements, and a whole one 256.
  */
-template <typename In>
-using RowPart = std::array<float, Neighbors<In>::size>;
+template <typename In, unsigned N>
+class LoadedPart {
+    static constexpr unsigned count = N / Neighbors<In>::size > 32 ? N / Neighbors<In>::size / 32 : 1;
 
-template <typename In>
-inline constexpr unsigned ROW_THREADS = lofi::ATTENTION_HEAD_SIZE / Neighbors<In>::size;
+    std::array<Neighbors<In>, count> loaded_;
+
+    template <size_t... I>
+    __device__ LoadedPart(const In *x, const bool exists, std::index_sequence<I...>)
+        : loaded_{Neighbors<In>(x + I * Neighbors<In>::size, exists)...} {}
+
+  public:
+    static constexpr unsigned size = count * Neighbors<In>::size;
+
+    /**
+     * Like for Neighbors
+     */
+    __device__ LoadedPart(const In *x, const bool exists) : LoadedPart(x, exists, std::make_index_sequence<count>{}) {}
+
+    __device__ float operator[](const unsigned i) const {
+        return loaded_[i / Neighbors<In>::size][i % Neighbors<In>::size];
+    }
+};
+
+/**
+ * @brief The same elements in registers, for math
+ */
+template <typename In, unsigned N>
+using RowPart = std::array<float, LoadedPart<In, N>::size>;
+
+template <typename In, unsigned N>
+inline constexpr unsigned ROW_THREADS = N / LoadedPart<In, N>::size;
+
+/**
+ * @brief 1 / sqrt(N), which the scores are multiplied with
+ */
+template <unsigned N>
+inline constexpr float INVERSE_ROOT = N == 128 ? 0.08838834764831845f : 0.0625f;
 
 /**
  * @brief The elements that start at x, which has to be a multiple of 16 bytes
  */
-template <typename In>
-__device__ RowPart<In> load_part(const float *x) {
+template <typename In, unsigned N>
+__device__ RowPart<In, N> load_part(const float *x) {
     using Loaded = Neighbors<float>;
-    RowPart<In> out;
+    RowPart<In, N> out;
     const auto loaded = [&]<size_t... I>(std::index_sequence<I...>) {
         return std::array{Loaded(x + I * Loaded::size, true)...};
     }(std::make_index_sequence<out.size() / Loaded::size>{});
@@ -718,10 +751,10 @@ __device__ RowPart<In> load_part(const float *x) {
 /**
  * @brief Normalize and rotate a query or key of a new token, see RmsNormalizeAndRotate, and round it to In
  */
-template <typename In>
-__device__ RowPart<In> normalize_and_rotate(RowPart<In> x, const RowPart<In> &weight, const RowPart<In> &cos,
-                                            const RowPart<In> &sin, const float eps) {
-    constexpr unsigned group_size = ROW_THREADS<In>;
+template <typename In, unsigned N>
+__device__ RowPart<In, N> normalize_and_rotate(RowPart<In, N> x, const RowPart<In, N> &weight,
+                                               const RowPart<In, N> &cos, const RowPart<In, N> &sin, const float eps) {
+    constexpr unsigned group_size = ROW_THREADS<In, N>;
     const bool first_half = threadIdx.x % group_size < group_size / 2;
     float sum = 0;
 #pragma unroll
@@ -729,7 +762,7 @@ __device__ RowPart<In> normalize_and_rotate(RowPart<In> x, const RowPart<In> &we
         sum += element * element;
     }
     // Dividing each element took a third of the time that attention needs for a new token without earlier ones
-    constexpr float inverse_n = 1 / static_cast<float>(lofi::ATTENTION_HEAD_SIZE);
+    constexpr float inverse_n = 1 / static_cast<float>(N);
     const float inverse_size = 1 / sqrtf(sum_of_lanes<group_size>(sum) * inverse_n + eps);
 #pragma unroll
     for (unsigned i = 0; i < x.size(); ++i) {
@@ -762,13 +795,13 @@ __device__ unsigned finished_parts[lofi::MAX_SHARED_RESULTS]; //< Of attention_p
  *
  * @param parts Memory for num_parts parts of each query. Not used if there is only one.
  */
-template <typename In>
-__device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi::NewTokens<float, In> &token,
+template <unsigned N, typename In>
+__device__ void attention_parts(In *out, AttentionPart<float, N> *parts, const lofi::NewTokens<float, In> &token,
                                 const unsigned num_parts, IndexError *error) {
-    using Loaded = Neighbors<In>;
-    constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
+    using Loaded = LoadedPart<In, N>;
+    constexpr unsigned n = N;
     constexpr unsigned num_queries = lofi::ATTENTION_QUERIES;
-    constexpr unsigned group_size = ROW_THREADS<In>;
+    constexpr unsigned group_size = ROW_THREADS<In, N>;
     constexpr unsigned warp_groups = 32 / group_size;
     constexpr unsigned num_loads = 4; // Of keys, and as many of values, before the first one is used
 
@@ -789,13 +822,13 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
     In *const values = token.cached_values + first_cached;
 
     // The small things first, because they would have to wait behind the keys and values
-    const auto cos = load_part<In>(token.cos + text * (n / 2) + first_element % (n / 2));
-    const auto sin = load_part<In>(token.sin + text * (n / 2) + first_element % (n / 2));
-    const auto query_weight = load_part<In>(token.query_weight + first_element);
+    const auto cos = load_part<In, N>(token.cos + text * (n / 2) + first_element % (n / 2));
+    const auto sin = load_part<In, N>(token.sin + text * (n / 2) + first_element % (n / 2));
+    const auto query_weight = load_part<In, N>(token.query_weight + first_element);
     const float *const first_new_query = token.queries + text * token.query_distance +
                                          first_query % static_cast<unsigned>(token.heads) * n + first_element;
     const auto new_queries = [&]<unsigned... Q>(std::integer_sequence<unsigned, Q...>) {
-        return std::array{load_part<In>(first_new_query + Q * n)...};
+        return std::array{load_part<In, N>(first_new_query + Q * n)...};
     }(std::make_integer_sequence<unsigned, num_queries>{});
 
     // The groups of a warp take neighboring keys, and a warp num_loads times as many before the next warp
@@ -811,20 +844,18 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
     auto loaded_keys = load(keys, key);
     auto loaded_values = load(values, key);
 
-    static_assert(n == 128);
-    constexpr float inverse_root = 0.08838834764831845f; // 1 / sqrt(n)
     float query[num_queries][Loaded::size];
     float collected[num_queries][Loaded::size];
     float largest[num_queries];
     float sum[num_queries];
 #pragma unroll
     for (unsigned q = 0; q < num_queries; ++q) {
-        const auto rotated = normalize_and_rotate<In>(new_queries[q], query_weight, cos, sin, token.eps);
+        const auto rotated = normalize_and_rotate<In, N>(new_queries[q], query_weight, cos, sin, token.eps);
         largest[q] = -std::numeric_limits<float>::infinity();
         sum[q] = 0;
 #pragma unroll
         for (unsigned i = 0; i < Loaded::size; ++i) {
-            query[q][i] = rotated[i] * inverse_root;
+            query[q][i] = rotated[i] * INVERSE_ROOT<N>;
             collected[q][i] = 0;
         }
     }
@@ -870,9 +901,10 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
     if (part == 0 && group == 0) {
         const size_t from =
             text * token.key_value_distance + head % static_cast<unsigned>(token.key_value_heads) * n + first_element;
-        const std::array<RowPart<In>, 1> new_key = {normalize_and_rotate<In>(
-            load_part<In>(token.keys + from), load_part<In>(token.key_weight + first_element), cos, sin, token.eps)};
-        std::array<RowPart<In>, 1> new_value = {load_part<In>(token.values + from)};
+        const std::array<RowPart<In, N>, 1> new_key = {
+            normalize_and_rotate<In, N>(load_part<In, N>(token.keys + from),
+                                        load_part<In, N>(token.key_weight + first_element), cos, sin, token.eps)};
+        std::array<RowPart<In, N>, 1> new_value = {load_part<In, N>(token.values + from)};
 #pragma unroll
         for (float &element : new_value[0]) {
             element = static_cast<float>(static_cast<In>(element));
@@ -933,24 +965,39 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
         }
     }
     __syncthreads();
-    // Now each thread has one element of one query
-    static_assert(num_queries * n == THREADS_PER_BLOCK);
-    const unsigned q = threadIdx.x / n;
-    const unsigned element = threadIdx.x % n;
+    // Now half of the threads have the same elements of each query, one or two in each thread
+    constexpr unsigned team_size = THREADS_PER_BLOCK / num_queries;
+    constexpr unsigned num_elements = n / team_size;
+    const unsigned q = threadIdx.x / team_size;
+    const unsigned lane = threadIdx.x % team_size;
     float total = 0;
-    float value = 0;
 #pragma unroll
     for (unsigned i = 0; i < num_groups; ++i) {
         total += all_sums[q][i];
-        value += all_collected[q][i][element];
     }
+    float value[num_elements];
+#pragma unroll
+    for (unsigned e = 0; e < num_elements; ++e) {
+        value[e] = 0;
+#pragma unroll
+        for (unsigned i = 0; i < num_groups; ++i) {
+            value[e] += all_collected[q][i][lane + e * team_size];
+        }
+    }
+    In *const result = out + (first_query + q) * n + lane;
     if (num_parts == 1) {
-        out[(first_query + q) * n + element] = static_cast<In>(value / total);
+#pragma unroll
+        for (unsigned e = 0; e < num_elements; ++e) {
+            result[e * team_size] = static_cast<In>(value[e] / total);
+        }
         return;
     }
-    AttentionPart<float> *const parts_of_query = parts + (first_query + q) * num_parts;
-    parts_of_query[part].values[element] = value;
-    if (element == 0) {
+    AttentionPart<float, N> *const parts_of_query = parts + (first_query + q) * num_parts;
+#pragma unroll
+    for (unsigned e = 0; e < num_elements; ++e) {
+        parts_of_query[part].values[lane + e * team_size] = value[e];
+    }
+    if (lane == 0) {
         parts_of_query[part].max = largest[q];
         parts_of_query[part].sum = total;
     }
@@ -961,34 +1008,46 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
     // Several loads at once, and the first ones before anything else, because a thread waits at the first use
     constexpr unsigned max_loads = 8;
     const auto load_values = [&](const unsigned first) {
-        std::array<float, max_loads> values;
+        std::array<std::array<float, max_loads>, num_elements> values;
 #pragma unroll
-        for (unsigned i = 0; i < max_loads; ++i) {
-            values[i] = first + i < num_parts ? parts_of_query[first + i].values[element] : 0;
+        for (unsigned e = 0; e < num_elements; ++e) {
+#pragma unroll
+            for (unsigned i = 0; i < max_loads; ++i) {
+                values[e][i] = first + i < num_parts ? parts_of_query[first + i].values[lane + e * team_size] : 0;
+            }
         }
         return values;
     };
     auto loaded = load_values(0);
-    static_assert(lofi::MAX_ATTENTION_PARTS <= n);
-    __shared__ float scales[num_queries][n];
-    const bool has_part = element < num_parts;
-    const float max_of_part = has_part ? parts_of_query[element].max : -std::numeric_limits<float>::infinity();
-    const float sum_of_part = has_part ? parts_of_query[element].sum : 0;
-    const Team team(n);
+    static_assert(lofi::MAX_ATTENTION_PARTS <= team_size);
+    __shared__ float scales[num_queries][team_size];
+    const bool has_part = lane < num_parts;
+    const float max_of_part = has_part ? parts_of_query[lane].max : -std::numeric_limits<float>::infinity();
+    const float sum_of_part = has_part ? parts_of_query[lane].sum : 0;
+    const Team team(team_size);
     const float max = team.combine(max_of_part, [](const float x, const float y) { return fmaxf(x, y); });
     // A part without any keys has -infinity as its largest score. If all are like that, this must not become NaN.
     const float scale = max_of_part == max ? 1 : expf(max_of_part - max);
-    scales[q][element] = scale;
+    scales[q][lane] = scale;
     total = team.combine(scale * sum_of_part, [](const float x, const float y) { return x + y; });
-    value = 0;
+#pragma unroll
+    for (float &x : value) {
+        x = 0;
+    }
     for (unsigned first = 0; first < num_parts; first += max_loads) {
 #pragma unroll
-        for (unsigned i = 0; i < max_loads; ++i) {
-            value += first + i < num_parts ? scales[q][first + i] * loaded[i] : 0;
+        for (unsigned e = 0; e < num_elements; ++e) {
+#pragma unroll
+            for (unsigned i = 0; i < max_loads; ++i) {
+                value[e] += first + i < num_parts ? scales[q][first + i] * loaded[e][i] : 0;
+            }
         }
         loaded = load_values(first + max_loads);
     }
-    out[(first_query + q) * n + element] = static_cast<In>(value / total);
+#pragma unroll
+    for (unsigned e = 0; e < num_elements; ++e) {
+        result[e * team_size] = static_cast<In>(value[e] / total);
+    }
 }
 
 /**
@@ -1021,13 +1080,19 @@ struct FloatCore {
     }
 
     template <bool Transposed>
-        requires(!Transposed)
     static __device__ Rows load_a(const float *first, const size_t stride) {
         const unsigned row = threadIdx.x % 32 / 4;
         Rows out;
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
-            load_row(out.x[i], first + (row + i * 8) * stride);
+            if constexpr (Transposed) {
+#pragma unroll
+                for (unsigned k = 0; k < size; ++k) {
+                    out.x[i][k] = first[k * stride + row + i * 8];
+                }
+            } else {
+                load_row(out.x[i], first + (row + i * 8) * stride);
+            }
         }
         return out;
     }
@@ -1071,10 +1136,10 @@ struct FloatCore {
 /**
  * @brief Some rows of a cache, on their way to shared memory. A block of threads reads them together.
  */
-template <typename In, size_t Rows>
+template <typename In, unsigned N, size_t Rows>
 class CachedRows {
     using Loaded = Neighbors<In>;
-    static constexpr unsigned per_row = lofi::ATTENTION_HEAD_SIZE / Loaded::size;
+    static constexpr unsigned per_row = N / Loaded::size;
     static constexpr unsigned count = Rows * per_row / lofi::ATTENTION_GROUP_THREADS;
 
     std::array<Loaded, count> loaded_;
@@ -1107,13 +1172,13 @@ class CachedRows {
 /**
  * @brief Normalize and rotate the keys of new tokens, and put them into the cache, with the values
  */
-template <typename In>
+template <unsigned N, typename In>
 __device__ void store_in_cache(const lofi::NewTokens<float, In> &token, const size_t first_token,
                                const size_t num_tokens, IndexError *error) {
-    using Loaded = Neighbors<In>;
-    constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
-    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / ROW_THREADS<In>;
-    const unsigned first_element = threadIdx.x % ROW_THREADS<In> * Loaded::size;
+    using Loaded = LoadedPart<In, N>;
+    constexpr unsigned n = N;
+    const size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / ROW_THREADS<In, N>;
+    const unsigned first_element = threadIdx.x % ROW_THREADS<In, N> * Loaded::size;
     if (row >= num_tokens * token.key_value_heads) {
         return;
     }
@@ -1121,17 +1186,20 @@ __device__ void store_in_cache(const lofi::NewTokens<float, In> &token, const si
     const size_t head = row % token.key_value_heads;
     const size_t from = i * token.key_value_distance + head * n + first_element;
     const size_t rotation = i * (n / 2) + first_element % (n / 2);
-    const auto value = load_part<In>(token.values + from);
-    const auto key =
-        normalize_and_rotate<In>(load_part<In>(token.keys + from), load_part<In>(token.key_weight + first_element),
-                                 load_part<In>(token.cos + rotation), load_part<In>(token.sin + rotation), token.eps);
-    const auto write = [](In *to, const RowPart<In> &x) {
+    const auto value = load_part<In, N>(token.values + from);
+    const auto key = normalize_and_rotate<In, N>(
+        load_part<In, N>(token.keys + from), load_part<In, N>(token.key_weight + first_element),
+        load_part<In, N>(token.cos + rotation), load_part<In, N>(token.sin + rotation), token.eps);
+    const auto write = [](In *to, const RowPart<In, N> &x) {
         alignas(16) In rounded[Loaded::size];
 #pragma unroll
         for (unsigned k = 0; k < Loaded::size; ++k) {
             rounded[k] = static_cast<In>(x[k]);
         }
-        *reinterpret_cast<uint4 *>(to) = *reinterpret_cast<const uint4 *>(rounded);
+#pragma unroll
+        for (unsigned k = 0; k < Loaded::size; k += Neighbors<In>::size) {
+            *reinterpret_cast<uint4 *>(to + k) = *reinterpret_cast<const uint4 *>(rounded + k);
+        }
     };
     with_selected(token.place[i], token.num_places, token.key_value_heads, error, [&](const ssize_t place) {
         with_selected(token.position[i], token.context_size, n, error, [&](const ssize_t position) {
@@ -1143,14 +1211,16 @@ __device__ void store_in_cache(const lofi::NewTokens<float, In> &token, const si
 }
 
 /**
- * @brief The shared memory of a block, see attention_of_group(). The compiler allows 48 KB, which float needs
- * completely.
+ * @brief The shared memory of a block, see attention_of_group()
+ *
+ * The compiler allows 48 KB, which float needs completely for 128 elements. For 256, the launch has to ask for more.
  */
-template <typename In>
+template <unsigned N, typename In>
 struct AttentionBuffers {
-    static constexpr unsigned n = lofi::ATTENTION_HEAD_SIZE;
+    static constexpr unsigned n = N;
     static constexpr unsigned num_queries = lofi::ATTENTION_GROUP * lofi::ATTENTION_QUERIES;
-    static constexpr unsigned num_keys = 128 / sizeof(In); // At once
+    // At once. With twice as many for 256 elements in BF16, a thread would need too many registers.
+    static constexpr unsigned num_keys = N == 128 && sizeof(In) == 2 ? 64 : 32;
 
     template <typename T, size_t Rows, size_t Columns>
     using Buffer = TileBuffer<T, Rows, Columns, std::is_same_v<In, bf16> ? 8 : 0>; // With padding, see TileBuffer
@@ -1172,6 +1242,22 @@ struct AttentionBuffers {
 };
 
 /**
+ * @brief The shared memory of a block. The ones for long rows are too large for a variable, see
+ *        ATTENTION_SHARED_BYTES.
+ */
+template <unsigned N, typename Buffers>
+__device__ Buffers &shared_buffers() {
+    if constexpr (N == 128) {
+        __shared__ Buffers buffers;
+        return buffers;
+    } else {
+        extern __shared__ std::byte memory[];
+        static_assert(sizeof(Buffers) <= lofi::ATTENTION_SHARED_BYTES);
+        return *reinterpret_cast<Buffers *>(memory);
+    }
+}
+
+/**
  * @brief Attention for some neighboring tokens of a text, whose keys and values are already in the cache
  *
  * A block computes ATTENTION_GROUP tokens, for ATTENTION_QUERIES heads that share keys. It goes through the keys and
@@ -1180,11 +1266,11 @@ struct AttentionBuffers {
  *
  * Neighboring blocks have the same keys, so that they find them in the cache of the GPU.
  */
-template <typename In>
+template <unsigned N, typename In>
 __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &token, const size_t num_groups) {
-    using Buffers = AttentionBuffers<In>;
+    using Buffers = AttentionBuffers<N, In>;
     using Core = std::conditional_t<std::is_same_v<In, bf16>, TensorCore, FloatCore>;
-    using KeyRows = CachedRows<In, Buffers::num_keys>;
+    using KeyRows = CachedRows<In, N, Buffers::num_keys>;
     constexpr unsigned n = Buffers::n;
     constexpr unsigned size = Core::size;
     constexpr unsigned num_queries = Buffers::num_queries;
@@ -1203,38 +1289,36 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
     const unsigned num_keys = place < token.num_places ? min(position + num_tokens, token.context_size) : 0;
     const size_t first_cached = (place * token.key_value_heads + key_head) * token.context_size * n;
     const unsigned warp = threadIdx.x / 32;
-    constexpr float inverse_root = 0.08838834764831845f; // 1 / sqrt(n)
-    static_assert(n == 128);
     // If there are fewer tokens, the last one is there several times
     const auto token_of = [&](const unsigned query) { return min(query % group_size, num_tokens - 1); };
 
     // They are on their way while this block prepares the queries
     KeyRows loaded_keys(token.cached_keys + first_cached, 0, num_keys);
     KeyRows loaded_values(token.cached_values + first_cached, 0, num_keys);
-    __shared__ Buffers buffers;
+    Buffers &buffers = shared_buffers<N, Buffers>();
     {
-        constexpr unsigned row_threads = ROW_THREADS<In>;
+        constexpr unsigned row_threads = ROW_THREADS<In, N>;
         constexpr unsigned rows_at_once = threads / row_threads;
         constexpr unsigned num_rows = num_queries / rows_at_once; // For each thread
-        const unsigned first_element = threadIdx.x % row_threads * Neighbors<In>::size;
+        const unsigned first_element = threadIdx.x % row_threads * LoadedPart<In, N>::size;
         const auto query_of = [&](const unsigned i) { return i * rows_at_once + threadIdx.x / row_threads; };
         // Ask for all of them before using the first one
-        RowPart<In> rows[num_rows];
-        RowPart<In> cos[num_rows];
-        RowPart<In> sin[num_rows];
-        const auto weight = load_part<In>(token.query_weight + first_element);
+        RowPart<In, N> rows[num_rows];
+        RowPart<In, N> cos[num_rows];
+        RowPart<In, N> sin[num_rows];
+        const auto weight = load_part<In, N>(token.query_weight + first_element);
 #pragma unroll
         for (unsigned i = 0; i < num_rows; ++i) {
             const size_t row = first_token + token_of(query_of(i));
             const size_t head = first_head + query_of(i) / group_size;
             const size_t rotation = row * (n / 2) + first_element % (n / 2);
-            rows[i] = load_part<In>(token.queries + row * token.query_distance + head * n + first_element);
-            cos[i] = load_part<In>(token.cos + rotation);
-            sin[i] = load_part<In>(token.sin + rotation);
+            rows[i] = load_part<In, N>(token.queries + row * token.query_distance + head * n + first_element);
+            cos[i] = load_part<In, N>(token.cos + rotation);
+            sin[i] = load_part<In, N>(token.sin + rotation);
         }
 #pragma unroll
         for (unsigned i = 0; i < num_rows; ++i) {
-            const auto rotated = normalize_and_rotate<In>(rows[i], weight, cos[i], sin[i], token.eps);
+            const auto rotated = normalize_and_rotate<In, N>(rows[i], weight, cos[i], sin[i], token.eps);
 #pragma unroll
             for (unsigned k = 0; k < rotated.size(); ++k) {
                 buffers.queries[query_of(i), first_element + k] = static_cast<In>(rotated[k]);
@@ -1249,9 +1333,10 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
         x = func(x, __shfl_xor_sync(~0u, x, 1));
         return func(x, __shfl_xor_sync(~0u, x, 2));
     };
+    constexpr unsigned warp_columns = n / (threads / 32);
     float largest = -std::numeric_limits<float>::infinity();
-    float sum = 0;        // Of the shares that this thread has seen
-    Core collected[2][2]; // Each warp has 32 columns of the values, for all queries
+    float sum = 0;                          // Of the shares that this thread has seen
+    Core collected[2][warp_columns / size]; // Each warp has some columns of the values, for all queries
 
     for (unsigned key = 0; key < num_keys; key += tile_keys) {
         __syncthreads(); // Nobody needs the last tile anymore
@@ -1280,7 +1365,7 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
 #pragma unroll
         for (unsigned j = 0; j < warp_products; ++j) {
             for_each_sum(scores[j], [&](const float score, const unsigned row, const unsigned column) {
-                buffers.softmax.scores[first_query + row, first_key + j * size + column] = score * inverse_root;
+                buffers.softmax.scores[first_query + row, first_key + j * size + column] = score * INVERSE_ROOT<N>;
             });
         }
         __syncthreads();
@@ -1312,7 +1397,7 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
 #pragma unroll
-            for (unsigned j = 0; j < 2; ++j) {
+            for (unsigned j = 0; j < warp_columns / size; ++j) {
                 for_each_sum(collected[i][j], [&](float &value, const unsigned row, unsigned) {
                     value *= buffers.softmax.scale[i * size + row];
                 });
@@ -1320,15 +1405,18 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
         }
 #pragma unroll
         for (unsigned k = 0; k < tile_keys; k += size) {
-            const auto left = Core::template load_b<false>(&buffers.values[k, warp * 32], buffers.values.stride);
-            const auto right =
-                Core::template load_b<false>(&buffers.values[k, warp * 32 + size], buffers.values.stride);
+            const auto columns = [&]<unsigned... J>(std::integer_sequence<unsigned, J...>) {
+                return std::array{Core::template load_b<false>(&buffers.values[k, warp * warp_columns + J * size],
+                                                               buffers.values.stride)...};
+            }(std::make_integer_sequence<unsigned, warp_columns / size>{});
 #pragma unroll
             for (unsigned i = 0; i < 2; ++i) {
                 const auto a =
                     Core::template load_a<false>(&buffers.softmax.shares[i * size, k], buffers.softmax.shares.stride);
-                collected[i][0].add_product(a, left);
-                collected[i][1].add_product(a, right);
+#pragma unroll
+                for (unsigned j = 0; j < warp_columns / size; ++j) {
+                    collected[i][j].add_product(a, columns[j]);
+                }
             }
         }
     }
@@ -1341,9 +1429,9 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
 #pragma unroll
     for (unsigned i = 0; i < 2; ++i) {
 #pragma unroll
-        for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned j = 0; j < warp_columns / size; ++j) {
             for_each_sum(collected[i][j], [&](const float value, const unsigned row, const unsigned column) {
-                results[i * size + row, warp * 32 + j * size + column] =
+                results[i * size + row, warp * warp_columns + j * size + column] =
                     static_cast<In>(value * buffers.softmax.scale[i * size + row]);
             });
         }
@@ -1359,6 +1447,571 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
                 out + ((first_token + row % group_size) * token.heads + first_head + row / group_size) * n + element;
             *reinterpret_cast<uint4 *>(to) = *reinterpret_cast<const uint4 *>(&results[row, element]);
         }
+    }
+}
+
+__device__ void add(float4 &sum, const float4 &x) { sum = {sum.x + x.x, sum.y + x.y, sum.z + x.z, sum.w + x.w}; }
+
+__device__ void add_scaled(float4 &sum, const float4 &x, const float factor) {
+    sum = {sum.x + factor * x.x, sum.y + factor * x.y, sum.z + factor * x.z, sum.w + factor * x.w};
+}
+
+/**
+ * @brief Linear attention, see linear_attention() in lofi/fused.hpp
+ *
+ * This is for tokens that are each the only new one of a text. Each block has one head and one text. It reads the
+ * matrix of this head into registers, changes it and writes it back. A thread has four neighboring columns of some
+ * rows, and a warp all columns of these rows. With more than 128 registers for each thread, a core would only have room
+ * for one block.
+ *
+ * What a token reads from its matrix after the change is calculated together with what the change needs:
+ *
+ *     a = key @ M, b = query @ M
+ *     change = step * (value - decay * a)
+ *     out = decay * b + (query @ key^T) * change
+ *     M = decay * M + key^T @ change
+ */
+__device__ void linear_attention(float *out, const lofi::NewLinearTokens<float> &token, IndexError *error) {
+    constexpr unsigned n = lofi::LINEAR_HEAD_SIZE;
+    constexpr unsigned mixed_tokens = lofi::MIXED_TOKENS;
+    constexpr unsigned num_warps = THREADS_PER_BLOCK / 32;
+    constexpr unsigned num_rows = n / num_warps; // For each thread
+    static_assert(n == 32 * 4 && THREADS_PER_BLOCK == 2 * n);
+
+    const size_t value_head = blockIdx.x % token.value_heads;
+    const size_t text = blockIdx.x / token.value_heads;
+    const size_t shared_by = token.value_heads / token.key_heads;
+    const size_t key_head = value_head / shared_by;
+    const size_t position = token.position[text];
+    const size_t place = token.place[text];
+    const bool has_place = place < token.num_places;
+    if (!has_place) {
+        with_selected(place, token.num_places, 0, error, [](ssize_t) {});
+    }
+    const bool has_memory = has_place && position > 0;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned first_row = warp * num_rows;
+    const unsigned first_column = threadIdx.x % 32 * 4;
+    const size_t channels = (2 * token.key_heads + token.value_heads) * n;
+
+    // Half of the threads prepare the queries and keys, and the others the values
+    const unsigned element = threadIdx.x % n;
+    const bool has_keys = threadIdx.x < n;
+    const size_t channel = (has_keys ? key_head : 2 * token.key_heads + value_head) * n + element;
+    const std::array<size_t, 2> own_channels = {channel, channel + (has_keys ? token.key_heads * n : 0)};
+
+    // Start all loads before the first use
+    float4 matrix[num_rows];
+    const size_t first_matrix = (place * token.value_heads + value_head) * n * n + first_row * n + first_column;
+#pragma unroll
+    for (unsigned i = 0; i < num_rows; ++i) {
+        matrix[i] =
+            has_memory ? *reinterpret_cast<const float4 *>(token.matrices + first_matrix + i * n) : float4{0, 0, 0, 0};
+    }
+    float mix[2][mixed_tokens];
+    float inputs[2][mixed_tokens]; // Of the last tokens, the new one last
+    float *const recent = token.recent + place * mixed_tokens * channels;
+#pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+#pragma unroll
+        for (unsigned i = 0; i < mixed_tokens; ++i) {
+            mix[c][i] = token.mix[own_channels[c] * mixed_tokens + i];
+        }
+#pragma unroll
+        for (unsigned i = 0; i + 1 < mixed_tokens; ++i) {
+            const size_t before = mixed_tokens - 1 - i;
+            inputs[c][i] = has_memory && position >= before
+                               ? recent[(position - before) % mixed_tokens * channels + own_channels[c]]
+                               : 0;
+        }
+    }
+    const size_t first_input = text * token.distance;
+#pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+        inputs[c][mixed_tokens - 1] = token.queries_keys_values[first_input + own_channels[c]];
+    }
+    const float decay_input = token.decay[first_input + value_head];
+    const float step_input = token.step[first_input + value_head];
+    const float rate = token.rate[value_head];
+    const float rate_bias = token.rate_bias[value_head];
+
+    __shared__ float4 query[n / 4];
+    __shared__ float4 key[n / 4];
+    __shared__ float4 value[n / 4];
+    __shared__ float3 sums[4];                    // For the sizes of the query and the key, and their product
+    __shared__ float4 products[2][num_warps][32]; // The rows of each warp times the key, and times the query
+    float mixed[2];
+#pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+        float sum = 0;
+#pragma unroll
+        for (unsigned k = 0; k < mixed_tokens; ++k) {
+            sum += inputs[c][k] * mix[c][k];
+        }
+        mixed[c] = lofi::SiluMultiply{}(sum, 1.f);
+    }
+    const float decay = expf(-rate * log1pf(expf(decay_input + rate_bias)));
+    const float step = 1 / (1 + expf(-step_input));
+    if (has_keys) {
+        reinterpret_cast<float *>(query)[element] = mixed[0];
+        reinterpret_cast<float *>(key)[element] = mixed[1];
+        const float3 sum = {sum_of_lanes(mixed[0] * mixed[0]), sum_of_lanes(mixed[1] * mixed[1]),
+                            sum_of_lanes(mixed[0] * mixed[1])};
+        if (threadIdx.x % 32 == 0) {
+            sums[warp] = sum;
+        }
+    } else {
+        reinterpret_cast<float *>(value)[element] = mixed[0];
+    }
+    __syncthreads();
+
+    float4 with_key = {0, 0, 0, 0};
+    float4 with_query = {0, 0, 0, 0};
+#pragma unroll
+    for (unsigned row = 0; row < num_rows; row += 4) {
+        const float4 four_keys = key[(first_row + row) / 4];
+        const float4 four_queries = query[(first_row + row) / 4];
+        const auto add_row = [&](const float4 &x, const float k, const float q) {
+            add_scaled(with_key, x, k);
+            add_scaled(with_query, x, q);
+        };
+        add_row(matrix[row], four_keys.x, four_queries.x);
+        add_row(matrix[row + 1], four_keys.y, four_queries.y);
+        add_row(matrix[row + 2], four_keys.z, four_queries.z);
+        add_row(matrix[row + 3], four_keys.w, four_queries.w);
+    }
+    products[0][warp][threadIdx.x % 32] = with_key;
+    products[1][warp][threadIdx.x % 32] = with_query;
+    float3 sum = {0, 0, 0};
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const float3 part = sums[k];
+        sum.x += part.x;
+        sum.y += part.y;
+        sum.z += part.z;
+    }
+    constexpr float eps = 1e-6f;
+    const float query_scale = INVERSE_ROOT<n> / sqrtf(sum.x + eps);
+    const float key_scale = 1 / sqrtf(sum.y + eps);
+    const float query_times_key = sum.z * query_scale * key_scale;
+    __syncthreads();
+
+    with_key = {0, 0, 0, 0};
+    with_query = {0, 0, 0, 0};
+#pragma unroll
+    for (unsigned k = 0; k < num_warps; ++k) {
+        add(with_key, products[0][k][threadIdx.x % 32]);
+        add(with_query, products[1][k][threadIdx.x % 32]);
+    }
+    const float4 own_values = value[threadIdx.x % 32];
+    const float key_factor = -decay * key_scale;
+    const float4 change = {
+        step * (own_values.x + key_factor * with_key.x), step * (own_values.y + key_factor * with_key.y),
+        step * (own_values.z + key_factor * with_key.z), step * (own_values.w + key_factor * with_key.w)};
+    if (warp == 0) {
+        float4 result = {0, 0, 0, 0};
+        add_scaled(result, with_query, decay * query_scale);
+        add_scaled(result, change, query_times_key);
+        *reinterpret_cast<float4 *>(out + (text * token.value_heads + value_head) * n + first_column) = result;
+    }
+#pragma unroll
+    for (unsigned row = 0; row < num_rows; row += 4) {
+        const float4 four_keys = key[(first_row + row) / 4];
+        const auto update = [&](float4 &x, const float k) {
+            const float factor = k * key_scale;
+            x = {decay * x.x + factor * change.x, decay * x.y + factor * change.y, decay * x.z + factor * change.z,
+                 decay * x.w + factor * change.w};
+        };
+        update(matrix[row], four_keys.x);
+        update(matrix[row + 1], four_keys.y);
+        update(matrix[row + 2], four_keys.z);
+        update(matrix[row + 3], four_keys.w);
+    }
+
+    if (!has_place) {
+        return;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < num_rows; ++i) {
+        *reinterpret_cast<float4 *>(token.matrices + first_matrix + i * n) = matrix[i];
+    }
+    // Other blocks can still read the tokens before this one, but nobody needs the one that this replaces. That isn't
+    // true for several tokens, see store_recent().
+    float *const replaced = recent + position % mixed_tokens * channels;
+    if (!has_keys || value_head % shared_by == 0) {
+#pragma unroll
+        for (unsigned c = 0; c < (has_keys ? 2 : 1); ++c) {
+            replaced[own_channels[c]] = inputs[c][mixed_tokens - 1];
+        }
+    }
+}
+
+/**
+ * @brief The shared memory of a block, see linear_attention_of_parts()
+ */
+template <typename In>
+struct LinearBuffers {
+    static constexpr unsigned size = TensorCore::size; // Of a group of tokens
+    static constexpr unsigned n = lofi::LINEAR_HEAD_SIZE;
+    static constexpr unsigned columns = lofi::LINEAR_PART_COLUMNS;
+    static constexpr unsigned padding = 8; // So that the rows don't all start in the same bank
+
+    lofi::TileBuffer<In, n, columns, padding> matrix;        // Before the group
+    lofi::TileBuffer<In, size, n, padding> rows[2];          // The queries and keys
+    lofi::TileBuffer<float, size, columns> values;           // Later what the changes are without the tokens before
+    lofi::TileBuffer<In, size, columns, padding> changes[2]; // For the results, and for the matrix
+    lofi::TileBuffer<In, size, size> query_factors;          // For the changes, see below
+    float key_factors[size][size];
+    float products[n / size][size][size]; // Keys with keys, and with queries, from each warp
+    float squares[2][size][n / size];     // Of queries and keys, from each warp
+    float decays[size];
+    float steps[size];
+    float scales[size]; // For the changes of the matrix
+};
+
+/**
+ * @brief The same for parts of texts, which have several new tokens
+ *
+ * Each block has some columns of the matrix of one head and one text, because no column depends on the others. It
+ * changes them for a group of tokens at once. All tokens of the group first multiply the matrix from before the group,
+ * M. What the earlier tokens j of the group add to it is only products of numbers with their changes:
+ *
+ *     key[i] @ (matrix before token i) = d(0, i) * key[i] @ M + sum of d(j + 1, i) * (key[i] @ key[j]^T) * change[j]
+ *
+ * d(j, i) is the product of the decays of the tokens from j to i, without i. The queries are the same, but they also
+ * see the change of their own token. The sizes of keys and queries are only in these numbers, too.
+ *
+ * All products of matrices are with In. The sums of the tensor cores stay float, and one of them is the matrix.
+ */
+template <typename In>
+__device__ void linear_attention_of_parts(float *out, const lofi::NewLinearTokens<float> &token, IndexError *error) {
+    using Core = std::conditional_t<std::is_same_v<In, bf16>, TensorCore, FloatCore>;
+    using Buffers = LinearBuffers<In>;
+    constexpr unsigned n = Buffers::n;
+    constexpr unsigned size = Buffers::size;
+    constexpr unsigned columns = Buffers::columns;
+    constexpr unsigned mixed_tokens = lofi::MIXED_TOKENS;
+    constexpr unsigned num_warps = THREADS_PER_BLOCK / 32;
+    constexpr unsigned num_tiles = columns / size; // Each warp has 16 rows of the matrix
+    static_assert(num_warps == n / size && num_warps == 2 * num_tiles && THREADS_PER_BLOCK == size * size);
+
+    const size_t first_column = blockIdx.x % (n / columns) * columns;
+    const size_t head = blockIdx.x / (n / columns);
+    const size_t value_head = head % token.value_heads;
+    const size_t part = head / token.value_heads;
+    const size_t key_head = value_head / (token.value_heads / token.key_heads);
+    const size_t first_token = token.parts[part];
+    const unsigned num_tokens = token.parts[part + 1] - first_token;
+    const auto distance = static_cast<unsigned>(token.distance);
+    const size_t position = token.position[first_token];
+    const size_t place = token.place[first_token];
+    const bool has_place = place < token.num_places;
+    if (!has_place) {
+        with_selected(place, token.num_places, 0, error, [](ssize_t) {});
+    }
+    const bool has_memory = has_place && position > 0;
+    const unsigned thread = threadIdx.x;
+    const unsigned warp = thread / 32;
+    const size_t channels = (2 * token.key_heads + token.value_heads) * n;
+
+    // Each thread prepares one element of the queries or keys of all tokens, and one of the values of four tokens
+    constexpr unsigned some = size * columns / THREADS_PER_BLOCK;
+    const bool has_keys = thread >= n;
+    const unsigned first_value = thread / columns * some;
+    const std::array<size_t, 2> own_channels = {(key_head + (has_keys ? token.key_heads : 0)) * n + thread % n,
+                                                (2 * token.key_heads + value_head) * n + first_column +
+                                                    thread % columns};
+    // Also of the tokens before the first one that this thread needs. If they are before this part, they are replaced
+    // below. After its end, it is the last token again.
+    const auto load_inputs = [&]<unsigned Count>(float(&inputs)[Count], const unsigned c, const unsigned first) {
+        const float *const from = token.queries_keys_values + first_token * token.distance + own_channels[c];
+#pragma unroll
+        for (unsigned i = 0; i < Count; ++i) {
+            const unsigned row = min(first + i - (mixed_tokens - 1), num_tokens - 1);
+            inputs[i] = from[size_t{row} * distance];
+        }
+    };
+    struct Loaded {
+        float rows[size + mixed_tokens - 1];
+        float values[some + mixed_tokens - 1];
+        float decay;
+        float step;
+    };
+    const auto load = [&](const unsigned first) {
+        Loaded loaded;
+        load_inputs(loaded.rows, 0, first);
+        load_inputs(loaded.values, 1, first + first_value);
+        const size_t number = (first_token + min(first + thread % size, num_tokens - 1)) * distance + value_head;
+        loaded.decay = token.decay[number];
+        loaded.step = token.step[number];
+        return loaded;
+    };
+
+    // Start all loads before the first use
+    Core matrix[num_tiles];
+    float *const own_matrix =
+        token.matrices + (place * token.value_heads + value_head) * n * n + warp * size * n + first_column;
+    // Calls func(sums, row, column) for each two neighbors that this thread has
+    const auto for_each_two = [](Core &core, const unsigned tile, const auto func) {
+        const unsigned lane = threadIdx.x % 32;
+#pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; i += 2) {
+                func(core.sums[half] + i, lane / 4 + i / 2 * 8, tile * size + lane % 4 * 2 + half * 8);
+            }
+        }
+    };
+    const auto for_matrix = [&](const auto func) {
+#pragma unroll
+        for (unsigned tile = 0; tile < num_tiles; ++tile) {
+            for_each_two(matrix[tile], tile, func);
+        }
+    };
+    if (has_memory) {
+        for_matrix([&](float *const sums, const unsigned row, const unsigned column) {
+            const float2 two = *reinterpret_cast<const float2 *>(own_matrix + row * n + column);
+            sums[0] = two.x;
+            sums[1] = two.y;
+        });
+    }
+    float mix[2][mixed_tokens];
+#pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+#pragma unroll
+        for (unsigned i = 0; i < mixed_tokens; ++i) {
+            mix[c][i] = token.mix[own_channels[c] * mixed_tokens + i];
+        }
+    }
+    const float rate = token.rate[value_head];
+    const float rate_bias = token.rate_bias[value_head];
+    Loaded next = load(0);
+    const float *const recent = token.recent + place * mixed_tokens * channels;
+#pragma unroll
+    for (unsigned i = 0; i + 1 < mixed_tokens; ++i) { // The tokens before this part
+        const unsigned before = mixed_tokens - 1 - i;
+        const bool exists = has_memory && position >= before;
+        const float *const row = recent + (position - before) % mixed_tokens * channels;
+        next.rows[i] = exists ? row[own_channels[0]] : 0;
+        if (first_value == 0) {
+            next.values[i] = exists ? row[own_channels[1]] : 0;
+        }
+    }
+
+    extern __shared__ std::byte memory[];
+    static_assert(sizeof(Buffers) <= lofi::LINEAR_SHARED_BYTES);
+    Buffers &buffers = *reinterpret_cast<Buffers *>(memory);
+    const auto store_two = [](In *const to, const float *const two) {
+        if constexpr (std::is_same_v<In, bf16>) {
+            *reinterpret_cast<__nv_bfloat162 *>(to) = __floats2bfloat162_rn(two[0], two[1]);
+        } else {
+            *reinterpret_cast<float2 *>(to) = {two[0], two[1]};
+        }
+    };
+    const auto store_matrix = [&] {
+        for_matrix([&](const float *const sums, const unsigned row, const unsigned column) {
+            store_two(&buffers.matrix[warp * size + row, column], sums);
+        });
+    };
+    const auto decay_of = [&](const unsigned from, const unsigned to) { // The product of all decays from <= i < to
+        float product = 1;
+#pragma unroll
+        for (unsigned i = 0; i < size; ++i) {
+            product *= i >= from && i < to ? buffers.decays[i] : 1;
+        }
+        return product;
+    };
+    const auto scale_of = [&](const bool is_key, const unsigned i) { // Key or query times this has the right size
+        float sum = 1e-6f;
+#pragma unroll
+        for (unsigned k = 0; k < num_warps; ++k) {
+            sum += buffers.squares[is_key][i][k];
+        }
+        const float size_of_rows = is_key ? 1 : INVERSE_ROOT<n>;
+        return size_of_rows * rsqrtf(sum);
+    };
+
+    store_matrix();
+    for (unsigned first = 0; first < num_tokens; first += size) {
+        const Loaded loaded = next;
+        next = load(first + size); // They are on their way meanwhile
+        const auto mixed = [&](const float *const inputs, const unsigned c) {
+            float sum = 0;
+#pragma unroll
+            for (unsigned k = 0; k < mixed_tokens; ++k) {
+                sum += inputs[k] * mix[c][k];
+            }
+            return lofi::SiluMultiply{}(sum, 1.f);
+        };
+        // A token that doesn't exist changes nothing
+#pragma unroll
+        for (unsigned i = 0; i < size; ++i) {
+            buffers.rows[has_keys][i, thread % n] =
+                static_cast<In>(first + i < num_tokens ? mixed(loaded.rows + i, 0) : 0.f);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < some; ++i) {
+            buffers.values[first_value + i, thread % columns] = mixed(loaded.values + i, 1);
+        }
+        if (thread < size) {
+            const bool exists = first + thread < num_tokens;
+            buffers.decays[thread] = exists ? expf(-rate * log1pf(expf(loaded.decay + rate_bias))) : 1;
+            buffers.steps[thread] = exists ? 1 / (1 + expf(-loaded.step)) : 0;
+        }
+        __syncthreads();
+
+        // Each warp has 16 elements of all queries and keys for the products of these, which are the same for each
+        // column. Half of the warps multiply the keys with the matrix, and the others the queries.
+        const auto load_rows = [&](const bool is_key, const unsigned tile) {
+            return Core::template load_a<false>(&buffers.rows[is_key][0, tile * size], buffers.rows[is_key].stride);
+        };
+        const auto load_columns = [&](const bool is_key) {
+            return Core::template load_b<true>(&buffers.rows[is_key][0, warp * size], buffers.rows[is_key].stride);
+        };
+        {
+            const auto keys = load_rows(true, warp);
+            const auto key_columns = load_columns(true);
+            const auto query_columns = load_columns(false);
+            Core with_keys;
+            Core with_queries;
+            Core of_queries;
+            with_keys.add_product(keys, key_columns);
+            with_queries.add_product(keys, query_columns);
+            of_queries.add_product(load_rows(false, warp), query_columns);
+            TensorCore::for_each([&](const unsigned half, const unsigned i, const unsigned row, const unsigned column) {
+                buffers.products[warp][row][column] =
+                    row > column ? with_keys.sums[half][i] : with_queries.sums[half][i];
+                if (row == column) {
+                    buffers.squares[1][row][warp] = with_keys.sums[half][i];
+                    buffers.squares[0][row][warp] = of_queries.sums[half][i];
+                }
+            });
+        }
+        const bool multiplies_keys = warp < num_tiles;
+        const unsigned own_tile = warp % num_tiles;
+        Core product;
+#pragma unroll
+        for (unsigned k = 0; k < n / size; ++k) {
+            product.add_product(
+                load_rows(multiplies_keys, k),
+                Core::template load_b<false>(&buffers.matrix[k * size, own_tile * size], buffers.matrix.stride));
+        }
+        __syncthreads();
+
+        // The factors of the changes: below the diagonal for the key of token i and the change of an earlier token j,
+        // and in the other half for the query of token j and the change of i
+        {
+            const unsigned i = thread / size;
+            const unsigned j = thread % size;
+            const bool is_key = i > j;
+            float sum = 0;
+#pragma unroll
+            for (unsigned k = 0; k < num_warps; ++k) {
+                sum += buffers.products[k][i][j];
+            }
+            const float scale = scale_of(true, i);
+            sum *= scale * scale_of(is_key, j);
+            if (is_key) {
+                buffers.key_factors[i][j] = -buffers.steps[i] * decay_of(j + 1, i + 1) * sum;
+            } else {
+                buffers.query_factors[j, i] = static_cast<In>(decay_of(i + 1, j + 1) * sum);
+                buffers.query_factors[i, j] = static_cast<In>(i == j ? decay_of(i + 1, j + 1) * sum : 0.f);
+            }
+            if (i == j) {
+                buffers.scales[i] = scale * decay_of(i + 1, size);
+            }
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 2; ++k) { // Each thread has numbers of two rows
+            const unsigned row = thread % 32 / 4 + k * 8;
+            const float step = buffers.steps[row];
+            const float factor = (multiplies_keys ? -step : 1) * decay_of(0, row + 1) * scale_of(multiplies_keys, row);
+#pragma unroll
+            for (unsigned half = 0; half < 2; ++half) {
+#pragma unroll
+                for (unsigned i = 0; i < 2; ++i) {
+                    float &sum = product.sums[half][k * 2 + i];
+                    sum *= factor;
+                    if (multiplies_keys) {
+                        float &value = buffers.values[row, own_tile * size + thread % 4 * 2 + half * 8 + i];
+                        value = sum + step * value;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (thread < columns) {
+            float changes[size];
+#pragma unroll
+            for (unsigned i = 0; i < size; ++i) {
+                changes[i] = buffers.values[i, thread];
+#pragma unroll
+                for (unsigned j = 0; j < i; ++j) {
+                    changes[i] += buffers.key_factors[i][j] * changes[j];
+                }
+            }
+#pragma unroll
+            for (unsigned i = 0; i < size; ++i) {
+                buffers.changes[0][i, thread] = static_cast<In>(changes[i]);
+                buffers.changes[1][i, thread] = static_cast<In>(changes[i] * buffers.scales[i]);
+            }
+        }
+        const float decay = decay_of(0, size);
+        for_matrix([&](float *const sums, unsigned, unsigned) {
+            sums[0] *= decay;
+            sums[1] *= decay;
+        });
+        __syncthreads();
+
+        const auto load_changes = [&](const bool is_matrix, const unsigned tile) {
+            return Core::template load_b<false>(&buffers.changes[is_matrix][0, tile * size],
+                                                buffers.changes[is_matrix].stride);
+        };
+        if (!multiplies_keys) {
+            product.add_product(Core::template load_a<false>(&buffers.query_factors[0, 0], size),
+                                load_changes(false, own_tile));
+            for_each_two(product, own_tile, [&](const float *const sums, const unsigned row, const unsigned column) {
+                if (first + row < num_tokens) {
+                    *reinterpret_cast<float2 *>(out +
+                                                ((first_token + first + row) * token.value_heads + value_head) * n +
+                                                first_column + column) = {sums[0], sums[1]};
+                }
+            });
+        }
+        const auto keys = Core::template load_a<true>(&buffers.rows[1][0, warp * size], buffers.rows[1].stride);
+#pragma unroll
+        for (unsigned tile = 0; tile < num_tiles; ++tile) {
+            matrix[tile].add_product(keys, load_changes(true, tile));
+        }
+        store_matrix();
+        __syncthreads(); // The next group replaces the keys
+    }
+
+    if (has_place) {
+        for_matrix([&](const float *const sums, const unsigned row, const unsigned column) {
+            *reinterpret_cast<float2 *>(own_matrix + row * n + column) = {sums[0], sums[1]};
+        });
+    }
+}
+
+/**
+ * @brief Remember the last tokens of each part, after linear_attention() has used the ones before them
+ */
+__device__ void store_recent(const lofi::NewLinearTokens<float> &token, const size_t num_parts) {
+    constexpr unsigned mixed_tokens = lofi::MIXED_TOKENS;
+    const size_t channels = (2 * token.key_heads + token.value_heads) * lofi::LINEAR_HEAD_SIZE;
+    const size_t i = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const size_t channel = i % channels;
+    const size_t before = i / channels % mixed_tokens; // The end
+    const size_t part = i / channels / mixed_tokens;
+    if (part >= num_parts || token.parts[part] + before >= token.parts[part + 1]) {
+        return;
+    }
+    const size_t from = token.parts[part + 1] - 1 - before;
+    if (token.place[from] < token.num_places) {
+        const size_t row = token.place[from] * mixed_tokens + token.position[from] % mixed_tokens;
+        token.recent[row * channels + channel] = token.queries_keys_values[from * token.distance + channel];
     }
 }
 
@@ -1392,6 +2045,11 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
 #define SILU_MULTIPLY_KERNEL(NAME, T, TO)                                                                              \
     __global__ void NAME##_##T(TensorView<TO> out, TensorView<const T> x, TensorView<const T> y,                       \
                                lofi::SiluMultiply func) {                                                              \
+        elementwise(func, out, x, y);                                                                                  \
+    }
+#define SIGMOID_MULTIPLY_KERNEL(NAME, T, TO)                                                                           \
+    __global__ void NAME##_##T(TensorView<TO> out, TensorView<const T> x, TensorView<const TO> y,                      \
+                               lofi::SigmoidMultiply func) {                                                           \
         elementwise(func, out, x, y);                                                                                  \
     }
 #define RMS_NORMALIZE_KERNEL(NAME, T, TO)                                                                              \
@@ -1495,6 +2153,8 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
     ROW_KERNEL_3(log_softmax_gradient, T, lofi::LogSoftmaxGradient)                                                    \
     SILU_MULTIPLY_KERNEL(silu_multiply, T, T)                                                                          \
     SILU_MULTIPLY_KERNEL(silu_multiply_to_bf16, T, bf16)                                                               \
+    SIGMOID_MULTIPLY_KERNEL(sigmoid_multiply, T, T)                                                                    \
+    SIGMOID_MULTIPLY_KERNEL(sigmoid_multiply_to_bf16, T, bf16)                                                         \
     RMS_NORMALIZE_KERNEL(rms_normalize, T, T)                                                                          \
     RMS_NORMALIZE_KERNEL(rms_normalize_to_bf16, T, bf16)                                                               \
     RMS_NORMALIZE_AND_ROTATE_KERNEL(rms_normalize_and_rotate, T, T)                                                    \
@@ -1509,17 +2169,18 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
     __global__ void NAME##_float(TO *out, const float *x, const float *weight, size_t n, float eps) {                  \
         normalize_row(out + blockIdx.x * n, x + blockIdx.x * n, weight, n, eps, [] {});                                \
     }
-#define ATTENTION_KERNELS(OF, IN)                                                                                      \
-    __global__ void attention_parts##OF##_float(                                                                       \
-        IN *out, AttentionPart<float> *parts, lofi::NewTokens<float, IN> token, size_t num_parts, IndexError *error) { \
-        attention_parts(out, parts, token, num_parts, error);                                                          \
+#define ATTENTION_KERNELS(OF, IN, N)                                                                                   \
+    __global__ void attention_parts##OF##_float(IN *out, AttentionPart<float, N> *parts,                               \
+                                                lofi::NewTokens<float, IN> token, size_t num_parts,                    \
+                                                IndexError *error) {                                                   \
+        attention_parts<N>(out, parts, token, num_parts, error);                                                       \
     }                                                                                                                  \
     __global__ void store_in_cache##OF##_float(lofi::NewTokens<float, IN> token, size_t first_token,                   \
                                                size_t num_tokens, IndexError *error) {                                 \
-        store_in_cache(token, first_token, num_tokens, error);                                                         \
+        store_in_cache<N>(token, first_token, num_tokens, error);                                                      \
     }                                                                                                                  \
     __global__ void attention_of_group##OF##_float(IN *out, lofi::NewTokens<float, IN> token, size_t num_groups) {     \
-        attention_of_group(out, token, num_groups);                                                                    \
+        attention_of_group<N>(out, token, num_groups);                                                                 \
     }
 
 extern "C" {
@@ -1535,6 +2196,21 @@ __global__ void normalize_and_multiply_float(lofi::MatrixTimesVector<float, bf16
 }
 GATED_MULTIPLY_KERNEL(normalize_and_gated_multiply, float, float, lofi::RowToNormalize)
 GATED_MULTIPLY_KERNEL(normalize_and_gated_multiply_to_bf16, float, bf16, lofi::RowToNormalize)
-ATTENTION_KERNELS(, float)
-ATTENTION_KERNELS(_of_bf16, bf16)
+#define LINEAR_PARTS_KERNEL(NAME, IN)                                                                                  \
+    __global__ void NAME##_float(float *out, lofi::NewLinearTokens<float> token, IndexError *error) {                  \
+        linear_attention_of_parts<IN>(out, token, error);                                                              \
+    }
+LINEAR_PARTS_KERNEL(linear_attention_of_parts, float)
+LINEAR_PARTS_KERNEL(linear_attention_of_parts_of_bf16, bf16)
+
+__global__ void linear_attention_float(float *out, lofi::NewLinearTokens<float> token, IndexError *error) {
+    linear_attention(out, token, error);
+}
+__global__ void store_recent_float(lofi::NewLinearTokens<float> token, size_t num_parts) {
+    store_recent(token, num_parts);
+}
+ATTENTION_KERNELS(, float, 128)
+ATTENTION_KERNELS(_of_bf16, bf16, 128)
+ATTENTION_KERNELS(_256, float, 256)
+ATTENTION_KERNELS(_256_of_bf16, bf16, 256)
 }

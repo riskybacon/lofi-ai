@@ -138,7 +138,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 80> kernel_operations = {"multiply_few_rows",
+inline constexpr std::array<std::string_view, 92> kernel_operations = {"multiply_few_rows",
                                                                        "normalize_and_multiply_few_rows",
                                                                        "gated_multiply_few_rows_to_bf16",
                                                                        "normalize_and_gated_multiply_few_rows_to_bf16",
@@ -182,6 +182,8 @@ inline constexpr std::array<std::string_view, 80> kernel_operations = {"multiply
                                                                        "adam_step",
                                                                        "silu_multiply",
                                                                        "silu_multiply_to_bf16",
+                                                                       "sigmoid_multiply",
+                                                                       "sigmoid_multiply_to_bf16",
                                                                        "rms_normalize_to_bf16",
                                                                        "rms_normalize_and_rotate",
                                                                        "rms_normalize_and_rotate_to_bf16",
@@ -194,10 +196,20 @@ inline constexpr std::array<std::string_view, 80> kernel_operations = {"multiply
                                                                        "normalize_and_gated_multiply_to_bf16",
                                                                        "attention_parts",
                                                                        "attention_parts_of_bf16",
+                                                                       "attention_parts_256",
+                                                                       "attention_parts_256_of_bf16",
                                                                        "store_in_cache",
                                                                        "store_in_cache_of_bf16",
+                                                                       "store_in_cache_256",
+                                                                       "store_in_cache_256_of_bf16",
                                                                        "attention_of_group",
                                                                        "attention_of_group_of_bf16",
+                                                                       "attention_of_group_256",
+                                                                       "attention_of_group_256_of_bf16",
+                                                                       "linear_attention",
+                                                                       "linear_attention_of_parts",
+                                                                       "linear_attention_of_parts_of_bf16",
+                                                                       "store_recent",
                                                                        "gated_matmul_to_bf16",
                                                                        "large_gated_matmul_to_bf16",
                                                                        "matmul_add_gelu_to_bf16",
@@ -229,7 +241,7 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 19> float_kernel_operations = {
+inline constexpr std::array<std::string_view, 29> float_kernel_operations = {
     "multiply_few_rows",
     "normalize_and_multiply_few_rows",
     "gated_multiply_few_rows_to_bf16",
@@ -241,10 +253,20 @@ inline constexpr std::array<std::string_view, 19> float_kernel_operations = {
     "normalize_and_gated_multiply_to_bf16",
     "attention_parts",
     "attention_parts_of_bf16",
+    "attention_parts_256",
+    "attention_parts_256_of_bf16",
     "store_in_cache",
     "store_in_cache_of_bf16",
+    "store_in_cache_256",
+    "store_in_cache_256_of_bf16",
     "attention_of_group",
     "attention_of_group_of_bf16",
+    "attention_of_group_256",
+    "attention_of_group_256_of_bf16",
+    "linear_attention",
+    "linear_attention_of_parts",
+    "linear_attention_of_parts_of_bf16",
+    "store_recent",
     "gated_matmul_to_bf16",
     "large_gated_matmul_to_bf16",
     "matmul_add_gelu_to_bf16",
@@ -439,15 +461,16 @@ std::tuple<lofi::TensorView<T>...> kernel_views(const Elements<T, Device::CUDA> 
 /**
  * @brief out = func(x...) for each element. func has to be one of the formulas in lofi/shared/functions.hpp.
  */
-template <typename Func, typename To, typename T, std::same_as<Elements<T, Device::CUDA>>... More>
+template <typename Func, typename To, typename T, typename... More>
+    requires((std::same_as<More, T> || std::same_as<More, To>) && ...)
 void compute_elements(const Func func, const Elements<To, Device::CUDA> &out, const Elements<T, Device::CUDA> &x,
-                      const More &...more) {
+                      const Elements<More, Device::CUDA> &...more) {
     if (out.layout.size() == 0) {
         return;
     }
     std::apply([&](const auto &...views) { launch(find_kernel<T, To>(Func::name), out.layout.size(), views..., func); },
                kernel_views(out, Elements<const T, Device::CUDA>{x.data, x.layout},
-                            Elements<const T, Device::CUDA>{more.data, more.layout}...));
+                            Elements<const More, Device::CUDA>{more.data, more.layout}...));
 }
 
 template <typename Func, typename T, std::same_as<Elements<T, Device::CUDA>>... In>
@@ -1500,7 +1523,10 @@ inline bool prefers_gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &
     // that are multiples of 64, like in most models, this took 0.82 to 0.89 of the time of cuBLAS on average.
     const bool whole_reads = weights.layout.strides(1) * sizeof(std::bfloat16_t) % 32 == 0;
     const bool large = weights.layout.size() >= 3'000'000;
-    return matmul_choice() != "cublas" && (!large || rows > (whole_reads ? 32 : 300));
+    // For the 178 million numbers of Qwen3.8-27B, cuBLAS took 0.91 of the time for 128 and 256 rows, but not for 512.
+    // For the 101 million of Qwen3.5-9B, this was faster for all of them.
+    const bool huge = weights.layout.size() >= 150'000'000;
+    return matmul_choice() != "cublas" && (!large || rows > (huge ? 384 : whole_reads ? 32 : 300));
 #else
     return rows >= 48 && prefers_tiled_products();
 #endif
@@ -1615,13 +1641,16 @@ inline bool matmul_add_gelu(const Elements<std::bfloat16_t, Device::CUDA> &out,
  * @param num_single How many of them, at the start, are each the only one of their text
  * @param num_groups The others are in this many groups of up to ATTENTION_GROUP neighbors
  */
-template <typename In>
+template <size_t N, typename In>
 void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTokens<float, In> &tokens,
                        const size_t num_tokens, const size_t num_single, const size_t num_groups) {
+    static_assert(N == 128 || N == 256);
     constexpr bool is_bf16 = std::same_as<In, std::bfloat16_t>;
     constexpr unsigned threads = lofi::THREADS_PER_BLOCK;
-    constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
     if (num_single > 0) {
+        constexpr size_t kernel =
+            find_kernel<float>(N == 128 ? (is_bf16 ? "attention_parts_of_bf16" : "attention_parts")
+                                        : (is_bf16 ? "attention_parts_256_of_bf16" : "attention_parts_256"));
         const size_t queries = num_single * tokens.heads;
         const size_t pairs = queries / lofi::ATTENTION_QUERIES;
         // One block for each core. Two of them read faster, but there are also more parts to add up. With 1,000 tokens
@@ -1630,19 +1659,65 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
                                      ? 1
                                      : std::clamp<size_t>(num_cores() / pairs, 1, lofi::MAX_ATTENTION_PARTS);
         const auto parts =
-            Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(num_parts > 1 ? queries * num_parts : 0);
-        launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), pairs * num_parts,
-                      threads, aligned_pointer(out), parts.get(), tokens, num_parts, index_error());
+            Memory<Device::CUDA>::allocate<lofi::AttentionPart<float, N>>(num_parts > 1 ? queries * num_parts : 0);
+        launch_blocks(kernel, pairs * num_parts, threads, aligned_pointer(out), parts.get(), tokens, num_parts,
+                      index_error());
     }
     if (num_groups > 0) {
+        constexpr size_t store =
+            find_kernel<float>(N == 128 ? (is_bf16 ? "store_in_cache_of_bf16" : "store_in_cache")
+                                        : (is_bf16 ? "store_in_cache_256_of_bf16" : "store_in_cache_256"));
+        constexpr size_t attend =
+            find_kernel<float>(N == 128 ? (is_bf16 ? "attention_of_group_of_bf16" : "attention_of_group")
+                                        : (is_bf16 ? "attention_of_group_256_of_bf16" : "attention_of_group_256"));
         // Tokens also need the keys of their neighbors, so all of them have to be in the cache first
         const size_t num_others = num_tokens - num_single;
-        launch(find_kernel<float>(is_bf16 ? "store_in_cache_of_bf16" : "store_in_cache"),
-               num_others * tokens.key_value_heads * n * sizeof(In) / 16, tokens, num_single, num_others,
-               index_error());
-        launch_blocks(find_kernel<float>(is_bf16 ? "attention_of_group_of_bf16" : "attention_of_group"),
-                      num_groups * tokens.heads / lofi::ATTENTION_QUERIES, lofi::ATTENTION_GROUP_THREADS,
-                      aligned_pointer(out), tokens, num_groups);
+        const size_t row_threads = std::min<size_t>(N * sizeof(In) / 16, 32);
+        launch(store, num_others * tokens.key_value_heads * row_threads, tokens, num_single, num_others, index_error());
+        if constexpr (N > 128) {
+            [[maybe_unused]] static const bool is_allowed = [] {
+                check_cuda(cudaFuncSetAttribute(static_cast<const void *>(get_kernel(attend)),
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(lofi::ATTENTION_SHARED_BYTES)));
+                return true;
+            }();
+        }
+        launch_kernel(get_kernel(attend), num_groups * tokens.heads / lofi::ATTENTION_QUERIES,
+                      lofi::ATTENTION_GROUP_THREADS, N > 128 ? lofi::ATTENTION_SHARED_BYTES : 0, aligned_pointer(out),
+                      tokens, num_groups);
+    }
+}
+
+/**
+ * @brief Linear attention for new tokens, see linear_attention() in lofi/fused.hpp
+ *
+ * Like attend_with_cache(), this can be in a CudaGraph if each token belongs to another text.
+ *
+ * @param num_single How many tokens are each the only new one of their text
+ * @param num_parts The others are in this many parts of texts
+ * @tparam InProducts The type of the products of matrices for these parts
+ */
+template <typename InProducts>
+void linear_attention(const Elements<float, Device::CUDA> &out, const lofi::NewLinearTokens<float> &tokens,
+                      const size_t num_single, const size_t num_parts) {
+    if (num_single > 0) {
+        launch_blocks(find_kernel<float>("linear_attention"), num_single * tokens.value_heads, lofi::THREADS_PER_BLOCK,
+                      aligned_pointer(out), tokens, index_error());
+    }
+    if (num_parts > 0) {
+        static constexpr size_t kernel = find_kernel<float>(
+            std::is_same_v<InProducts, float> ? "linear_attention_of_parts" : "linear_attention_of_parts_of_bf16");
+        [[maybe_unused]] static const bool is_allowed = [] {
+            check_cuda(cudaFuncSetAttribute(static_cast<const void *>(get_kernel(kernel)),
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(lofi::LINEAR_SHARED_BYTES)));
+            return true;
+        }();
+        launch_kernel(get_kernel(kernel),
+                      num_parts * tokens.value_heads * (lofi::LINEAR_HEAD_SIZE / lofi::LINEAR_PART_COLUMNS),
+                      lofi::THREADS_PER_BLOCK, lofi::LINEAR_SHARED_BYTES, aligned_pointer(out), tokens, index_error());
+        const size_t channels = (2 * tokens.key_heads + tokens.value_heads) * lofi::LINEAR_HEAD_SIZE;
+        launch(find_kernel<float>("store_recent"), num_parts * lofi::MIXED_TOKENS * channels, tokens, num_parts);
     }
 }
 

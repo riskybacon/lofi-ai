@@ -40,6 +40,7 @@ class QwenTokenizer {
     std::array<size_t, 256> bytes_{};                            //< The token of each byte
     std::unordered_map<uint64_t, Merge> merges_;                 //< By the two tokens
     std::vector<std::pair<std::string, size_t>> special_tokens_; //< Like <|endoftext|>, which aren't divided
+    bool joins_marks_ = false;                                   //< See next_piece()
 
     static uint64_t pair_key(const size_t x, const size_t y) { return uint64_t{x} << 32 | y; }
 
@@ -68,8 +69,10 @@ class QwenTokenizer {
      *     \s*[\r\n]+                       Spaces that end with a line break
      *     \s+(?!\S)                        Spaces, but the last one belongs to the next word
      *     \s+
+     *
+     * Since Qwen3.5, marks like accents (\p{M}) count as letters.
      */
-    static size_t next_piece(const std::u32string_view text) {
+    size_t next_piece(const std::u32string_view text) const {
         using namespace unicode;
         const auto count = [text](size_t begin, const auto &func) {
             const size_t first = begin;
@@ -78,8 +81,11 @@ class QwenTokenizer {
             }
             return begin - first;
         };
+        const auto is_letter = [this](const char32_t c) {
+            return unicode::is_letter(c) || (joins_marks_ && is_mark(c));
+        };
         const auto is_line_break = [](const char32_t c) { return c == '\r' || c == '\n'; };
-        const auto is_other = [](const char32_t c) { return !is_space(c) && !is_letter(c) && !is_number(c); };
+        const auto is_other = [&](const char32_t c) { return !is_space(c) && !is_letter(c) && !is_number(c); };
 
         if (text[0] == '\'') {
             for (const std::u32string_view end : {U"s", U"t", U"re", U"ve", U"m", U"ll", U"d"}) {
@@ -191,6 +197,9 @@ class QwenTokenizer {
         if (json["model"]["type"].string() != "BPE" || json["normalizer"]["type"].string() != "NFC") {
             fail("this kind of tokenizer isn't supported");
         }
+
+        const std::string &pattern = json["pre_tokenizer"]["pretokenizers"].array().at(0)["pattern"]["Regex"].string();
+        joins_marks_ = pattern.contains("[\\p{L}\\p{M}]+");
 
         const auto characters = characters_of_bytes();
         const auto to_bytes = [&](const std::string_view text) {

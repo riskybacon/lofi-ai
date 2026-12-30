@@ -192,17 +192,17 @@ struct FewRows {
  *
  * These are compiled into the kernels, because loops with a fixed size are faster. They fit all sizes of Qwen3.
  */
-inline constexpr size_t ATTENTION_HEAD_SIZE = 128;
 inline constexpr size_t ATTENTION_QUERIES = 2;           //< That a block computes for the same keys
 inline constexpr size_t ATTENTION_GROUP = 16;            //< How many neighboring tokens of a prompt a block can compute
 inline constexpr unsigned ATTENTION_GROUP_THREADS = 128; //< In such a block
+inline constexpr size_t ATTENTION_SHARED_BYTES = 100'000; //< That it needs for heads with 256 elements
 
 /**
  * @brief The queries, keys and values of new tokens, and the cache with those of the tokens before
  *
- * Every pointer to numbers in T or In is the start of rows with ATTENTION_HEAD_SIZE elements that start at multiples of
- * 16 bytes. There is one for each head, first all of the first token. Only between the heads of two new tokens, there
- * can be other numbers, because one product can compute the queries, keys and values.
+ * Every pointer to numbers in T or In is the start of rows with 128 or 256 elements, one for each head, that start at
+ * multiples of 16 bytes. There is one for each head, first all of the first token. Only between the heads of two new
+ * tokens, there can be other numbers, because one product can compute the queries, keys and values.
  */
 template <typename T, typename In>
 struct NewTokens {
@@ -228,6 +228,38 @@ struct NewTokens {
 };
 
 /**
+ * @brief The heads of linear attention, and how many tokens it mixes, see linear_attention() in kernels.cu
+ *
+ * These fit all sizes of Qwen3.5 and later.
+ */
+inline constexpr size_t LINEAR_HEAD_SIZE = 128;
+inline constexpr size_t LINEAR_PART_COLUMNS = 64;     //< Of a matrix, for each block with parts of texts
+inline constexpr size_t LINEAR_SHARED_BYTES = 80'000; //< At most, for each of these blocks
+inline constexpr size_t MIXED_TOKENS = 4;
+
+/**
+ * @brief The inputs of linear attention for new tokens, and what it knows about the texts so far
+ */
+template <typename T>
+struct NewLinearTokens {
+    const T *queries_keys_values; //< The rows of all heads of a token, first the queries
+    const T *decay;               //< One number for each head with values
+    const T *step;                //< The same
+    size_t distance;              //< From one token to the next, for all of them
+    const T *mix;                 //< MIXED_TOKENS numbers for each channel
+    const T *rate;
+    const T *rate_bias;
+    const size_t *position; //< Of each token in its text
+    const size_t *place;    //< Of its text in the memory
+    const size_t *parts;    //< The first token of each part of a text, and the end of the last one
+    T *matrices;            //< A matrix for each head with values, and then the next place. Starts at 16 bytes.
+    T *recent;              //< MIXED_TOKENS rows for each place, see LinearMemory
+    size_t num_places;
+    size_t key_heads;
+    size_t value_heads;
+};
+
+/**
  * @brief How many results of a kernel can consist of parts from several blocks, see is_last_part()
  */
 inline constexpr size_t MAX_SHARED_RESULTS = 4096;
@@ -236,11 +268,11 @@ inline constexpr size_t MAX_ATTENTION_PARTS = 64; //< For each query
 /**
  * @brief What a query has collected from some of the keys. The other parts have other keys.
  */
-template <typename T>
+template <typename T, size_t N>
 struct AttentionPart {
     T max; //< Of the scores
     T sum; //< Of exp(score - max)
-    T values[ATTENTION_HEAD_SIZE];
+    T values[N];
 };
 
 /**

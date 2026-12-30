@@ -12,10 +12,13 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if __has_include(<stdfloat>)
@@ -162,5 +165,60 @@ class SafetensorsFile {
             return Tensor<T>(layout, copy, layout.size());
         }
         return Tensor<T>(layout, std::shared_ptr<T[]>(bytes_, reinterpret_cast<T *>(first)), layout.size());
+    }
+};
+
+/**
+ * @brief The tensors in all safetensors files of a folder. Large models are divided into several files.
+ */
+class SafetensorsFolder {
+    std::filesystem::path path_;
+    std::vector<SafetensorsFile> files_;
+    std::map<std::string, size_t, std::less<>> file_of_; //< For each tensor
+
+    const SafetensorsFile &file(const std::string_view name) const {
+        const auto found = file_of_.find(name);
+        if (found == file_of_.end()) {
+            throw std::runtime_error(std::format("`{}`: there is no tensor `{}`", path_.string(), name));
+        }
+        return files_[found->second];
+    }
+
+  public:
+    explicit SafetensorsFolder(std::filesystem::path path) : path_(std::move(path)) {
+        for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+            if (entry.path().extension() != ".safetensors") {
+                continue;
+            }
+            files_.emplace_back(entry.path());
+            for (const auto &name : files_.back().names()) {
+                if (!file_of_.emplace(name, files_.size() - 1).second) {
+                    throw std::runtime_error(std::format("`{}`: two files have a tensor `{}`", path_.string(), name));
+                }
+            }
+        }
+        if (files_.empty()) {
+            throw std::runtime_error(std::format("`{}`: there are no safetensors files", path_.string()));
+        }
+    }
+
+    std::vector<std::string> names() const {
+        std::vector<std::string> out;
+        for (const auto &[name, file] : file_of_) {
+            out.push_back(name);
+        }
+        return out;
+    }
+
+    bool contains(const std::string_view name) const { return file_of_.contains(name); }
+
+    const std::string &type(const std::string_view name) const { return file(name).type(name); }
+
+    /**
+     * @brief See SafetensorsFile::read()
+     */
+    template <typename T>
+    Tensor<T> read(const std::string_view name) const {
+        return file(name).read<T>(name);
     }
 };

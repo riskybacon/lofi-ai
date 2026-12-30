@@ -1,9 +1,10 @@
 /**
  * @brief Measures how fast Qwen3 reads a prompt and writes tokens on the GPU
  *
- * Usage: qwen_tokens FOLDER [numbers of texts]
+ * Usage: qwen_tokens FOLDER [bf16] [numbers of texts]
  *
- * The folder has config.json and model.safetensors. With `8 64`, it also writes 8 and then 64 texts at once in BF16.
+ * The folder has config.json and the safetensors files. With `8 64`, it also writes 8 and then 64 texts at once in
+ * BF16. With `bf16`, it doesn't measure float, for which large models need too much memory.
  */
 #include <algorithm>
 #include <chrono>
@@ -93,15 +94,18 @@ void measure(const std::filesystem::path &folder, const std::string_view name, c
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " FOLDER [numbers of texts], with config.json and model.safetensors"
+        std::cerr << "Usage: " << argv[0] << " FOLDER [bf16] [numbers of texts], see the comment in the code"
                   << std::endl;
         return 1;
     }
     std::vector<size_t> batches;
-    for (int i = 2; i < argc; ++i) {
+    const bool only_bf16 = argc > 2 && std::string_view(argv[2]) == "bf16";
+    for (int i = only_bf16 ? 3 : 2; i < argc; ++i) {
         batches.push_back(std::stoul(argv[i]));
     }
-    measure<float>(argv[1], "float", {});
+    if (!only_bf16) {
+        measure<float>(argv[1], "float", {});
+    }
     measure<std::bfloat16_t>(argv[1], "BF16", batches);
     return 0;
 }

@@ -97,6 +97,10 @@ done
 
 On a Jetson AGX Orin, `./qwen_on_gpu_bf16` writes 127 tokens per second, `./qwen_on_gpu` 63, and `./qwen` 8 on the CPU.
 
+It also works with the text part of Qwen3.5 and later models, like
+[Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base), which writes 106 tokens per second there. Download all
+of their `.safetensors` files to the same folder.
+
 4. Test, from the `build` directory
 ```bash
 ctest -LE pytorch --output-on-failure
