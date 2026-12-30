@@ -82,18 +82,25 @@ struct TensorCore {
     }
 
     /**
+     * @brief sum += a @ b for 16 x 8 results and 16 terms
+     *
+     * Each thread has two terms next to each other in each number: of a the rows lane / 4 and then 8 more, for the
+     * terms lane % 4 * 2 and then 8 more, and of b the column lane / 4 for the same terms. See for_each() for the
+     * results.
+     */
+    static __device__ void add_product(float (&sum)[4], const unsigned (&a)[4], const unsigned b0, const unsigned b1) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                     : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+
+    /**
      * @brief sums += a @ b
      */
     __device__ void add_product(const Input &a, const Input &b) {
-#pragma unroll
-        for (unsigned half = 0; half < 2; ++half) {
-            auto &sum = sums[half];
-            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                         : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
-                         : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[half * 2]),
-                           "r"(b.x[half * 2 + 1]));
-        }
+        add_product(sums[0], a.x, b.x[0], b.x[1]);
+        add_product(sums[1], a.x, b.x[2], b.x[3]);
     }
 
     /**

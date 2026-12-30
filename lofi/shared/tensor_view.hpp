@@ -174,6 +174,19 @@ struct RowToNormalize {
     float eps;
 };
 
+inline constexpr size_t MAX_FEW_ROWS = 16; //< One instruction of the tensor cores computes as many
+
+/**
+ * @brief The sizes of a product with few rows. The first matrix and the result have no gaps, and the weight is
+ *        transposed in memory.
+ */
+struct FewRows {
+    size_t rows;
+    size_t columns;
+    size_t num_terms; //< In each sum. A multiple of 8.
+    size_t stride;    //< Of the weight, from one column to the next
+};
+
 /**
  * @brief How attention for the next token of a text is divided, see attention_parts() in kernels.cu
  *
@@ -213,6 +226,12 @@ struct NewTokens {
     size_t query_distance;     //< From the first query of a token to the one of the next token, in elements
     size_t key_value_distance; //< The same for the keys, and for the values
 };
+
+/**
+ * @brief How many results of a kernel can consist of parts from several blocks, see is_last_part()
+ */
+inline constexpr size_t MAX_SHARED_RESULTS = 4096;
+inline constexpr size_t MAX_ATTENTION_PARTS = 64; //< For each query
 
 /**
  * @brief What a query has collected from some of the keys. The other parts have other keys.

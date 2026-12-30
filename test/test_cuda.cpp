@@ -917,20 +917,32 @@ void test_matmul_add_gelu() {
 
 /**
  * @brief Products that normalize their row first give the same as a norm and then a product
+ *
+ * Only the rounding errors can be different, because the kernels don't add up all sums in the same order, and some
+ * divide by the size of the row after the product.
  */
 void test_normalized_products() {
     no_grad ng_;
     using Bf16 = std::bfloat16_t;
     const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen).to<CUDA>(); };
-    const auto check = [](const RmsNormed<float, CUDA> &x, const Tensor<Bf16, CUDA> &a, const Tensor<Bf16, CUDA> &b) {
+    const auto are_near = [](const auto &x, const auto &y, const float error) {
+        return std::ranges::equal(
+            x.template to<float>().template to<CPU>(), y.template to<float>().template to<CPU>(),
+            [&](const float a, const float b) { return a == b || std::abs(a - b) <= error + std::abs(b) / 128; });
+    };
+    const auto check = [&](const RmsNormed<float, CUDA> &x, const Tensor<Bf16, CUDA> &a, const Tensor<Bf16, CUDA> &b) {
         const auto normed = x.to<Bf16>();
+        // The sums are about as large as the root of their number of terms, and a gate multiplies two of them
+        const auto n = static_cast<float>(x.extents(x.x.rank() - 1));
+        const float error = 0.01f * std::sqrt(n);
         const auto [xa, xb, xc] = matmul_each(x, a, b, a);
         const auto [ya, yb, yc] = matmul_each(normed, a, b, a);
-        is_equal(xa.to<CPU>(), ya.to<CPU>());
-        is_equal(xb.to<CPU>(), yb.to<CPU>());
-        is_equal(xc.to<CPU>(), yc.to<CPU>());
-        is_equal(gated_matmul_to<Bf16>(x, a, a).to<CPU>(), gated_matmul_to<Bf16>(normed, a, a).to<CPU>());
-        is_equal(gated_matmul_to<float>(x, b, b).to<CPU>(), gated_matmul_to<float>(normed, b, b).to<CPU>());
+        is_equal(are_near(xa, ya, error), true);
+        is_equal(are_near(xb, yb, error), true);
+        is_equal(are_near(xc, yc, error), true);
+        is_equal(are_near(matmul_each(x, a)[0], ya, error), true);
+        is_equal(are_near(gated_matmul_to<Bf16>(x, a, a), gated_matmul_to<Bf16>(normed, a, a), 0.05f * n), true);
+        is_equal(are_near(gated_matmul_to<float>(x, b, b), gated_matmul_to<float>(normed, b, b), 0.05f * n), true);
     };
     // Rows with more than 4,096 elements are too long for this kernel, and the last sizes aren't a multiple of 8
     for (const size_t n : {8, 64, 512, 1000, 1024, 1032, 2048, 2560, 4096, 4104, 8192, 63, 1020}) {
@@ -952,6 +964,69 @@ void test_normalized_products() {
     const RmsNormed<float, CUDA> wrong{randn({1, 1024}), randn({512}), 0.01f};
     throws_exception(std::invalid_argument, matmul_each(wrong, a));
     throws_exception(std::invalid_argument, gated_matmul_to<Bf16>(wrong, a, a));
+}
+
+/**
+ * @brief Products of several rows with something before or after them, which are one kernel for up to 16 rows
+ *
+ * All numbers in a row have the same size, a power of 2, so that nothing is rounded: not even a norm. The results must
+ * be the same on each device, no matter how many warps share a sum.
+ */
+void test_products_of_rows() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    const auto randint = [](const size_t end, const extent_type &extents) {
+        return Tensor<size_t>::randint(0, end, extents, gen).to<float>();
+    };
+    const auto eighths = [&](const extent_type &extents) { return randint(9, extents) / 8 - 0.5f; };
+    const auto check = [&](const size_t rows, const size_t n, const size_t columns) {
+        const auto signs = randint(2, {1, rows, n}) * 2 - 1;
+        const auto r = randint(3, {rows, 1});
+        const auto x = signs * (r * (r + 1) / 2 + 1); // 1, 2 or 4 times as large
+        const auto norm_weight = eighths({n});
+        const auto normed = (signs * norm_weight).to<Bf16>();
+        const auto weight = eighths({2 * columns, n}).to<Bf16>();
+        const auto before = eighths({1, rows, 2 * columns});
+        const auto gpu_weight = weight.to<CUDA>().mT();
+        const RmsNormed<float, CUDA> gpu_x{x.to<CUDA>(), norm_weight.to<CUDA>(), 0};
+        const auto product = matmul(normed, weight.mT());
+
+        is_equal(matmul_each(gpu_x, gpu_weight)[0].to<CPU>(), product);
+        is_equal(matmul_add(normed.to<CUDA>(), gpu_weight, before.to<CUDA>()).to<CPU>(), product + before);
+        const auto half = [&](const size_t i) {
+            return product.slice({{0, 1}, {0, rows}, {i * columns, (i + 1) * columns}}).copy().to<CUDA>();
+        };
+        const auto gated = silu_multiply_to<Bf16>(half(0), half(1)).to<CPU>();
+        is_equal(gated_matmul_to<Bf16>(gpu_x, gpu_weight).to<CPU>(), gated);
+        is_equal(gated_matmul_to<Bf16>(normed.to<CUDA>(), gpu_weight).to<CPU>(), gated);
+    };
+    for (const size_t rows : {1, 2, 8, 9, 16, 17, 64, 65, 300}) {
+        for (const size_t n : {8, 64, 72, 1024, 2048, 3000}) {
+            check(rows, n, 20);
+            check(rows, n, 33);
+        }
+        check(rows, 1024, 512);
+        check(rows, 1024, 3072);
+    }
+    // A gate and a weight with different distances between their columns
+    const auto rows = eighths({8, 64}).to<Bf16>();
+    const auto gate = eighths({40, 64}).to<Bf16>();
+    const auto wide = eighths({40, 80}).to<Bf16>();
+    const auto part = [](const auto &x) { return x.slice({{0, 40}, {8, 72}}); };
+    is_equal(gated_matmul_to<Bf16>(rows.to<CUDA>(), gate.to<CUDA>().mT(), part(wide.to<CUDA>()).mT()).to<CPU>(),
+             silu_multiply_to<Bf16>(matmul(rows, gate.mT()).to<CUDA>(), matmul(rows, part(wide).copy().mT()).to<CUDA>())
+                 .to<CPU>());
+    // The same in a graph, several times
+    const auto x = eighths({8, 1024}).to<Bf16>().to<CUDA>();
+    const auto weight = eighths({128, 1024}).to<Bf16>().to<CUDA>().mT();
+    const auto before = eighths({8, 128}).to<CUDA>();
+    const auto expected = matmul_add(x, weight, before).to<CPU>();
+    Tensor<float, CUDA> result({8, 128});
+    CudaGraph graph([&] { result = matmul_add(x, weight, before); });
+    for (int i = 0; i < 20; ++i) {
+        graph.run();
+        is_equal(result.to<CPU>(), expected);
+    }
 }
 
 /**
@@ -1344,6 +1419,7 @@ int main(int, char **argv) {
     test_gated_matmul();
     test_matmul_add_gelu();
     test_normalized_products();
+    test_products_of_rows();
     test_argmax_of_long_rows();
     test_attend_with_cache<float>();
     test_attend_with_cache<std::bfloat16_t>();

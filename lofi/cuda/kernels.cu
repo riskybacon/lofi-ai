@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <lofi/cuda/parts.hpp>
 #include <lofi/cuda/tensor_core.hpp>
 #include <lofi/shared/functions.hpp>
 #include <lofi/shared/row_functions.hpp>
@@ -518,10 +519,11 @@ class Loads {
  * @param x, y Start at multiples of 16 bytes
  * @param n A multiple of 8
  * @param first, sum Where this thread continues, and what it has so far
+ * @param step More than Loads::step if other warps compute the rest of the sum
  */
 __device__ float dot_product(const bf16 *x, const bf16 *y, const unsigned n, unsigned first = Loads::begin(),
-                             float sum = 0) {
-    for (; first < n; first += Loads::step) {
+                             float sum = 0, const unsigned step = Loads::step) {
+    for (; first < n; first += step) {
         const Loads x_loaded(x, first, n);
         const Loads y_loaded(y, first, n);
         sum += x_loaded.sum_of_products(y_loaded);
@@ -596,22 +598,39 @@ __device__ void with_row(const lofi::RowToNormalize &x, const unsigned n, const 
 }
 
 /**
- * @brief Multiply up to three matrices with the same vector. Each warp computes one result.
+ * @brief Multiply up to three matrices with the same vector
  *
  * One kernel for all of them is faster than one for each, because the GPU is only busy with the last results of a
  * kernel when it ends.
  *
  * The matrices are separate arguments, and not an array: with an index that is only known at run time, the compiler
  * doesn't know that they are in GPU memory. The loads were then up to 2 times slower.
+ *
+ * @param team How many warps of a block compute each result. With long rows, one alone has to wait for its loads
+ *             several times, one after the other.
  */
 template <typename T>
-__device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
-                                     const lofi::MatrixTimesVector<T, bf16> &b,
-                                     const lofi::MatrixTimesVector<T, bf16> &c, const bf16 *x, const size_t n) {
-    size_t row = (size_t{blockIdx.x} * blockDim.x + threadIdx.x) / 32;
+__device__ void
+multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a, const lofi::MatrixTimesVector<T, bf16> &b,
+                     const lofi::MatrixTimesVector<T, bf16> &c, const bf16 *x, const size_t n, const unsigned team) {
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned member = warp % team;
+    size_t row = (size_t{blockIdx.x} * (blockDim.x / 32) + warp) / team;
+    __shared__ float sums[THREADS_PER_BLOCK / 32];
     const auto compute = [&](const lofi::MatrixTimesVector<T, bf16> &product) {
-        const float sum = dot_product(x, product.matrix + row * product.stride, n);
-        if (threadIdx.x % 32 == 0) {
+        float sum = dot_product(x, product.matrix + row * product.stride, n, Loads::begin() + member * Loads::step, 0,
+                                team * Loads::step);
+        if (team > 1) {
+            if (threadIdx.x % 32 == 0) {
+                sums[warp] = sum;
+            }
+            __syncthreads();
+            sum = 0;
+            for (unsigned i = 0; i < team; ++i) {
+                sum += sums[warp - member + i];
+            }
+        }
+        if (threadIdx.x % 32 == 0 && member == 0) {
             product.out[row] = static_cast<T>(product.addend ? product.addend[row] + sum : sum);
         }
     };
@@ -621,6 +640,8 @@ __device__ void multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a,
         compute(b);
     } else if (row -= b.rows; row < c.rows) {
         compute(c);
+    } else if (team > 1) {
+        __syncthreads(); // The last block can have too many threads, but the others wait for them
     }
 }
 
@@ -720,30 +741,7 @@ __device__ RowPart<In> normalize_and_rotate(RowPart<In> x, const RowPart<In> &we
     return x;
 }
 
-/**
- * @brief Add up what several threads or blocks have collected with softmax, each relative to its own largest score
- *
- * @param max, sum, value Functions of the number of the part
- * @param use_total Called with the largest score of all, and the sum relative to it
- * @return The sum of the values, also relative to it
- */
-__device__ float combine_shares(const size_t num_parts, const auto max, const auto sum, const auto value,
-                                const auto use_total) {
-    float largest = -std::numeric_limits<float>::infinity();
-    for (size_t i = 0; i < num_parts; ++i) {
-        largest = fmaxf(largest, max(i));
-    }
-    float total = 0;
-    float out = 0;
-    for (size_t i = 0; i < num_parts; ++i) {
-        // A part without any keys has -infinity as its largest score. If all are like that, this must not become NaN.
-        const float scale = max(i) == largest ? 1 : expf(max(i) - largest);
-        total += scale * sum(i);
-        out += scale * value(i);
-    }
-    use_total(largest, total);
-    return out;
-}
+__device__ unsigned finished_parts[lofi::MAX_SHARED_RESULTS]; //< Of attention_parts(), see is_last_part()
 
 /**
  * @brief Attention for the next token of each text: compare its queries with all keys so far, and collect the values.
@@ -759,8 +757,10 @@ __device__ float combine_shares(const size_t num_parts, const auto max, const au
  *
  * The indexes have 32 bits to save registers. With more than 128 in each thread, a core only has room for one block.
  *
- * @param out The results, if parts is nullptr. Then there has to be one part for each query.
- * @param parts For each query num_parts parts, each from one block. combine_attention() adds them up.
+ * If there are few queries, several blocks share the keys of each one, and the last of them adds up what they have
+ * collected.
+ *
+ * @param parts Memory for num_parts parts of each query. Not used if there is only one.
  */
 template <typename In>
 __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi::NewTokens<float, In> &token,
@@ -944,16 +944,51 @@ __device__ void attention_parts(In *out, AttentionPart<float> *parts, const lofi
         total += all_sums[q][i];
         value += all_collected[q][i][element];
     }
-    if (parts == nullptr) {
+    if (num_parts == 1) {
         out[(first_query + q) * n + element] = static_cast<In>(value / total);
         return;
     }
-    AttentionPart<float> &result = parts[(first_query + q) * num_parts + part];
-    result.values[element] = value;
+    AttentionPart<float> *const parts_of_query = parts + (first_query + q) * num_parts;
+    parts_of_query[part].values[element] = value;
     if (element == 0) {
-        result.max = largest[q];
-        result.sum = total;
+        parts_of_query[part].max = largest[q];
+        parts_of_query[part].sum = total;
     }
+    if (!is_last_part(finished_parts[first_query / num_queries], num_parts)) {
+        return;
+    }
+
+    // Several loads at once, and the first ones before anything else, because a thread waits at the first use
+    constexpr unsigned max_loads = 8;
+    const auto load_values = [&](const unsigned first) {
+        std::array<float, max_loads> values;
+#pragma unroll
+        for (unsigned i = 0; i < max_loads; ++i) {
+            values[i] = first + i < num_parts ? parts_of_query[first + i].values[element] : 0;
+        }
+        return values;
+    };
+    auto loaded = load_values(0);
+    static_assert(lofi::MAX_ATTENTION_PARTS <= n);
+    __shared__ float scales[num_queries][n];
+    const bool has_part = element < num_parts;
+    const float max_of_part = has_part ? parts_of_query[element].max : -std::numeric_limits<float>::infinity();
+    const float sum_of_part = has_part ? parts_of_query[element].sum : 0;
+    const Team team(n);
+    const float max = team.combine(max_of_part, [](const float x, const float y) { return fmaxf(x, y); });
+    // A part without any keys has -infinity as its largest score. If all are like that, this must not become NaN.
+    const float scale = max_of_part == max ? 1 : expf(max_of_part - max);
+    scales[q][element] = scale;
+    total = team.combine(scale * sum_of_part, [](const float x, const float y) { return x + y; });
+    value = 0;
+    for (unsigned first = 0; first < num_parts; first += max_loads) {
+#pragma unroll
+        for (unsigned i = 0; i < max_loads; ++i) {
+            value += first + i < num_parts ? scales[q][first + i] * loaded[i] : 0;
+        }
+        loaded = load_values(first + max_loads);
+    }
+    out[(first_query + q) * n + element] = static_cast<In>(value / total);
 }
 
 /**
@@ -1327,27 +1362,6 @@ __device__ void attention_of_group(In *out, const lofi::NewTokens<float, In> &to
     }
 }
 
-/**
- * @brief The values that the queries have collected from all keys, with the parts of attention_parts()
- */
-template <typename In>
-__device__ void combine_attention(In *out, const AttentionPart<float> *parts, const size_t num_parts,
-                                  const size_t num_queries) {
-    const size_t i = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
-    const size_t query = i / lofi::ATTENTION_HEAD_SIZE;
-    const size_t element = i % lofi::ATTENTION_HEAD_SIZE;
-    if (query < num_queries) {
-        parts += query * num_parts;
-        float total = 0;
-        const float collected = combine_shares(
-            num_parts, [&](const size_t part) { return parts[part].max; },
-            [&](const size_t part) { return parts[part].sum; },
-            [&](const size_t part) { return parts[part].values[element]; },
-            [&](const float, const float sum) { total = sum; });
-        out[i] = static_cast<In>(collected / total);
-    }
-}
-
 // One input
 #define KERNEL_1(NAME, T, FORMULA)                                                                                     \
     __global__ void NAME##_##T(TensorView<T> out, TensorView<const T> x, FORMULA func) { elementwise(func, out, x); }
@@ -1452,8 +1466,9 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
         update(func, out_x, out_y, x, y, cos, sin);                                                                    \
     }                                                                                                                  \
     __global__ void multiply_with_vector_##T(lofi::MatrixTimesVector<T, bf16> a, lofi::MatrixTimesVector<T, bf16> b,   \
-                                             lofi::MatrixTimesVector<T, bf16> c, const bf16 *x, size_t n) {            \
-        multiply_with_vector(a, b, c, x, n);                                                                           \
+                                             lofi::MatrixTimesVector<T, bf16> c, const bf16 *x, size_t n,              \
+                                             unsigned team) {                                                          \
+        multiply_with_vector(a, b, c, x, n, team);                                                                     \
     }                                                                                                                  \
     GATED_MULTIPLY_KERNEL(gated_multiply_with_vector, T, T, const bf16 *)                                              \
     GATED_MULTIPLY_KERNEL(gated_multiply_with_vector_to_bf16, T, bf16, const bf16 *)                                   \
@@ -1498,10 +1513,6 @@ __device__ void combine_attention(In *out, const AttentionPart<float> *parts, co
     __global__ void attention_parts##OF##_float(                                                                       \
         IN *out, AttentionPart<float> *parts, lofi::NewTokens<float, IN> token, size_t num_parts, IndexError *error) { \
         attention_parts(out, parts, token, num_parts, error);                                                          \
-    }                                                                                                                  \
-    __global__ void combine_attention##OF##_float(IN *out, const AttentionPart<float> *parts, size_t num_parts,        \
-                                                  size_t num_queries) {                                                \
-        combine_attention(out, parts, num_parts, num_queries);                                                         \
     }                                                                                                                  \
     __global__ void store_in_cache##OF##_float(lofi::NewTokens<float, IN> token, size_t first_token,                   \
                                                size_t num_tokens, IndexError *error) {                                 \

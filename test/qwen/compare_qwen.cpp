@@ -288,10 +288,22 @@ void test_float(const std::filesystem::path &folder, const std::vector<std::stri
 /**
  * @brief With BF16, the results are rounded more often. The error must not be larger than the one of the version of
  *        Hugging Face with BF16.
+ *
+ * For a layer, that is only checked for all texts together. With a single text, the error can be twice as large or half
+ * as large if a kernel only rounds in another order.
  */
 void test_bf16(const std::filesystem::path &folder, const std::vector<std::string> &texts) {
     no_grad ng_;
     const QwenModel<float, device, std::bfloat16_t> model(folder / "model");
+    std::map<std::string, std::pair<double, double>> sums; // Of the errors for all texts, and of the allowed ones
+    const auto check = [](const std::string &text, const std::string &name, const double error, const double allowed) {
+        if (!(error <= allowed)) {
+            std::cerr << std::format("{}, {}: relative error {:.2g}, but only {:.2g} is allowed", text, name, error,
+                                     allowed)
+                      << std::endl;
+        }
+        is_equal(error <= allowed, true);
+    };
     for (const auto &text : texts) {
         const SafetensorsFile exact(folder / ("float_" + text + ".safetensors"));
         const SafetensorsFile rounded(folder / ("bf16_" + text + ".safetensors"));
@@ -299,12 +311,9 @@ void test_bf16(const std::filesystem::path &folder, const std::vector<std::strin
         for (const auto &[name, actual] : run_layers(model, tokens.view({1, tokens.size()}).to<device>())) {
             const double error = relative_error(actual, exact.read<float>(name));
             const double allowed = relative_error(rounded.read<float>(name), exact.read<float>(name));
-            if (!(error <= allowed)) {
-                std::cerr << std::format("{}, {}: relative error {:.2g}, but {:.2g} in PyTorch", text, name, error,
-                                         allowed)
-                          << std::endl;
-            }
-            is_equal(error <= allowed, true);
+            check(text, name, error, name == "logits" ? allowed : 2 * allowed);
+            sums[name].first += error;
+            sums[name].second += allowed;
             if (name == "logits") {
                 std::cout << std::format("{:<8} with BF16: relative error of the logits {:.2g}, and {:.2g} in PyTorch",
                                          text, error, allowed)
@@ -312,6 +321,14 @@ void test_bf16(const std::filesystem::path &folder, const std::vector<std::strin
             }
         }
     }
+    double largest = 0;
+    for (const auto &[name, sum] : sums) {
+        const auto [error, allowed] = sum;
+        check("all texts", name, error, allowed);
+        largest = std::max(largest, allowed > 0 ? error / allowed : 0);
+    }
+    std::cout << std::format("The error of each layer with BF16 is at most {:.2g} of the one in PyTorch", largest)
+              << std::endl;
 }
 
 int main(int argc, char **argv) {

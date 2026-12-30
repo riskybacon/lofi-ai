@@ -3,6 +3,8 @@
  * @brief The kernels for products of matrices with tensor cores. The other kernels are in kernels.cu.
  */
 #include <cstddef>
+#include <type_traits>
+#include <utility>
 
 #include <lofi/cuda/tile_math.hpp>
 #include <lofi/shared/functions.hpp>
@@ -164,7 +166,197 @@ __device__ void matmul_add(const MatrixView<To> &out, const MatrixView<const bf1
     MATMUL_KERNEL(aligned_matmul_of_transposed_b, T, bf16, lofi::SMALL_MATMUL_TILES, true, false, true)                \
     MATMUL_KERNEL(large_matmul_of_transposed_b, T, bf16, lofi::LARGE_MATMUL_TILES, true, false, true)
 
+/**
+ * @brief out = func(x @ weights..., row, column) for up to 16 rows, where reading the weights takes most of the time
+ *
+ * Tiles would be almost empty. Here, each thread reads 16 bytes of a column of the weight straight into the registers
+ * for the tensor cores, without shared memory. A block computes 8 columns, and each of its warps some of the terms.
+ *
+ * A warp reads 32 terms at once: each of 4 threads has 8 neighbors, which are four pairs. The tensor cores want these
+ * threads to have the pairs 0 and 4, 1 and 5, 2 and 6, 3 and 7 of 16 terms. But the order of the terms doesn't matter,
+ * if it is the same for both matrices. So the first two pairs of all threads are the first product, and the other two
+ * the second one.
+ *
+ * @tparam Warps Of a block. More of them can ask for longer sums at once.
+ * @param x The first row, as const bf16 *, or as RowToNormalize if the rows have to be normalized first. The size of a
+ *          row is only known at the end, so the sums are then divided by it.
+ * @param func Gets the sum for each weight, the row and the column
+ * @param weights All with the same sizes
+ */
+template <unsigned Warps, typename X, typename To, typename... Weights>
+__device__ void multiply_few_rows(To *out, const X &x, const lofi::FewRows &sizes, const auto &func,
+                                  const Weights *...weights) {
+    constexpr bool normalizes = std::is_same_v<X, lofi::RowToNormalize>;
+    constexpr unsigned num_weights = sizeof...(Weights);
+    constexpr unsigned num_loads = 4; // Steps, before the first one is used
+    constexpr unsigned step_terms = 32;
+    const auto rows = static_cast<unsigned>(sizes.rows);
+    const auto columns = static_cast<unsigned>(sizes.columns);
+    const auto num_terms = static_cast<unsigned>(sizes.num_terms);
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned first_column = blockIdx.x * 8;
+    const unsigned own = lane / 4; // The column, and the row in each 8 of them
+    const unsigned first_term = lane % 4 * 8;
+    const bool has_column = first_column + own < columns;
+
+    struct Loaded {
+        uint4 weights[num_loads][num_weights];
+        std::conditional_t<normalizes, float4[2], uint4> x[num_loads][2];
+        float4 norm_weight[num_loads][normalizes ? 2 : 1];
+    };
+    const uint4 no_numbers = make_uint4(0, 0, 0, 0);
+    const float4 no_floats = make_float4(0, 0, 0, 0);
+    const auto load = [&](Loaded &loaded, const unsigned first_step) {
+#pragma unroll
+        for (unsigned i = 0; i < num_loads; ++i) {
+            const unsigned term = (first_step + i * Warps) * step_terms + first_term;
+            const bool exists = term < num_terms;
+            const size_t position = (first_column + own) * sizes.stride + term;
+            unsigned weight = 0;
+            ((loaded.weights[i][weight++] =
+                  exists && has_column ? *reinterpret_cast<const uint4 *>(weights + position) : no_numbers),
+             ...);
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned row = j * 8 + own;
+                const bool has_row = exists && row < rows;
+                if constexpr (normalizes) {
+                    const auto *const from = reinterpret_cast<const float4 *>(x.data + size_t{row} * num_terms + term);
+                    loaded.x[i][j][0] = has_row ? from[0] : no_floats;
+                    loaded.x[i][j][1] = has_row ? from[1] : no_floats;
+                } else {
+                    const uint4 *const from = reinterpret_cast<const uint4 *>(x + size_t{row} * num_terms + term);
+                    loaded.x[i][j] = has_row ? *from : no_numbers;
+                }
+            }
+            if constexpr (normalizes) {
+                const auto *const from = reinterpret_cast<const float4 *>(x.weight + term);
+                loaded.norm_weight[i][0] = exists ? from[0] : no_floats;
+                loaded.norm_weight[i][1] = exists ? from[1] : no_floats;
+            }
+        }
+    };
+
+    float sums[num_weights][4] = {};
+    float squares[2] = {};
+    // Four pairs of neighbors in x, with the weight of the norm
+    const auto pairs_of = [&](const Loaded &loaded, const unsigned i, const unsigned half) {
+        if constexpr (normalizes) {
+            alignas(16) bf16 rounded[8];
+#pragma unroll
+            for (unsigned k = 0; k < 2; ++k) {
+                const float4 four = loaded.x[i][half][k];
+                const float4 weight = loaded.norm_weight[i][k];
+                squares[half] += four.x * four.x + four.y * four.y + four.z * four.z + four.w * four.w;
+                rounded[k * 4] = four.x * weight.x;
+                rounded[k * 4 + 1] = four.y * weight.y;
+                rounded[k * 4 + 2] = four.z * weight.z;
+                rounded[k * 4 + 3] = four.w * weight.w;
+            }
+            return *reinterpret_cast<const uint4 *>(rounded);
+        } else {
+            return loaded.x[i][half];
+        }
+    };
+    for (unsigned step = warp; step * step_terms < num_terms; step += num_loads * Warps) {
+        Loaded loaded;
+        load(loaded, step);
+#pragma unroll
+        for (unsigned i = 0; i < num_loads; ++i) {
+            const uint4 upper = pairs_of(loaded, i, 0);
+            const uint4 lower = pairs_of(loaded, i, 1);
+            const unsigned first[4] = {upper.x, lower.x, upper.y, lower.y};
+            const unsigned second[4] = {upper.z, lower.z, upper.w, lower.w};
+#pragma unroll
+            for (unsigned weight = 0; weight < num_weights; ++weight) {
+                const uint4 pairs = loaded.weights[i][weight];
+                TensorCore::add_product(sums[weight], first, pairs.x, pairs.y);
+                TensorCore::add_product(sums[weight], second, pairs.z, pairs.w);
+            }
+        }
+    }
+
+    // Add up what the warps have
+    __shared__ float all_sums[Warps][num_weights][4][32];
+    __shared__ float all_squares[normalizes ? Warps : 1][16];
+#pragma unroll
+    for (unsigned weight = 0; weight < num_weights; ++weight) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            all_sums[warp][weight][i][lane] = sums[weight][i];
+        }
+    }
+    if constexpr (normalizes) {
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            float sum = squares[i];
+            sum += __shfl_xor_sync(~0u, sum, 1);
+            sum += __shfl_xor_sync(~0u, sum, 2);
+            if (lane % 4 == 0) {
+                all_squares[warp][i * 8 + own] = sum;
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned i = warp; // The first four warps have a result in each thread, in the order of the sums
+    const unsigned row = i / 2 * 8 + own;
+    const unsigned column = first_column + lane % 4 * 2 + i % 2;
+    if (i >= 4 || row >= rows || column >= columns) {
+        return;
+    }
+    const auto total = [&](const unsigned weight) {
+        float sum = 0;
+#pragma unroll
+        for (unsigned other = 0; other < Warps; ++other) {
+            sum += all_sums[other][weight][i][lane];
+        }
+        return sum;
+    };
+    float scale = 1;
+    if constexpr (normalizes) {
+        float sum = 0;
+#pragma unroll
+        for (unsigned other = 0; other < Warps; ++other) {
+            sum += all_squares[other][row];
+        }
+        scale = 1 / sqrtf(sum / static_cast<float>(num_terms) + x.eps);
+    }
+    out[size_t{row} * columns + column] = [&]<size_t... I>(std::index_sequence<I...>) {
+        return static_cast<To>(func(total(I) * scale..., row, column));
+    }(std::index_sequence_for<Weights...>{});
+}
+
+/**
+ * @brief The same for a block with 256 or 512 threads
+ */
+__device__ void multiply_few_rows(const auto &...args) {
+    if (blockDim.x == 256) {
+        multiply_few_rows<8>(args...);
+    } else {
+        multiply_few_rows<16>(args...);
+    }
+}
+
+#define FEW_ROWS_KERNELS(PREFIX, X)                                                                                    \
+    __global__ void PREFIX##multiply_few_rows_float(float *out, X x, lofi::FewRows sizes, const bf16 *weight,          \
+                                                    const bf16 *, const float *before) {                               \
+        const auto add = [&](const float sum, const unsigned row, const unsigned column) {                             \
+            return before ? sum + before[row * sizes.columns + column] : sum;                                          \
+        };                                                                                                             \
+        multiply_few_rows(out, x, sizes, add, weight);                                                                 \
+    }                                                                                                                  \
+    __global__ void PREFIX##gated_multiply_few_rows_to_bf16_float(bf16 *out, X x, lofi::FewRows sizes,                 \
+                                                                  const bf16 *gate, const bf16 *weight) {              \
+        const auto combine = [](const float gate, const float sum, unsigned, unsigned) {                               \
+            return lofi::SiluMultiply{}(gate, sum);                                                                    \
+        };                                                                                                             \
+        multiply_few_rows(out, x, sizes, combine, gate, weight);                                                       \
+    }
+
 extern "C" {
+FEW_ROWS_KERNELS(, const bf16 *)
+FEW_ROWS_KERNELS(normalize_and_, lofi::RowToNormalize)
 MATMUL_KERNELS(float)
 MATMUL_KERNELS(double)
 // Only with BF16 results, because nothing else needs this so far

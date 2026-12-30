@@ -138,7 +138,11 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 78> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 80> kernel_operations = {"multiply_few_rows",
+                                                                       "normalize_and_multiply_few_rows",
+                                                                       "gated_multiply_few_rows_to_bf16",
+                                                                       "normalize_and_gated_multiply_few_rows_to_bf16",
+                                                                       "accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -190,8 +194,6 @@ inline constexpr std::array<std::string_view, 78> kernel_operations = {"accumula
                                                                        "normalize_and_gated_multiply_to_bf16",
                                                                        "attention_parts",
                                                                        "attention_parts_of_bf16",
-                                                                       "combine_attention",
-                                                                       "combine_attention_of_bf16",
                                                                        "store_in_cache",
                                                                        "store_in_cache_of_bf16",
                                                                        "attention_of_group",
@@ -227,23 +229,26 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 17> float_kernel_operations = {"aligned_rms_normalize",
-                                                                             "aligned_rms_normalize_to_bf16",
-                                                                             "normalize_and_multiply",
-                                                                             "normalize_and_gated_multiply",
-                                                                             "normalize_and_gated_multiply_to_bf16",
-                                                                             "attention_parts",
-                                                                             "attention_parts_of_bf16",
-                                                                             "combine_attention",
-                                                                             "combine_attention_of_bf16",
-                                                                             "store_in_cache",
-                                                                             "store_in_cache_of_bf16",
-                                                                             "attention_of_group",
-                                                                             "attention_of_group_of_bf16",
-                                                                             "gated_matmul_to_bf16",
-                                                                             "large_gated_matmul_to_bf16",
-                                                                             "matmul_add_gelu_to_bf16",
-                                                                             "large_matmul_add_gelu_to_bf16"};
+inline constexpr std::array<std::string_view, 19> float_kernel_operations = {
+    "multiply_few_rows",
+    "normalize_and_multiply_few_rows",
+    "gated_multiply_few_rows_to_bf16",
+    "normalize_and_gated_multiply_few_rows_to_bf16",
+    "aligned_rms_normalize",
+    "aligned_rms_normalize_to_bf16",
+    "normalize_and_multiply",
+    "normalize_and_gated_multiply",
+    "normalize_and_gated_multiply_to_bf16",
+    "attention_parts",
+    "attention_parts_of_bf16",
+    "store_in_cache",
+    "store_in_cache_of_bf16",
+    "attention_of_group",
+    "attention_of_group_of_bf16",
+    "gated_matmul_to_bf16",
+    "large_gated_matmul_to_bf16",
+    "matmul_add_gelu_to_bf16",
+    "large_matmul_add_gelu_to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -832,17 +837,20 @@ std::optional<lofi::RowToNormalize> row_to_normalize(const VectorProduct<T, floa
 
 /**
  * @brief Start a kernel for up to three products with the same row
+ *
+ * @param team How many warps compute each result. The kernel gets it as its last argument if it is given.
  */
-template <typename T, typename In, typename Row>
+template <typename T, typename In, typename Row, std::same_as<unsigned>... Team>
 void launch_products(const size_t kernel, const std::vector<std::optional<VectorProduct<T, In>>> &products,
-                     const Row row) {
+                     const Row row, const Team... team) {
     std::array<lofi::MatrixTimesVector<T, std::bfloat16_t>, 3> matrices{};
     size_t rows = 0;
     for (size_t i = 0; i < products.size(); ++i) {
         matrices.at(i) = products[i]->matrix;
         rows += matrices[i].rows;
     }
-    launch(kernel, rows * 32, matrices[0], matrices[1], matrices[2], row, products[0]->n);
+    launch(kernel, rows * 32 * (size_t{team} * ... * 1), matrices[0], matrices[1], matrices[2], row, products[0]->n,
+           team...);
 }
 
 /**
@@ -855,7 +863,20 @@ bool multiply_with_vector(const std::vector<std::optional<VectorProduct<T, std::
     if (!std::ranges::all_of(products, [](const auto &product) { return product.has_value(); })) {
         return false;
     }
-    launch_products(find_kernel<T>("multiply_with_vector"), products, products[0]->x);
+    // A warp loads 1,024 elements at once. With long rows, several warps can load all of them, if there is room for
+    // that on the GPU.
+    constexpr size_t kernel = find_kernel<T>("multiply_with_vector");
+    constexpr unsigned warps = lofi::THREADS_PER_BLOCK / 32;
+    static const size_t active_warps = warps * max_active_blocks(get_kernel(kernel), lofi::THREADS_PER_BLOCK);
+    size_t rows = 0;
+    for (const auto &product : products) {
+        rows += product->matrix.rows;
+    }
+    auto team = static_cast<unsigned>(std::min<size_t>(std::bit_ceil((products[0]->n + 1023) / 1024), size_t{warps}));
+    while (team > 1 && rows * team > active_warps) {
+        team /= 2;
+    }
+    launch_products(kernel, products, products[0]->x, team);
     return true;
 }
 
@@ -1077,6 +1098,120 @@ inline void add_products(const BlasMatrices<float, Device::CUDA> &out,
 }
 
 /**
+ * @brief The rows of x, for kernels that read 16 bytes at once. Nothing if there are gaps, or if this isn't possible.
+ */
+template <typename T>
+const T *aligned_rows(const Elements<T, Device::CUDA> &x) {
+    const T *const first = x.data + x.layout.offset();
+    const bool is_aligned = reinterpret_cast<uintptr_t>(first) % 16 == 0;
+    return x.layout.is_compact() && is_aligned ? first : nullptr;
+}
+
+/**
+ * @brief Whether multiply_few_rows() is probably faster than cuBLAS
+ *
+ * With 48 random sizes on an H100, this rule took 0.8 of the time of separate kernels with cuBLAS on average. But with
+ * large weights, cuBLAS was up to 1.6 times faster.
+ *
+ * @param size The number of elements of all weights together
+ */
+inline bool suits_few_rows(const size_t rows, const size_t size, const size_t num_weights) {
+    const size_t max_size = num_weights == 1 ? 5'000'000 : 7'000'000;
+    return rows >= 2 && rows <= lofi::MAX_FEW_ROWS && size <= max_size && matmul_choice() != "cublas";
+}
+
+/**
+ * @brief A product of up to 16 rows with one or two weights, as one kernel. See multiply_few_rows() in matmul.cu.
+ *
+ * @param x The rows as a pointer, or RowToNormalize for the first one
+ * @param weights With the same extents, strides and order in memory
+ * @param more Arguments for the kernel after the weights
+ * @return Whether it is possible, and probably faster than cuBLAS
+ */
+template <typename To, typename X>
+bool multiply_few_rows(const size_t kernel, const Elements<To, Device::CUDA> &out, const std::optional<X> &x,
+                       const std::vector<Elements<std::bfloat16_t, Device::CUDA>> &weights, const auto... more) {
+    const Layout &weight = weights[0].layout;
+    if (!x || weight.rank() != 2 || out.layout.size() == 0 || !out.layout.is_compact()) {
+        return false;
+    }
+    const size_t num_terms = weight.extents(0);
+    const size_t columns = weight.extents(1);
+    const size_t rows = out.layout.size() / columns;
+    const auto as = blas_matrix(weight);
+    const auto is_readable = [&as](const auto &weight) {
+        const auto same = blas_matrix(weight.layout);
+        return same && same->order == CblasTrans && same->stride == as->stride && as->stride % 8 == 0 &&
+               reinterpret_cast<uintptr_t>(weight.data + weight.layout.offset()) % 16 == 0;
+    };
+    if (!suits_few_rows(rows, weights.size() * num_terms * columns, weights.size()) || num_terms == 0 ||
+        num_terms % 8 != 0 || !std::ranges::all_of(weights, is_readable)) {
+        return false;
+    }
+    const auto sizes = lofi::FewRows{rows, columns, num_terms, static_cast<size_t>(as->stride)};
+    const auto first = [&](const size_t i) {
+        return static_cast<const std::bfloat16_t *>(weights[i].data + weights[i].layout.offset());
+    };
+    // With 512 threads, a block loads twice as much at once. This was up to 1.9 times faster on an H100, unless there
+    // are so many blocks that the GPU is busy anyway.
+    const size_t num_blocks = (columns + 7) / 8;
+    const bool is_wide = num_blocks <= num_cores() || (num_terms > 1024 && num_blocks <= 2 * num_cores());
+    const unsigned threads = is_wide ? 512 : 256;
+    launch_blocks(kernel, num_blocks, threads, out.data + out.layout.offset(), *x, sizes, first(0),
+                  first(weights.size() - 1), more...);
+    return true;
+}
+
+/**
+ * @brief x of such a product, if its rows have to be normalized first
+ */
+inline std::optional<lofi::RowToNormalize> rows_to_normalize(const Elements<float, Device::CUDA> &x,
+                                                             const Elements<float, Device::CUDA> &weight,
+                                                             const float eps) {
+    const float *const first = aligned_rows(x);
+    const float *const first_weight = aligned_rows(weight);
+    if (!first || !first_weight || weight.layout.size() != x.layout.extents(x.layout.rank() - 1)) {
+        return std::nullopt;
+    }
+    return lofi::RowToNormalize{first, first_weight, eps};
+}
+
+/**
+ * @brief out = rms_norm(x, norm_weight, eps) @ weight for a few rows, as one kernel
+ *
+ * @return Whether there is a fast kernel for this. For a single row, see multiply_with_vector().
+ */
+inline bool normalize_and_matmul(const Elements<float, Device::CUDA> &out, const Elements<float, Device::CUDA> &x,
+                                 const Elements<float, Device::CUDA> &norm_weight, const float eps,
+                                 const Elements<std::bfloat16_t, Device::CUDA> &weight) {
+    constexpr size_t kernel = find_kernel<float>("normalize_and_multiply_few_rows");
+    return multiply_few_rows(kernel, out, rows_to_normalize(x, norm_weight, eps), {weight},
+                             static_cast<const float *>(nullptr));
+}
+
+/**
+ * @brief out = silu(x @ gate) * (x @ y) after x = rms_norm(x, norm_weight, eps) for a few rows, as one kernel
+ *
+ * @return Whether there is a fast kernel for this. For a single row, see gated_multiply_with_vector().
+ */
+inline bool normalize_and_gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
+                                       const Elements<float, Device::CUDA> &x,
+                                       const Elements<float, Device::CUDA> &norm_weight, const float eps,
+                                       const Elements<std::bfloat16_t, Device::CUDA> &gate,
+                                       const Elements<std::bfloat16_t, Device::CUDA> &y) {
+    constexpr size_t kernel = find_kernel<float>("normalize_and_gated_multiply_few_rows_to_bf16");
+    return multiply_few_rows(kernel, out, rows_to_normalize(x, norm_weight, eps), {gate, y});
+}
+
+/**
+ * @brief The rows of x for multiply_few_rows(), if they don't have to be normalized
+ */
+inline std::optional<const std::bfloat16_t *> rows_of(const Elements<std::bfloat16_t, Device::CUDA> &x) {
+    const auto *const first = aligned_rows(x);
+    return first ? std::optional(first) : std::nullopt;
+}
+
+/**
  * @brief out = a @ b + c. For a single row of a, this is one kernel.
  */
 inline void matmul_plus(const Elements<float, Device::CUDA> &out, const Elements<std::bfloat16_t, Device::CUDA> &a,
@@ -1085,6 +1220,11 @@ inline void matmul_plus(const Elements<float, Device::CUDA> &out, const Elements
     if (product && c.layout.size() == out.layout.size() && c.layout.is_compact()) {
         product->matrix.addend = c.data + c.layout.offset();
         multiply_with_vector<float>({product});
+        return;
+    }
+    constexpr size_t kernel = find_kernel<float>("multiply_few_rows");
+    if (c.layout.size() == out.layout.size() && c.layout.is_compact() &&
+        multiply_few_rows(kernel, out, rows_of(a), {b}, static_cast<const float *>(c.data + c.layout.offset()))) {
         return;
     }
     add_matmul(out, a, b, Before::Overwrite);
@@ -1350,8 +1490,10 @@ inline bool hopper_gated_matmul(const lofi::MatrixView<std::bfloat16_t> &out,
  * On an Orin, it was from 48 rows on, by up to 1.5 times. If cuBLAS is faster than our matmul, its product should be
  * too.
  */
-inline bool prefers_gated_matmul([[maybe_unused]] const Elements<std::bfloat16_t, Device::CUDA> &weights,
-                                 const size_t rows) {
+inline bool prefers_gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &weights, const size_t rows) {
+    if (suits_few_rows(rows, weights.layout.size(), 2)) {
+        return true;
+    }
 #ifdef LOFI_HOPPER_KERNELS
     // With few rows, both take about as long as reading the weights, and cuBLAS does that a bit faster. The hardware
     // that loads tiles reads 32 bytes at once, so it reads more if rows don't start at multiples of that. For sizes
@@ -1374,6 +1516,10 @@ inline bool gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
                          const Elements<std::bfloat16_t, Device::CUDA> &x,
                          const Elements<std::bfloat16_t, Device::CUDA> &gate,
                          const Elements<std::bfloat16_t, Device::CUDA> &y) {
+    constexpr size_t kernel = find_kernel<float>("gated_multiply_few_rows_to_bf16");
+    if (multiply_few_rows(kernel, out, rows_of(x), {gate, y})) {
+        return true;
+    }
     const extent_type extents = matmul_extents(x.layout.extents(), y.layout.extents());
     const extent_type batch = batch_extents(extents);
     if (num_elements(extents) == 0 || num_elements(batch) != 1 || y.layout.rank() != 2) {
@@ -1476,22 +1622,17 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
     constexpr unsigned threads = lofi::THREADS_PER_BLOCK;
     constexpr size_t n = lofi::ATTENTION_HEAD_SIZE;
     if (num_single > 0) {
-        // At least two blocks for each core, so that all of the GPU is busy
         const size_t queries = num_single * tokens.heads;
         const size_t pairs = queries / lofi::ATTENTION_QUERIES;
-        const size_t num_parts = std::max<size_t>(1, 2 * num_cores() / pairs);
-        constexpr size_t kernel = find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts");
-        lofi::AttentionPart<float> *const no_parts = nullptr;
-        if (num_parts == 1) {
-            launch_blocks(kernel, pairs, threads, aligned_pointer(out), no_parts, tokens, num_parts, index_error());
-        } else {
-            const auto parts = Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(queries * num_parts);
-            const auto *const all_parts = static_cast<const lofi::AttentionPart<float> *>(parts.get());
-            launch_blocks(kernel, pairs * num_parts, threads, aligned_pointer(out), parts.get(), tokens, num_parts,
-                          index_error());
-            launch(find_kernel<float>(is_bf16 ? "combine_attention_of_bf16" : "combine_attention"), queries * n,
-                   aligned_pointer(out), all_parts, num_parts, queries);
-        }
+        // One block for each core. Two of them read faster, but there are also more parts to add up. With 1,000 tokens
+        // on an H100, one took 0.81 of the time for one text, 0.94 for two, and up to 1.06 for four to eight.
+        const size_t num_parts = pairs > lofi::MAX_SHARED_RESULTS
+                                     ? 1
+                                     : std::clamp<size_t>(num_cores() / pairs, 1, lofi::MAX_ATTENTION_PARTS);
+        const auto parts =
+            Memory<Device::CUDA>::allocate<lofi::AttentionPart<float>>(num_parts > 1 ? queries * num_parts : 0);
+        launch_blocks(find_kernel<float>(is_bf16 ? "attention_parts_of_bf16" : "attention_parts"), pairs * num_parts,
+                      threads, aligned_pointer(out), parts.get(), tokens, num_parts, index_error());
     }
     if (num_groups > 0) {
         // Tokens also need the keys of their neighbors, so all of them have to be in the cache first

@@ -113,6 +113,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/cuda/tile_math.hpp` | Math with whole tiles: reads the inputs of a product ahead, adds it up and writes it. The kernels in `matmul.cu` only say what happens to the tiles. |
 | `lofi/cuda/warpgroup_math.hpp` | The same for an H100: `wgmma` for the products, and hardware (TMA) that loads tiles without the threads |
 | `lofi/cuda/tensor_core.hpp` | The instructions of tensor cores, for both |
+| `lofi/cuda/parts.hpp` | For a result that several blocks compute together: finds the last block, which adds up the parts |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `lofi/json.hpp`, `lofi/safetensors.hpp` | Read the files of a model from Hugging Face |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
@@ -251,7 +252,12 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - On an H100, start rows at multiples of 32 bytes. The hardware that loads tiles reads that much at once, and other rows
   made `gated_matmul()` up to 1.5 times slower. Measure with the sizes of real models, which are multiples of 64. Random
   ones hid this at first, and led to a worse rule for choosing the kernel.
-- With few rows, a product takes about as long as reading its weights from GPU memory. No kernel can change that.
+- With few rows, a product takes about as long as reading its weights from GPU memory. Read them straight into registers,
+  and not into tiles in shared memory, and compute what comes before and after the product meanwhile, see
+  `multiply_few_rows()`. `wgmma` always computes 64 rows, and was slower for 8 rows than cuBLAS and separate kernels in
+  three of four products of Qwen3.
+- Measure products with few rows with many different weights, more than 200 MB. An H100 keeps 50 MB in its cache, and the
+  same weights again made a kernel look faster than it is in a model.
 - Look for `FCHK` in the generated code: it is the check before a division, and most jumps in the main loops came from it. If
   the divisor is different for each element and the last digit doesn't matter, use `divide_fast()`. This made
   `silu_multiply_to()` 1.35 times faster.
@@ -267,6 +273,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - A single row times a matrix, like for the next token of a text, only has to be read fast. One warp for each result, with
   four loads of 16 bytes at once in each thread, was better than tensor cores and cuBLAS, see `dot_product()`. Several
   products with the same row are faster in one kernel, because the GPU isn't busy at the end of each one.
+- A thread that needs more numbers than it can load at once waits several times, one after the other. If the GPU has room
+  for more threads, let them share the sum. On an H100, a row with 4,096 numbers times a matrix then took 0.76 of the
+  time.
 - Give a kernel each pointer as an argument of its own, or in a struct, but not in an array with an index that is only
   known at run time. The compiler then uses `LD` instead of `LDG`, which made loads up to 2 times slower.
 - `__shfl_sync()` waits for all threads in its mask. If some of them have left the loop already, the kernel never ends,
@@ -282,6 +291,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Don't write intermediate results that only the next kernel needs. Attention for one token reads each key and value once
   and keeps the scores in registers, see `attention_parts()`. This was 1.3 to 1.5 times faster than two products and
   a softmax. A kernel can read numbers that change, like a position, from GPU memory. A graph then works for all of them.
+- If several blocks share a result, let the last one that is done add up the parts, and not a second kernel, see
+  `is_last_part()`. More blocks aren't always better, because there are more parts to add up. On an H100, attention for
+  one token of one text took 7.9 instead of 13.1 us, with one block for each core and not two.
 - Count the kernels. The CPU needs 10 to 20 µs for each one, including the work for the graph, so a training step with many small ones is limited by
   the CPU. Adding a gradient in another type with one kernel, and not two, made a step with BF16 1.1 times faster.
 - `LOFI_MATMUL=tiles` or `LOFI_MATMUL=cublas` chooses between our matmul in BF16 and cuBLAS. Without it, each program measures
@@ -368,6 +380,10 @@ CPU first, then CUDA. Update this list when a step is done.
 - [x] Attention for single tokens with less work for each text: one division for a norm, and no second kernel if one block
       reads all keys of a query. On an Orin, a token of 64 texts takes 48.2 instead of 49.4 ms, and 120 texts that come at
       once get 1,790 instead of 1,730 tokens per second.
+- [x] Fewer kernels for one to 16 texts: attention for single tokens is one kernel, several warps share a long row, and
+      products of up to 16 rows include the norm before and the addition after them. On an H100, a token of one text with
+      1,024 tokens takes 0.87 instead of 1.10 ms, and one of 8 texts 1.34 instead of 1.56 ms. With 64 texts, and on an
+      Orin, nothing changes.
 - [x] The tokenizer of Qwen3, and a program that continues a text.
 - [x] CUDA graphs, which start small kernels faster. A character of Shakespeare takes 0.8 instead of 2.3 ms.
 - [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the

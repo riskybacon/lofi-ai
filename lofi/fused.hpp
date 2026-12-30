@@ -172,7 +172,8 @@ auto with_parts(const auto &x, const auto func) {
  * @brief matmul(x, weight) for up to three weights
  *
  * With BF16 and a single row, like the next token of a text, this is one kernel on the GPU. The weights then have to be
- * transposed, like the ones of Linear in a model from Hugging Face.
+ * transposed, like the ones of Linear in a model from Hugging Face. With one weight and RmsNormed, it is also one for
+ * up to 16 rows, if the weight isn't too large.
  *
  * @param x A tensor, or RmsNormed. The same kernel then also computes the norm.
  */
@@ -194,6 +195,12 @@ std::array<Tensor<product_type<In>, D>, 1 + sizeof...(More)> matmul_each(const X
         });
         if (done) {
             return outs;
+        }
+        if constexpr (!std::same_as<X, Tensor<In, D>> && sizeof...(More) == 0) {
+            if (normalize_and_matmul(outs[0].elements(), x.x.elements(), x.weight.elements(), x.eps,
+                                     weight.elements())) {
+                return outs;
+            }
         }
     }
     const auto x_in_products = x.template to<In>();
@@ -223,6 +230,12 @@ Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate, const Tenso
         });
         if (done) {
             return out;
+        }
+        if constexpr (!std::same_as<X, Tensor<In, D>> && std::same_as<To, In>) {
+            if (normalize_and_gated_matmul(out.elements(), x.x.elements(), x.weight.elements(), x.eps, gate.elements(),
+                                           weight.elements())) {
+                return out;
+            }
         }
     }
     if constexpr (!std::same_as<X, Tensor<In, D>>) {
@@ -374,7 +387,7 @@ struct TokenHeads {
  * @brief Attention for new tokens: normalize and rotate their queries and keys, put their keys and values into the
  *        cache, and collect the values of all tokens of the same text up to each one
  *
- * On the GPU, these are two kernels for the single tokens, and two for the groups. They know the positions only when
+ * On the GPU, this is one kernel for the single tokens, and two for the groups. They know the positions only when
  * they run, so a CudaGraph works for all of them. This is only possible for float, for heads with 128 elements, and if
  * an even number of queries shares each key.
  *
