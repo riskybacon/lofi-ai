@@ -254,8 +254,9 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
   ones hid this at first, and led to a worse rule for choosing the kernel.
 - With few rows, a product takes about as long as reading its weights from GPU memory. Read them straight into registers,
   and not into tiles in shared memory, and compute what comes before and after the product meanwhile, see
-  `multiply_few_rows()`. `wgmma` always computes 64 rows, and was slower for 8 rows than cuBLAS and separate kernels in
-  three of four products of Qwen3.
+  `multiply_few_rows()`. Enough cores have to read: this kernel has 8 columns in each block. Our tiles for `wgmma` have 32
+  or more, and were slower for 8 rows than cuBLAS and separate kernels in three of four products of Qwen3. That
+  `wgmma` always computes 64 rows isn't the reason, because 64 rows took the same time. Narrower tiles aren't tested yet.
 - Measure products with few rows with many different weights, more than 200 MB. An H100 keeps 50 MB in its cache, and the
   same weights again made a kernel look faster than it is in a model.
 - Look for `FCHK` in the generated code: it is the check before a division, and most jumps in the main loops came from it. If
