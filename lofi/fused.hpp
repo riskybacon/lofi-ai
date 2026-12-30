@@ -155,6 +155,7 @@ struct RmsNormed {
     Tensor<T, D> x;
     Tensor<T, D> weight;
     T eps;
+    Tensor<std::bfloat16_t, D> result = {}; //< Without elements if nothing has computed it yet, see matmul_add_normed()
 
     extent_type extents() const { return x.extents(); }
     size_t extents(const size_t axis) const { return x.extents(axis); }
@@ -164,6 +165,11 @@ struct RmsNormed {
      */
     template <std::floating_point To>
     Tensor<To, D> to() const {
+        if constexpr (std::same_as<To, std::bfloat16_t>) {
+            if (result.size() > 0) {
+                return result;
+            }
+        }
         return rms_norm_to<To>(x, weight, eps);
     }
 };
@@ -321,6 +327,32 @@ Tensor<To, D> matmul_add_gelu_to(const Tensor<In, D> &x, const Tensor<In, D> &we
 }
 
 /**
+ * @brief matmul_add(x, weight, z), for an operation that needs rms_norm() of it
+ *
+ * On the GPU with BF16, one kernel adds z and computes the norm, unless the next product can compute it faster.
+ *
+ * @param norm_weight, eps Of the norm
+ */
+template <std::floating_point In, Device D>
+RmsNormed<product_type<In>, D>
+matmul_add_normed(const Tensor<In, D> &x, const Tensor<In, D> &weight, const Tensor<product_type<In>, D> &z,
+                  const Tensor<product_type<In>, D> &norm_weight, const product_type<In> eps) {
+    check_no_grad("matmul_add_normed");
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t>) {
+        const extent_type extents = matmul_extents(x.extents(), weight.extents());
+        if (z.extents() == extents && norm_weight.extents() == extent_type{extents[extents.size() - 1]}) {
+            const auto sum = Tensor<float, D>::empty(extents);
+            const auto result = Tensor<In, D>::empty(extents);
+            if (matmul_plus_and_normalize(sum.elements(), result.elements(), x.elements(), weight.elements(),
+                                          z.elements(), norm_weight.elements(), eps)) {
+                return {sum, norm_weight, eps, result};
+            }
+        }
+    }
+    return {matmul_add(x, weight, z), norm_weight, eps};
+}
+
+/**
  * @brief A mask for new tokens after `before` others. Each may use the ones before it and itself.
  *
  * @return (num_tokens, before + num_tokens), with 0 where a token may use another one, and -infinity where not
@@ -349,6 +381,7 @@ class TokenGroups {
   public:
     Tensor<size_t, D> first; //< The first token of each group, and the end of the last one. Empty without groups.
     Tensor<size_t, D> parts; //< The same for whole parts of texts, for linear_attention()
+    Tensor<size_t, D> first_groups; //< Of each part
 
     TokenGroups() = default;
 
@@ -359,7 +392,9 @@ class TokenGroups {
     TokenGroups(const size_t num_single, const std::span<const size_t> parts) : num_single_(num_single) {
         std::vector<size_t> firsts = {num_single};
         std::vector<size_t> first_of_parts = {num_single};
+        std::vector<size_t> first_groups;
         for (size_t left : parts) {
+            first_groups.push_back(firsts.size() - 1);
             while (left > 0) {
                 const size_t count = std::min(left, lofi::ATTENTION_GROUP);
                 firsts.push_back(firsts.back() + count);
@@ -371,6 +406,7 @@ class TokenGroups {
         if (num_tokens_ > 0) {
             first = Tensor<size_t>({firsts.size()}, firsts).template to<D>();
             this->parts = Tensor<size_t>({first_of_parts.size()}, first_of_parts).template to<D>();
+            this->first_groups = Tensor<size_t>({first_groups.size()}, first_groups).template to<D>();
         }
     }
 
@@ -692,6 +728,7 @@ Tensor<T, D> linear_attention(const LinearTokens<T, D> &token, const LinearMemor
         const auto indexes = [](const Tensor<size_t, D> &x) {
             return static_cast<const size_t *>(aligned_pointer(x.elements()));
         };
+        const bool has_parts = token.groups.num_parts() > 0;
         const auto out = Tensor<T, D>::empty({tokens, value_heads, n});
         linear_attention<InProducts>(
             out.elements(),
@@ -704,13 +741,15 @@ Tensor<T, D> linear_attention(const LinearTokens<T, D> &token, const LinearMemor
                                      .rate_bias = aligned_pointer(token.rate_bias.elements()),
                                      .position = indexes(token.position),
                                      .place = indexes(token.place),
-                                     .parts = token.groups.num_parts() > 0 ? indexes(token.groups.parts) : nullptr,
+                                     .parts = has_parts ? indexes(token.groups.parts) : nullptr,
+                                     .groups = has_parts ? indexes(token.groups.first) : nullptr,
+                                     .first_groups = has_parts ? indexes(token.groups.first_groups) : nullptr,
                                      .matrices = aligned_pointer(memory.matrices.elements()),
                                      .recent = aligned_pointer(memory.recent.elements()),
                                      .num_places = memory.matrices.extents(0),
                                      .key_heads = key_heads,
                                      .value_heads = value_heads},
-            tokens - token.groups.num_tokens(), token.groups.num_parts());
+            tokens - token.groups.num_tokens(), token.groups.num_parts(), token.groups.size());
         return out;
     }
 }

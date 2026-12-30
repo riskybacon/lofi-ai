@@ -233,8 +233,8 @@ struct NewTokens {
  * These fit all sizes of Qwen3.5 and later.
  */
 inline constexpr size_t LINEAR_HEAD_SIZE = 128;
-inline constexpr size_t LINEAR_PART_COLUMNS = 64;     //< Of a matrix, for each block with parts of texts
-inline constexpr size_t LINEAR_SHARED_BYTES = 80'000; //< At most, for each of these blocks
+inline constexpr size_t LINEAR_PART_COLUMNS = 64;      //< Of a matrix, for each block with parts of texts
+inline constexpr size_t LINEAR_SHARED_BYTES = 100'000; //< At most, for each of these blocks
 inline constexpr size_t MIXED_TOKENS = 4;
 
 /**
@@ -249,15 +249,44 @@ struct NewLinearTokens {
     const T *mix;                 //< MIXED_TOKENS numbers for each channel
     const T *rate;
     const T *rate_bias;
-    const size_t *position; //< Of each token in its text
-    const size_t *place;    //< Of its text in the memory
-    const size_t *parts;    //< The first token of each part of a text, and the end of the last one
-    T *matrices;            //< A matrix for each head with values, and then the next place. Starts at 16 bytes.
-    T *recent;              //< MIXED_TOKENS rows for each place, see LinearMemory
+    const size_t *position;     //< Of each token in its text
+    const size_t *place;        //< Of its text in the memory
+    const size_t *parts;        //< The first token of each part of a text, and the end of the last one
+    const size_t *groups;       //< The same for groups of up to ATTENTION_GROUP tokens, which are pieces of the parts
+    const size_t *first_groups; //< Of each part
+    T *matrices;                //< A matrix for each head with values, and then the next place. Starts at 16 bytes.
+    T *recent;                  //< MIXED_TOKENS rows for each place, see LinearMemory
     size_t num_places;
     size_t key_heads;
     size_t value_heads;
 };
+
+/**
+ * @brief Numbers for a group of tokens and a head with values, see prepare_linear_attention()
+ */
+template <typename In>
+struct LinearFactors {
+    static constexpr size_t size = ATTENTION_GROUP;
+
+    alignas(32) In changes[size * size]; //< What each token changes, from what all tokens read
+    In results[size * size];             //< What each token gets from these changes
+    float read_key[size];
+    float read_query[size];
+    float write_key[size];
+    float decay; //< Of the matrix, for the whole group
+};
+
+/**
+ * @brief What linear attention calculates for all groups of tokens at once, before it changes the matrices
+ */
+template <typename In>
+struct PreparedLinearTokens {
+    In *rows;      //< (groups, key_heads, 2, ATTENTION_GROUP, LINEAR_HEAD_SIZE), first the queries and then the keys
+    float *values; //< (groups, value_heads, ATTENTION_GROUP, LINEAR_HEAD_SIZE), times the steps
+    LinearFactors<In> *factors; //< (groups, value_heads)
+};
+
+inline constexpr size_t MAX_NORMALIZED_SUM = 8192; //< Elements of a row, see add_and_normalize()
 
 /**
  * @brief How many results of a kernel can consist of parts from several blocks, see is_last_part()

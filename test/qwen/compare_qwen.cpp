@@ -184,6 +184,10 @@ Outputs run_layers(const QwenModel<float, device, InProducts> &model, const Tens
     const auto positions = model.positions_of(1, tokens.extents(1));
     auto h = model.embeddings(tokens);
     keep("embeddings", h);
+    const auto norm_before = [&](const size_t i) -> const auto & {
+        return i < model.blocks.size() ? model.blocks[i].attention_norm : model.norm;
+    };
+    RmsNormed<float, device> normed_h{h, norm_before(0).weight, norm_before(0).eps};
 
     for (size_t i = 0; i < model.blocks.size(); ++i) {
         const auto &block = model.blocks[i];
@@ -196,20 +200,21 @@ Outputs run_layers(const QwenModel<float, device, InProducts> &model, const Tens
             const auto attention = [&] {
                 if (block.attention) {
                     keep_heads(*block.attention, normed, name + ".self_attn", keep);
-                    const auto out = (*block.attention)(nothing, rounded, positions);
+                    const auto out = (*block.attention)(nothing, rounded, positions, block.mlp_norm).x;
                     keep(name + ".self_attn.o_proj", out);
                     return out;
                 }
                 keep_heads(*block.linear_attention, normed, positions, name + ".linear_attn", keep);
-                const auto out = (*block.linear_attention)(nothing, rounded, positions);
+                const auto out = (*block.linear_attention)(nothing, rounded, positions, block.mlp_norm).x;
                 keep(name + ".linear_attn.out_proj", out);
                 return out;
             }();
             const auto second_norm = block.mlp_norm(h + attention);
             keep(name + ".post_attention_layernorm", second_norm);
-            keep(name + ".mlp", block.mlp(nothing, second_norm.template to<InProducts>()));
+            keep(name + ".mlp", block.mlp(nothing, second_norm.template to<InProducts>(), block.mlp_norm).x);
         }
-        h = block(h, positions);
+        normed_h = block(normed_h, positions, norm_before(i + 1));
+        h = normed_h.x;
         keep(std::format("layer.{}", i), h);
     }
     h = model.norm(h);

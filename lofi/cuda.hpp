@@ -138,7 +138,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 92> kernel_operations = {"multiply_few_rows",
+inline constexpr std::array<std::string_view, 95> kernel_operations = {"multiply_few_rows",
                                                                        "normalize_and_multiply_few_rows",
                                                                        "gated_multiply_few_rows_to_bf16",
                                                                        "normalize_and_gated_multiply_few_rows_to_bf16",
@@ -207,6 +207,9 @@ inline constexpr std::array<std::string_view, 92> kernel_operations = {"multiply
                                                                        "attention_of_group_256",
                                                                        "attention_of_group_256_of_bf16",
                                                                        "linear_attention",
+                                                                       "add_and_normalize_to_bf16",
+                                                                       "prepare_linear_attention",
+                                                                       "prepare_linear_attention_of_bf16",
                                                                        "linear_attention_of_parts",
                                                                        "linear_attention_of_parts_of_bf16",
                                                                        "store_recent",
@@ -241,7 +244,7 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 29> float_kernel_operations = {
+inline constexpr std::array<std::string_view, 32> float_kernel_operations = {
     "multiply_few_rows",
     "normalize_and_multiply_few_rows",
     "gated_multiply_few_rows_to_bf16",
@@ -264,6 +267,9 @@ inline constexpr std::array<std::string_view, 29> float_kernel_operations = {
     "attention_of_group_256",
     "attention_of_group_256_of_bf16",
     "linear_attention",
+    "add_and_normalize_to_bf16",
+    "prepare_linear_attention",
+    "prepare_linear_attention_of_bf16",
     "linear_attention_of_parts",
     "linear_attention_of_parts_of_bf16",
     "store_recent",
@@ -1269,6 +1275,34 @@ T *aligned_pointer(const Elements<T, Device::CUDA> &x) {
 }
 
 /**
+ * @brief sum = a @ b + c, and normed = rms_norm(sum, weight, eps)
+ *
+ * @return Whether there is a kernel for the sum and the norm. It isn't used if a product with a few rows is faster,
+ * which includes the sum. The next product then usually includes the norm, too.
+ */
+inline bool matmul_plus_and_normalize(const Elements<float, Device::CUDA> &sum,
+                                      const Elements<std::bfloat16_t, Device::CUDA> &normed,
+                                      const Elements<std::bfloat16_t, Device::CUDA> &a,
+                                      const Elements<std::bfloat16_t, Device::CUDA> &b,
+                                      const Elements<float, Device::CUDA> &c,
+                                      const Elements<float, Device::CUDA> &weight, const float eps) {
+    const size_t n = weight.layout.size();
+    const float *const first_c = aligned_rows(c);
+    const float *const first_weight = aligned_rows(weight);
+    if (n == 0 || n % 4 != 0 || n > lofi::MAX_NORMALIZED_SUM || !first_c || !first_weight) {
+        return false;
+    }
+    const size_t rows = sum.layout.size() / n;
+    if (rows <= 1 || suits_few_rows(rows, b.layout.size(), 1)) {
+        return false;
+    }
+    add_matmul(sum, a, b, Before::Overwrite);
+    launch_blocks(find_kernel<float>("add_and_normalize_to_bf16"), rows, lofi::THREADS_PER_BLOCK, aligned_pointer(sum),
+                  aligned_pointer(normed), first_c, first_weight, n, eps);
+    return true;
+}
+
+/**
  * @brief The heads of some tokens as a pointer, and the distance from one token to the next. Throws if there are gaps
  *        between the heads of a token, or if rows don't start at multiples of 16 bytes.
  *
@@ -1694,28 +1728,37 @@ void attend_with_cache(const Elements<In, Device::CUDA> &out, const lofi::NewTok
  * Like attend_with_cache(), this can be in a CudaGraph if each token belongs to another text.
  *
  * @param num_single How many tokens are each the only new one of their text
- * @param num_parts The others are in this many parts of texts
+ * @param num_parts, num_groups The others are in this many parts of texts, and groups
  * @tparam InProducts The type of the products of matrices for these parts
  */
 template <typename InProducts>
 void linear_attention(const Elements<float, Device::CUDA> &out, const lofi::NewLinearTokens<float> &tokens,
-                      const size_t num_single, const size_t num_parts) {
+                      const size_t num_single, const size_t num_parts, const size_t num_groups) {
     if (num_single > 0) {
         launch_blocks(find_kernel<float>("linear_attention"), num_single * tokens.value_heads, lofi::THREADS_PER_BLOCK,
                       aligned_pointer(out), tokens, index_error());
     }
     if (num_parts > 0) {
-        static constexpr size_t kernel = find_kernel<float>(
-            std::is_same_v<InProducts, float> ? "linear_attention_of_parts" : "linear_attention_of_parts_of_bf16");
+        constexpr bool is_float = std::is_same_v<InProducts, float>;
+        constexpr size_t group_size = lofi::ATTENTION_GROUP * lofi::LINEAR_HEAD_SIZE;
+        const auto rows = Memory<Device::CUDA>::allocate<InProducts>(num_groups * tokens.key_heads * 2 * group_size);
+        const auto values = Memory<Device::CUDA>::allocate<float>(num_groups * tokens.value_heads * group_size);
+        const auto factors =
+            Memory<Device::CUDA>::allocate<lofi::LinearFactors<InProducts>>(num_groups * tokens.value_heads);
+        const lofi::PreparedLinearTokens<InProducts> prepared{rows.get(), values.get(), factors.get()};
+        launch_blocks(find_kernel<float>(is_float ? "prepare_linear_attention" : "prepare_linear_attention_of_bf16"),
+                      num_groups * tokens.value_heads, lofi::THREADS_PER_BLOCK, tokens, prepared);
+        static constexpr size_t kernel =
+            find_kernel<float>(is_float ? "linear_attention_of_parts" : "linear_attention_of_parts_of_bf16");
         [[maybe_unused]] static const bool is_allowed = [] {
             check_cuda(cudaFuncSetAttribute(static_cast<const void *>(get_kernel(kernel)),
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(lofi::LINEAR_SHARED_BYTES)));
             return true;
         }();
-        launch_kernel(get_kernel(kernel),
-                      num_parts * tokens.value_heads * (lofi::LINEAR_HEAD_SIZE / lofi::LINEAR_PART_COLUMNS),
-                      lofi::THREADS_PER_BLOCK, lofi::LINEAR_SHARED_BYTES, aligned_pointer(out), tokens, index_error());
+        launch_kernel(
+            get_kernel(kernel), num_parts * tokens.value_heads * (lofi::LINEAR_HEAD_SIZE / lofi::LINEAR_PART_COLUMNS),
+            lofi::THREADS_PER_BLOCK, lofi::LINEAR_SHARED_BYTES, aligned_pointer(out), tokens, prepared, index_error());
         const size_t channels = (2 * tokens.key_heads + tokens.value_heads) * lofi::LINEAR_HEAD_SIZE;
         launch(find_kernel<float>("store_recent"), num_parts * lofi::MIXED_TOKENS * channels, tokens, num_parts);
     }

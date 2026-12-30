@@ -290,6 +290,9 @@ Products:
   thread, see `dot_product()`. Several products with the same row are faster in one kernel.
 - If each step changes a matrix a little, like in linear attention, do it for a group of steps at once. What the steps of a
   group do to each other are products of small matrices, see `linear_attention_of_parts()`.
+- If steps have to wait for each other, move everything that doesn't into a kernel that does it for all steps at once, see
+  `prepare_linear_attention()`. Solving equations with a small triangular matrix is a chain of steps, too. With its inverse,
+  it is one product.
 - `LOFI_MATMUL=tiles` or `LOFI_MATMUL=cublas` chooses between our matmul in BF16 and cuBLAS. Without it, each program measures
   which one is faster on its GPU.
 

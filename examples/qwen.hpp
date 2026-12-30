@@ -336,18 +336,20 @@ struct QwenAttention : Module {
      *
      * @param before Is added to the result
      * @param x (batch, tokens, channels), after the norm. Can be RmsNormed, so that the first products compute it.
+     * @param next_norm Comes after this. The result contains it, see RmsNormed.
      * @param cache Gets the keys and values of these tokens, and has those of the tokens before them. Then the batch
      *        size is 1, but the tokens can belong to different texts. Without it, each text starts with these tokens.
      */
-    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
-                            const QwenPositions<T, D> &positions, QwenCache<T, D, InProducts> *cache = nullptr) const {
+    RmsNormed<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
+                               const QwenPositions<T, D> &positions, const RmsNorm<T, D> &next_norm,
+                               QwenCache<T, D, InProducts> *cache = nullptr) const {
         const auto [all] = matmul_each(x, queries_keys_values.weight);
         const auto new_heads = divide_heads(all);
         const auto collected =
             (cache ? collect_with_cache(new_heads, positions, *cache) : collect(new_heads, positions))
                 .view({x.extents(0), x.extents(1), heads * head_size});
-        return matmul_add(has_gates ? sigmoid_multiply_to<InProducts>(gates(all), collected) : collected,
-                          projection.weight, before);
+        return matmul_add_normed(has_gates ? sigmoid_multiply_to<InProducts>(gates(all), collected) : collected,
+                                 projection.weight, before, next_norm.weight, next_norm.eps);
     }
 
     /**
@@ -471,12 +473,14 @@ struct QwenLinearAttention : Module {
      *
      * @param memory For several texts, which can continue later. Without it, x has to be the start of each text.
      */
-    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
-                            const QwenPositions<T, D> &positions, const LinearMemory<T, D> *memory = nullptr) const {
+    RmsNormed<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
+                               const QwenPositions<T, D> &positions, const RmsNorm<T, D> &next_norm,
+                               const LinearMemory<T, D> *memory = nullptr) const {
         const auto [all] = matmul_each(x, inputs.weight);
         const auto collected = collect(all, positions, memory ? *memory : make_memory(x.extents(0)));
         const auto normed = norm(collected).view({x.extents(0), x.extents(1), value_heads * head_size});
-        return matmul_add(silu_multiply_to<InProducts>(gates(all), normed), projection.weight, before);
+        return matmul_add_normed(silu_multiply_to<InProducts>(gates(all), normed), projection.weight, before,
+                                 next_norm.weight, next_norm.eps);
     }
 
     LinearMemory<T, D> make_memory(const size_t num_places) const {
@@ -536,8 +540,10 @@ struct QwenMlp : Module {
      * @param before Is added to the result
      * @param x After the norm. Can be RmsNormed, so that the first products compute it.
      */
-    Tensor<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x) const {
-        return matmul_add(gated_matmul_to<InProducts>(x, gate_and_expand.weight), shrink.weight, before);
+    RmsNormed<T, D> operator()(const Tensor<T, D> &before, const ProductInput<InProducts, D> auto &x,
+                               const RmsNorm<T, D> &next_norm) const {
+        return matmul_add_normed(gated_matmul_to<InProducts>(x, gate_and_expand.weight), shrink.weight, before,
+                                 next_norm.weight, next_norm.eps);
     }
 
     auto members(this auto &self) { return std::tie(self.gate_and_expand, self.shrink); }
@@ -563,15 +569,15 @@ struct QwenBlock : Module {
         }
     }
 
-    Tensor<T, D> operator()(const Tensor<T, D> &x, const QwenPositions<T, D> &positions,
-                            QwenCache<T, D, InProducts> *cache = nullptr) const {
-        const auto norm = [](const Tensor<T, D> &x, const RmsNorm<T, D> &norm) {
-            return RmsNormed<T, D>{x, norm.weight, norm.eps};
-        };
-        const auto normed = norm(x, attention_norm);
-        const auto h = attention ? (*attention)(x, normed, positions, cache)
-                                 : (*linear_attention)(x, normed, positions, cache ? &cache->memory : nullptr);
-        return mlp(h, norm(h, mlp_norm));
+    /**
+     * @param x What the last block has returned
+     * @param next_norm The norm that comes after this block. Knowing it here saves a kernel.
+     */
+    RmsNormed<T, D> operator()(const RmsNormed<T, D> &x, const QwenPositions<T, D> &positions,
+                               const RmsNorm<T, D> &next_norm, QwenCache<T, D, InProducts> *cache = nullptr) const {
+        const auto h = attention ? (*attention)(x.x, x, positions, mlp_norm, cache)
+                                 : (*linear_attention)(x.x, x, positions, mlp_norm, cache ? &cache->memory : nullptr);
+        return mlp(h.x, h, next_norm);
     }
 
     auto members(this auto &self) {
@@ -619,11 +625,7 @@ struct QwenModel : Module {
      */
     Tensor<T, D> operator()(const Tensor<size_t, D> &tokens) const {
         const auto positions = positions_of(tokens.extents(0), tokens.extents(1));
-        auto h = embeddings(tokens);
-        for (const auto &block : blocks) {
-            h = block(h, positions);
-        }
-        return norm(h);
+        return norm(run_blocks(tokens, positions, nullptr).x);
     }
 
     /**
@@ -653,11 +655,24 @@ struct QwenModel : Module {
      */
     Tensor<InProducts, D> operator()(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,
                                      std::vector<QwenCache<T, D, InProducts>> &caches) const {
-        auto h = embeddings(tokens);
+        return run_blocks(tokens, positions, caches.data()).template to<InProducts>();
+    }
+
+    /**
+     * @brief What the last block returns
+     *
+     * @param caches One for each layer, or nullptr
+     */
+    RmsNormed<T, D> run_blocks(const Tensor<size_t, D> &tokens, const QwenPositions<T, D> &positions,
+                               QwenCache<T, D, InProducts> *caches) const {
+        const auto norm_before = [&](const size_t i) -> const auto & {
+            return i < blocks.size() ? blocks[i].attention_norm : norm;
+        };
+        RmsNormed<T, D> h{embeddings(tokens), norm_before(0).weight, norm_before(0).eps};
         for (size_t i = 0; i < blocks.size(); ++i) {
-            h = blocks[i](h, positions, &caches[i]);
+            h = blocks[i](h, positions, norm_before(i + 1), caches ? caches + i : nullptr);
         }
-        return rms_norm_to<InProducts>(h, norm.weight, norm.eps);
+        return h;
     }
 
     /**

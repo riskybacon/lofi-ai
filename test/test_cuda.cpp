@@ -1230,6 +1230,34 @@ void test_attend_errors() {
 }
 
 /**
+ * @brief A product, an addition and a norm, compared with separate kernels
+ */
+void test_matmul_add_normed() {
+    no_grad ng_;
+    using BF16 = std::bfloat16_t;
+    for (const size_t rows : {1, 3, 20, 33}) {
+        for (const size_t columns : {8, 12, 1024, 2560, 8192, 8196, 30}) {
+            const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
+            const auto x = randn({1, rows, 64}).to<BF16>().to<CUDA>();
+            const auto weight = randn({columns, 64}).to<BF16>().to<CUDA>().mT();
+            const auto z = randn({1, rows, columns}).to<CUDA>();
+            const auto norm_weight = randn({columns}).to<CUDA>();
+            const auto normed = matmul_add_normed(x, weight, z, norm_weight, 0.01f);
+            const auto sum = matmul_add(x, weight, z);
+            const auto near = [](const auto &x, const auto &y, const float limit) {
+                const auto difference =
+                    x.template to<float>().template to<CPU>() - y.template to<float>().template to<CPU>();
+                return (difference * difference).view({difference.size()}).max(0).values.item() < limit * limit;
+            };
+            is_equal(near(normed.x, sum, 1e-4f), true);
+            is_equal(near(normed.to<BF16>(), rms_norm_to<BF16>(sum, norm_weight, 0.01f), 0.02f), true);
+            const bool is_fused = rows > lofi::MAX_FEW_ROWS && columns % 4 == 0 && columns <= lofi::MAX_NORMALIZED_SUM;
+            is_equal(normed.result.size() > 0, is_fused);
+        }
+    }
+}
+
+/**
  * @brief Linear attention for new tokens of several texts, compared with the CPU
  */
 template <typename InProducts>
@@ -1527,6 +1555,7 @@ int main(int, char **argv) {
     test_attend_with_cache<std::bfloat16_t, 128>();
     test_attend_with_cache<std::bfloat16_t, 256>();
     test_attend_errors();
+    test_matmul_add_normed();
     test_linear_attention<float>();
     test_linear_attention<std::bfloat16_t>();
     test_graph();

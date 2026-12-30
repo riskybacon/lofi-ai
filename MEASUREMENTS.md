@@ -116,6 +116,23 @@ How long everything took before and after a step of the plan. Times on a GPU wit
 - Linear attention that computes 16 tokens of a prompt at once took 49 instead of 147 µs for 128 tokens on an H100, with 48
   heads. Its first version took 81 µs: the rows of its tiles were a multiple of 128 bytes apart, and it calculated and
   checked the address of each input separately.
+- Now one kernel prepares all groups of 16 tokens at the same time, and only what needs the matrix is done for one group
+  after the other. Linear attention of one layer on an Orin, in BF16 and without the rest of the model:
+
+  | Tokens | 8 key and 24 value heads | 16 key and 48 value heads |
+  | --- | --- | --- |
+  | 128 | 141 instead of 225 µs | 272 instead of 428 µs |
+  | 512 | 363 instead of 735 µs | 686 instead of 1,488 µs |
+  | 4 texts with 128 | 441 instead of 831 µs | 819 instead of 1,607 µs |
+
+  Up to 16 tokens are only one group. They take about as long as before, but these measurements vary by 30 µs. A prompt of
+  Qwen3.5-0.8B with 128 tokens takes 15.8 instead of 16.9 ms.
+
+  On an H100, with 48 heads, 128 tokens take 31 instead of 55 µs, 512 tokens 82 instead of 181 µs, and 4 texts with 128
+  tokens 81 instead of 155 µs.
+- One kernel adds the result of a layer and normalizes the sum, instead of two. On an Orin, this makes at most 1% of a
+  difference, which is about as much as the measurements vary. On an H100, it takes 3.6 µs for 128 tokens, 128 times for each
+  step, and makes a token of 8 to 64 texts 0.5 to 0.6 ms faster, see below.
 
 ## Qwen3.8-27B
 
@@ -145,3 +162,22 @@ part of the model and without its cache for prompts.
   products take as long as in vLLM. What is left are small kernels: vLLM adds and normalizes in one.
 - For 128 tokens of a prompt, linear attention takes 49 µs for each layer, and 17 µs in vLLM. Most of the rest is preparing
   the queries, keys and values: 3,600 of 8,100 clock cycles for each 16 tokens, on an Orin.
+
+After linear attention got a kernel that prepares all groups, and one kernel adds and normalizes, all three ran on another
+H100 on the same day. This GPU was about 2% faster, so don't compare these numbers with the table above:
+
+| | Before | After | vLLM |
+| --- | --- | --- | --- |
+| A prompt with 128 tokens | 26.4 ms | 24.4 ms | 24.8 ms |
+| A token of one text with 1,024 tokens | 18.92 ms | 18.92 ms | 19.02 ms |
+| The same with 4,096 tokens | 19.06 ms | 19.06 ms | 19.10 ms |
+| A token of 8 texts | 20.87 ms | 20.41 ms | 20.23 ms |
+| A token of 32 texts | 24.59 ms | 24.13 ms | 23.79 ms |
+| A token of 64 texts | 29.81 ms | 29.17 ms | 29.06 ms |
+| 96 requests at once, at most 32 running | 860 tokens/s | 888 tokens/s | 908 tokens/s |
+| 4 new requests per second: median time to the first token | 45 ms | 40 ms | 60 ms |
+| The same: 99% of the times between two tokens are below | 60 ms | 54 ms | 32 ms |
+
+- "Before" has the rule that uses cuBLAS for the gated product. The requests ran once, everything else twice, except for vLLM.
+- Of the 24.6 ms for a prompt with 128 tokens in a profile, the GPU is idle for 1.5 ms. The two kernels of linear attention
+  take 1.1 ms, and the products of the gates, which are kernels of their own next to cuBLAS, 1.0 ms.
