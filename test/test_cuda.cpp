@@ -868,6 +868,54 @@ void test_gated_matmul() {
 }
 
 /**
+ * @brief A product, a bias and GELU are one kernel. It has to round only once.
+ *
+ * The numbers are small multiples of 1/8, so all sums are exact, and their order doesn't matter.
+ */
+void test_matmul_add_gelu() {
+    no_grad ng_;
+    using Bf16 = std::bfloat16_t;
+    std::mt19937 gen(42); // Its own, so that the tests after this one get the same numbers as without it
+    const auto eighths = [&gen](const extent_type &extents) {
+        return (Tensor<size_t>::randint(0, 9, extents, gen).to<float>() / 8 - 0.5f).to<Bf16>().to<CUDA>();
+    };
+    const auto check = [](const auto &x, const auto &weight, const auto &bias) {
+        const auto expected = gelu(matmul_add(x, weight, bias));
+        is_equal(matmul_add_gelu_to<Bf16>(x, weight, bias).template to<CPU>(),
+                 expected.template to<Bf16>().template to<CPU>());
+        is_equal(matmul_add_gelu_to<float>(x, weight, bias).template to<CPU>(), expected.template to<CPU>());
+    };
+    // Whole tiles, parts of them, and enough rows for small and large tiles
+    for (const size_t rows : {1, 2, 63, 64, 65, 200, 513}) {
+        for (const auto &[k, columns] :
+             {std::pair<size_t, size_t>{8, 8}, {64, 33}, {72, 64}, {100, 200}, {256, 3072}, {1024, 130}}) {
+            const auto weight = eighths({k, columns});
+            const auto bias = eighths({columns}).to<float>();
+            check(eighths({rows, k}), weight, bias);
+            check(eighths({1, rows, k}), weight, bias);
+        }
+    }
+    // A batch, whose rows are joined
+    check(eighths({3, 70, 96}), eighths({96, 200}), eighths({200}).to<float>());
+    // Parts of larger matrices, with starts that are aligned or aren't, and a bias with gaps
+    const auto numbers = eighths({300, 400});
+    const auto more = eighths({300, 2}).to<float>();
+    for (const size_t first : {0, 8, 3}) {
+        const auto x = numbers.slice({{5, 205}, {first, first + 96}});
+        const auto weight = numbers.slice({{200, 296}, {first + 96, first + 296}});
+        check(x, weight, more.slice({{first, first + 200}}).select(1, 0));
+        check(x, weight, more.view({600}).slice({{first, first + 200}}));
+        check(x, numbers.slice({{0, 200}, {first, first + 96}}).mT(), more.view({600}).slice({{0, 200}}));
+    }
+    // A batch whose rows can't be joined, a bias that has to be broadcast, and nothing at all
+    check(numbers.view({3, 100, 400}).slice({{0, 3}, {0, 50}}), eighths({400, 40}), eighths({40}).to<float>());
+    check(numbers, eighths({400, 40}), eighths({1}).to<float>());
+    check(eighths({5, 0}), eighths({0, 40}), eighths({40}).to<float>());
+    check(eighths({0, 8}), eighths({8, 40}), eighths({40}).to<float>());
+    throws_exception(std::invalid_argument, matmul_add_gelu_to<Bf16>(numbers, numbers, more.view({600})));
+}
+
+/**
  * @brief Products that normalize their row first give the same as a norm and then a product
  */
 void test_normalized_products() {
@@ -1294,6 +1342,7 @@ int main(int, char **argv) {
     test_fused<double>();
     test_products_with_vector();
     test_gated_matmul();
+    test_matmul_add_gelu();
     test_normalized_products();
     test_argmax_of_long_rows();
     test_attend_with_cache<float>();

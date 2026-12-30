@@ -43,6 +43,10 @@ class CudaGraph {
         cublas_handle();
         index_error();
         prefers_tiled_products();
+#ifdef LOFI_HOPPER_KERNELS
+        hopper_matmul_add_gelu_kernels();
+        hopper_gated_matmul_kernels();
+#endif
         Memory<Device::CUDA>::allocate<char>(1);
 
         // The default stream can't be recorded

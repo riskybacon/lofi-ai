@@ -107,7 +107,12 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
 | `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |
-| `lofi/cuda/kernels.cu` | The kernels, the only code that `nvcc` compiles |
+| `lofi/cuda/kernels.cu` | The kernels, except the ones for products of large matrices |
+| `lofi/cuda/matmul.cu` | The kernels for those, with tensor cores |
+| `lofi/cuda/matmul_hopper.cu` | Some of them again for an H100, whose tensor cores have other instructions. `nvcc` compiles only these three files. |
+| `lofi/cuda/tile_math.hpp` | Math with whole tiles: reads the inputs of a product ahead, adds it up and writes it. The kernels in `matmul.cu` only say what happens to the tiles. |
+| `lofi/cuda/warpgroup_math.hpp` | The same for an H100: `wgmma` for the products, and hardware (TMA) that loads tiles without the threads |
+| `lofi/cuda/tensor_core.hpp` | The instructions of tensor cores, for both |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `lofi/json.hpp`, `lofi/safetensors.hpp` | Read the files of a model from Hugging Face |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
@@ -170,12 +175,16 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   default is `Device::CPU`. Mixing devices, or reading elements of a GPU tensor with `at()` or an
   iterator, doesn't compile. `item()` waits for the GPU and copies one value. A model on another
   device has another type, so it is a new model that gets a copy of the parameters.
-- **`nvcc` only compiles kernels.** They are in `.cu` files that include `lofi/shared/` and nothing else
-  of the library. g++ compiles everything else, and starts the kernels by name with the CUDA runtime
+- **`nvcc` only compiles kernels.** They are in the `.cu` files of `lofi/cuda/`, which only include that folder and
+  `lofi/shared/`. g++ compiles everything else, and starts the kernels by name with the CUDA runtime
   API (`cudaLibraryLoadFromFile()`, `cudaLibraryGetKernel()`, `cudaLaunchKernel()`). A kernel therefore has to
   exist for each formula and element type that is used on the GPU. `kernel_operations` has all of them, so
   using another one doesn't compile. The first kernel that starts loads all of them, and throws if one
   is missing. Everything else of the library is still in headers, but doesn't have to be.
+- **An H100 has kernels of its own**, compiled for `sm_90a`, which no other GPU can run. CMake adds them if it finds an
+  H100, or with `-DLOFI_GPU=sm_90`, and defines `LOFI_HOPPER_KERNELS`. The CPU describes each matrix for the hardware that
+  loads it, with one function of the driver, see `describe_matrix()`. If it can't load a matrix, the other kernels do the
+  work. So far, only fused products have such a kernel, because cuBLAS is faster for a product alone.
 - **Kernels get layouts as arguments.** This was as fast as reading them from GPU memory, or faster,
   unless a CUDA graph is replayed with other layouts.
 - **GPU tensors are in device memory** from the pool of CUDA (`cudaMallocAsync`). The graph creates
@@ -223,20 +232,26 @@ friend Tensor operator*(const Tensor &x, const Tensor &y) {
 - Read neighbors in GPU memory with one instruction, like `float4`, if their address allows it. This was up to 4
   times faster.
 - Start all loads from GPU memory before using the first result, because a thread waits at the first use. Reading
-  the next tile while the tensor cores work on this one, see `TileCopy` in `lofi/cuda/kernels.cu`, made a matmul up
+  the next tile while the tensor cores work on this one, see `TileCopy` in `lofi/cuda/tile_math.hpp`, made a matmul up
   to 2 times faster. If a kernel is slow, look at the generated code with `cuobjdump -sass`.
 - Registers decide how many threads a matmul with tensor cores should have: every GPU so far has 65,536 of them per
   core. A block with 128 threads that fill them was up to 1.5 times faster for large matrices than one with 512.
+- In a kernel, don't put an array and what the main loop calculates addresses from into the same object. The compiler then
+  calculates them again in each step. This made large matmuls up to 1.07 times slower, see `for_each_tile()`.
 - Go through tiles with `tiles.along<1>(row)`, and not with an index. An index calculates each address again with 64-bit
   multiplications, and the iterator only adds.
 - Don't take loaded numbers apart before they are needed, because that also waits for them. Count the instructions of
   the main loop: calculating addresses and masks took longer than the tensor cores.
-- Blocks that run at the same time should read the same tiles, see `matmul()` in `lofi/cuda/kernels.cu`. Going through the
+- Blocks that run at the same time should read the same tiles, see `matmul()` in `lofi/cuda/matmul.cu`. Going through the
   results in squares and not in rows made large matmuls up to 1.1 times faster.
 - If several products have the same input, join their weights, and use slices of the result. One product for the queries,
   keys and values of Qwen3 took 0.9 of the time of three on an Orin, for up to 64 rows.
 - Divide once, and then multiply with the reciprocal. A division in a kernel is a call of a slow function. Dividing each
   element by the same root took a third of the time that attention needs for a new token without earlier ones.
+- On an H100, start rows at multiples of 32 bytes. The hardware that loads tiles reads that much at once, and other rows
+  made `gated_matmul()` up to 1.5 times slower. Measure with the sizes of real models, which are multiples of 64. Random
+  ones hid this at first, and led to a worse rule for choosing the kernel.
+- With few rows, a product takes about as long as reading its weights from GPU memory. No kernel can change that.
 - Look for `FCHK` in the generated code: it is the check before a division, and most jumps in the main loops came from it. If
   the divisor is different for each element and the last digit doesn't matter, use `divide_fast()`. This made
   `silu_multiply_to()` 1.35 times faster.
@@ -308,8 +323,14 @@ CPU first, then CUDA. Update this list when a step is done.
       at least 128 rows, and cuBLAS for longer ones. For 10,000 random sizes, this was 5% slower than the best choice on
       average, and always using cuBLAS 34%. On an A100, cuBLAS was faster for 244 of 250 sizes, so a program measures
       both when it uses them for the first time, see `prefers_tiled_products()`.
-- [ ] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
-      can't do that.
+- [x] Fuse it with what comes after it, like adding the bias and GELU. This is why we have our own `matmul`: cuBLAS
+      can't do that. On an Orin, writing text with 768 channels, 12 layers and a context of 256 takes 8.3 instead of 9.5 ms
+      per token. Training doesn't use it, because it has no gradients.
+- [x] The fused products for an H100 with `wgmma` and TMA, see `lofi/cuda/warpgroup_math.hpp`. For sizes like in models, matmul
+      with bias and GELU takes 0.63 of the time of cuBLAS and separate kernels, and the gated product 0.82 to 0.89, from 33 rows on
+      if it is large. With 240 requests at once, Qwen3-0.6B writes 17,360 instead of 16,510 tokens per second. A single
+      text doesn't get faster.
+- [ ] The same for Blackwell (B200), whose tensor cores have other instructions again (`tcgen05`).
 - [x] A GPT that trains and writes text on the GPU with `float`, compared with the CPU and PyTorch
 - [x] The same with matrix products in BF16, and weights that stay `float`. On an Orin, a training step with
       Shakespeare takes 7.0 instead of 7.6 ms.

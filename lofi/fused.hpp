@@ -273,6 +273,24 @@ Tensor<To, D> gated_matmul_to(const X &x, const Tensor<In, D> &gate_and_weight) 
 }
 
 /**
+ * @brief gelu(matmul_add(x, weight, bias)).to<To>(), the first part of an MLP
+ *
+ * On the GPU, this is one kernel if everything except the bias is in BF16.
+ */
+template <std::floating_point To, std::floating_point In, Device D>
+Tensor<To, D> matmul_add_gelu_to(const Tensor<In, D> &x, const Tensor<In, D> &weight,
+                                 const Tensor<product_type<In>, D> &bias) {
+    check_no_grad("matmul_add_gelu_to");
+    if constexpr (D == Device::CUDA && std::same_as<In, std::bfloat16_t> && std::same_as<To, In>) {
+        const auto out = Tensor<To, D>::empty(matmul_extents(x.extents(), weight.extents()));
+        if (matmul_add_gelu(out.elements(), x.elements(), weight.elements(), bias.elements())) {
+            return out;
+        }
+    }
+    return copy_to<To>(gelu(matmul_add(x, weight, bias)));
+}
+
+/**
  * @brief A mask for new tokens after `before` others. Each may use the ones before it and itself.
  *
  * @return (num_tokens, before + num_tokens), with 0 where a token may use another one, and -infinity where not

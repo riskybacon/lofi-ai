@@ -83,13 +83,14 @@ inline constexpr unsigned THREADS_PER_BLOCK = 256;
  * fast on a GPU, so benchmark/matmul_tiles.cpp compares them.
  */
 struct MatmulTiles {
-    size_t block;     //< The rows and columns of the result that each block of threads computes
+    size_t rows; //< The part of the result that each block of threads computes
+    size_t columns;
     unsigned threads; //< In each block
     size_t warp_rows; //< The part of it that each warp computes
     size_t warp_columns;
 };
 
-inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 128, 32, 32};
+inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 64, 128, 32, 32};
 
 /**
  * @brief For large results, because each element is read only half as often
@@ -97,7 +98,58 @@ inline constexpr MatmulTiles SMALL_MATMUL_TILES{64, 128, 32, 32};
  * There are few threads, but each has so many sums in its registers that two blocks fill all registers of a core.
  * With few blocks, a part of the GPU is idle, and the small ones are faster.
  */
-inline constexpr MatmulTiles LARGE_MATMUL_TILES{128, 128, 64, 64};
+inline constexpr MatmulTiles LARGE_MATMUL_TILES{128, 128, 128, 64, 64};
+
+/**
+ * @brief The same for gated_matmul(), whose blocks compute two products. They have as many sums as the ones above.
+ */
+inline constexpr MatmulTiles SMALL_GATED_TILES{64, 32, 128, 32, 16};
+inline constexpr MatmulTiles LARGE_GATED_TILES{128, 64, 128, 64, 32};
+
+/**
+ * @brief The same for the kernels in matmul_hopper.cu, where four warps multiply together
+ *
+ * In tiles, warp_rows and warp_columns are the part that these four compute.
+ */
+struct HopperTiles {
+    MatmulTiles tiles;
+    unsigned stages;   //< The number of input tiles in shared memory at once
+    double round_time; //< How long blocks that fill the GPU take, compared with the first shape. Measured on an H100.
+    size_t num_weights = 1; //< How many products with the same input a block computes
+
+    /**
+     * @brief What a block needs: the tiles of all inputs, a barrier for each stage, a bias, and 1 KB for each warp to
+     *        write its results. This is too much to be reserved by the kernel itself, so the CPU asks for it.
+     */
+    constexpr size_t shared_bytes() const {
+        const size_t bytes = (tiles.rows + num_weights * tiles.columns) * 128 * stages + tiles.threads / 32 * 1024 +
+                             tiles.columns * sizeof(float) + stages * sizeof(uint64_t);
+        return (bytes + 1023) / 1024 * 1024;
+    }
+};
+
+/**
+ * @brief The small ones are faster if there are few results, and the large ones read each input less often. With 35
+ *        sizes on an H100, choosing the best of these three took 1.002 times as long as the best of 11 shapes.
+ */
+inline constexpr HopperTiles HOPPER_TILES[] = {
+    {{64, 64, 128, 64, 64}, 4, 1}, {{64, 128, 128, 64, 128}, 4, 1.1}, {{256, 128, 512, 64, 128}, 4, 2}};
+
+/**
+ * @brief The same for gated_matmul(). For 72 sizes, the best of these three took 1.003 times as long as the best of
+ * eight.
+ */
+inline constexpr HopperTiles HOPPER_GATED_TILES[] = {
+    {{64, 32, 128, 64, 32}, 4, 1, 2}, {{64, 64, 128, 64, 64}, 4, 1.1, 2}, {{128, 128, 256, 64, 128}, 4, 2, 2}};
+
+/**
+ * @brief Describes a matrix in GPU memory for the hardware of an H100 that loads tiles, see hopper::start_load()
+ *
+ * Only the CPU can create it, and only the hardware can read it. CUDA calls it CUtensorMap.
+ */
+struct alignas(128) TensorMap {
+    uint64_t opaque[16];
+};
 
 /**
  * @brief A matrix whose rows are all multiplied with the same vector, which gives one result for each row

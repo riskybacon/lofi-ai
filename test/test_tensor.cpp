@@ -383,6 +383,7 @@ void test_fused() {
     throws_exception(std::logic_error, matmul_each(x, x));
     throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x, x));
     throws_exception(std::logic_error, gated_matmul_to<Bf16>(x, x));
+    throws_exception(std::logic_error, matmul_add_gelu_to<Bf16>(x, x, one));
 
     no_grad ng_;
     is_equal(rms_norm_to<Bf16>(x, one, 0.f), rms_norm(x, one, 0.f).to<Bf16>());
@@ -404,6 +405,7 @@ void test_fused() {
     is_equal(gated_matmul_to<Bf16>(x, joined), gated_matmul_to<Bf16>(x, gate, weight));
     is_equal(gated_matmul_to<Bf16>(x.view({2, 1, 2}), joined), gated_matmul_to<Bf16>(x.view({2, 1, 2}), gate, weight));
     throws_exception(std::invalid_argument, gated_matmul_to<Bf16>(x, joined.slice({{0, 2}, {0, 3}})));
+    is_equal(matmul_add_gelu_to<Bf16>(x, x, one), gelu(matmul(x, x) + one).to<Bf16>());
     // A norm that belongs to the product
     const RmsNormed<float, Device::CPU> normed{x, one, 0.5f};
     const auto [nx] = matmul_each(normed, x);

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include <cublas_v2.h>
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 
 #include <lofi/blas.hpp>
@@ -135,9 +136,9 @@ struct Memory<Device::CUDA> {
 };
 
 /**
- * @brief The operations that have a kernel in lofi/cuda/kernels.cu, for each type in kernel_types
+ * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 76> kernel_operations = {"accumulate_float",
+inline constexpr std::array<std::string_view, 78> kernel_operations = {"accumulate_float",
                                                                        "accumulate_double",
                                                                        "accumulate_bf16",
                                                                        "sum",
@@ -197,6 +198,8 @@ inline constexpr std::array<std::string_view, 76> kernel_operations = {"accumula
                                                                        "attention_of_group_of_bf16",
                                                                        "gated_matmul_to_bf16",
                                                                        "large_gated_matmul_to_bf16",
+                                                                       "matmul_add_gelu_to_bf16",
+                                                                       "large_matmul_add_gelu_to_bf16",
                                                                        "multiply_with_vector",
                                                                        "gated_multiply_with_vector",
                                                                        "gated_multiply_with_vector_to_bf16",
@@ -224,7 +227,7 @@ inline constexpr std::array<std::string_view, 11> bf16_kernel_operations = {
 /**
  * @brief Operations that only have a kernel for float
  */
-inline constexpr std::array<std::string_view, 15> float_kernel_operations = {"aligned_rms_normalize",
+inline constexpr std::array<std::string_view, 17> float_kernel_operations = {"aligned_rms_normalize",
                                                                              "aligned_rms_normalize_to_bf16",
                                                                              "normalize_and_multiply",
                                                                              "normalize_and_gated_multiply",
@@ -238,7 +241,9 @@ inline constexpr std::array<std::string_view, 15> float_kernel_operations = {"al
                                                                              "attention_of_group",
                                                                              "attention_of_group_of_bf16",
                                                                              "gated_matmul_to_bf16",
-                                                                             "large_gated_matmul_to_bf16"};
+                                                                             "large_gated_matmul_to_bf16",
+                                                                             "matmul_add_gelu_to_bf16",
+                                                                             "large_matmul_add_gelu_to_bf16"};
 
 using kernel_types = std::tuple<float, double, std::bfloat16_t>;
 inline constexpr std::array<std::string_view, std::tuple_size_v<kernel_types>> kernel_type_names = {"float", "double",
@@ -307,8 +312,11 @@ consteval size_t find_kernel(const std::string_view operation) {
  */
 inline cudaKernel_t get_kernel(const size_t i) {
     static const auto kernels = [] {
-        cudaLibrary_t library = nullptr;
-        check_cuda(cudaLibraryLoadFromFile(&library, LOFI_KERNELS, nullptr, nullptr, 0, nullptr, nullptr, 0));
+        // The files of lofi/cuda, compiled by CMake to the folder LOFI_KERNELS
+        std::array<cudaLibrary_t, 2> libraries{};
+        for (size_t i = 0; const auto *const file : {LOFI_KERNELS "/kernels.fatbin", LOFI_KERNELS "/matmul.fatbin"}) {
+            check_cuda(cudaLibraryLoadFromFile(&libraries[i++], file, nullptr, nullptr, 0, nullptr, nullptr, 0));
+        }
         std::array<cudaKernel_t, num_kernels> kernels{};
         for (size_t i = 0; i < kernels.size(); ++i) {
             const auto operation = kernel_operations[i / kernel_type_names.size()];
@@ -317,7 +325,9 @@ inline cudaKernel_t get_kernel(const size_t i) {
                 continue;
             }
             const auto name = std::format("{}_{}", operation, type);
-            if (cudaLibraryGetKernel(&kernels[i], library, name.c_str()) != cudaSuccess) {
+            if (std::ranges::none_of(libraries, [&](const cudaLibrary_t library) {
+                    return cudaLibraryGetKernel(&kernels[i], library, name.c_str()) == cudaSuccess;
+                })) {
                 throw std::runtime_error(std::format("there is no kernel {} in {}", name, LOFI_KERNELS));
             }
         }
@@ -329,16 +339,28 @@ inline cudaKernel_t get_kernel(const size_t i) {
 /**
  * @brief Start a kernel
  *
- * @param args Must have exactly the types of the parameters in kernels.cu, because CUDA doesn't check them
+ * @param shared_bytes Shared memory for each block, in addition to what the kernel reserves itself
+ * @param args Must have exactly the types of the parameters in lofi/cuda, because CUDA doesn't check them
  */
 template <typename... Args>
-void launch_blocks(const size_t kernel, const size_t blocks, const unsigned threads, Args... args) {
+void launch_kernel(const cudaKernel_t kernel, const size_t blocks, const unsigned threads, const size_t shared_bytes,
+                   Args... args) {
     if (blocks > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument(std::format("{} blocks of threads are too many for a kernel", blocks));
     }
     std::array<void *, sizeof...(Args)> pointers = {&args...};
-    check_cuda(cudaLaunchKernel(static_cast<const void *>(get_kernel(kernel)), dim3(static_cast<unsigned>(blocks)),
-                                dim3(threads), pointers.data(), 0, cuda_stream()));
+    check_cuda(cudaLaunchKernel(static_cast<const void *>(kernel), dim3(static_cast<unsigned>(blocks)), dim3(threads),
+                                pointers.data(), shared_bytes, cuda_stream()));
+}
+
+/**
+ * @brief The same for a kernel from kernel_operations
+ *
+ * @param args Must have exactly the types of the parameters in lofi/cuda, because CUDA doesn't check them
+ */
+template <typename... Args>
+void launch_blocks(const size_t kernel, const size_t blocks, const unsigned threads, Args... args) {
+    launch_kernel(get_kernel(kernel), blocks, threads, 0, args...);
 }
 
 /**
@@ -358,10 +380,10 @@ inline size_t num_cores() {
  *
  * This depends on the number of cores, and on the registers and the shared memory that the kernel needs.
  */
-inline size_t max_active_blocks(const cudaKernel_t kernel, const unsigned threads) {
+inline size_t max_active_blocks(const cudaKernel_t kernel, const unsigned threads, const size_t shared_bytes = 0) {
     int blocks_per_core = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_core, static_cast<const void *>(kernel),
-                                                             static_cast<int>(threads), 0));
+                                                             static_cast<int>(threads), shared_bytes));
     return num_cores() * static_cast<size_t>(blocks_per_core);
 }
 
@@ -642,7 +664,7 @@ lofi::MatrixView<T> matrix_view(const Elements<T, Device::CUDA> &x, const extent
 }
 
 /**
- * @brief How many rows of tiles the blocks of a matmul with tensor cores compute at once, see matmul() in kernels.cu
+ * @brief How many rows of tiles the blocks of a matmul with tensor cores compute at once, see matmul() in matmul.cu
  *
  * @param active_blocks How many of them run at the same time
  */
@@ -654,12 +676,36 @@ inline unsigned matmul_group_rows(const size_t active_blocks) {
  * @brief The number of blocks for num matrices with m x n results
  */
 inline size_t num_matmul_blocks(const lofi::MatmulTiles &tiles, const size_t num, const size_t m, const size_t n) {
-    const auto count = [&](const size_t extent) { return (extent + tiles.block - 1) / tiles.block; };
-    return num * count(m) * count(n);
+    const auto count = [](const size_t extent, const size_t size) { return (extent + size - 1) / size; };
+    return num * count(m, tiles.rows) * count(n, tiles.columns);
 }
 
 /**
- * @brief Start a matmul with tensor cores, with the tiles that are probably faster. See matmul() in kernels.cu.
+ * @brief Start a kernel of matmul.cu with small or with large tiles
+ *
+ * @tparam Small, Large The numbers of the kernels
+ * @param num How many matrices there are, with m x n results
+ * @param prefers_small Whether the small tiles are probably faster. It gets the number of rounds for both, because one
+ *                      that isn't full takes about as long.
+ * @param args What the kernels need, except the number of rows of a group, which is their last argument
+ */
+template <size_t Small, size_t Large>
+void launch_tiles(const lofi::MatmulTiles &small, const lofi::MatmulTiles &large, const size_t num, const size_t m,
+                  const size_t n, const auto &prefers_small, const auto &...args) {
+    static const size_t active_small = max_active_blocks(get_kernel(Small), small.threads);
+    static const size_t active_large = max_active_blocks(get_kernel(Large), large.threads);
+    const size_t small_blocks = num_matmul_blocks(small, num, m, n);
+    const size_t large_blocks = num_matmul_blocks(large, num, m, n);
+    if (prefers_small((small_blocks + active_small - 1) / active_small,
+                      (large_blocks + active_large - 1) / active_large)) {
+        launch_blocks(Small, small_blocks, small.threads, args..., matmul_group_rows(active_small));
+    } else {
+        launch_blocks(Large, large_blocks, large.threads, args..., matmul_group_rows(active_large));
+    }
+}
+
+/**
+ * @brief Start a matmul with tensor cores, with the tiles that are probably faster. See matmul() in matmul.cu.
  *
  * @tparam Small The number of the kernel with SMALL_MATMUL_TILES
  * @tparam Large The same for LARGE_MATMUL_TILES
@@ -669,23 +715,13 @@ template <size_t Small, size_t Large, typename T, typename In>
 void launch_matmul(const lofi::MatrixView<T> &out, const lofi::MatrixView<const In> &a,
                    const lofi::MatrixView<const In> &b, const size_t num, const size_t m, const size_t n,
                    const size_t k) {
-    const auto num_blocks = [&](const lofi::MatmulTiles &tiles) { return num_matmul_blocks(tiles, num, m, n); };
-    const auto start = [&](const size_t kernel, const lofi::MatmulTiles &tiles, const size_t active_blocks) {
-        launch_blocks(kernel, num_blocks(tiles), tiles.threads, out, a, b, matmul_group_rows(active_blocks));
-    };
     // Large blocks read each element less often, which doesn't help if the sums are short. Otherwise, the number of
-    // rounds decides, because a round that isn't full takes about as long. A round of large blocks takes a bit longer
-    // than one of small blocks. For 1,000 random sizes on an Orin, this was about 1% slower than the best choice on
-    // average.
-    static const size_t active_small = max_active_blocks(get_kernel(Small), lofi::SMALL_MATMUL_TILES.threads);
-    static const size_t active_large = max_active_blocks(get_kernel(Large), lofi::LARGE_MATMUL_TILES.threads);
-    const size_t small_rounds = (num_blocks(lofi::SMALL_MATMUL_TILES) + active_small - 1) / active_small;
-    const size_t large_rounds = (num_blocks(lofi::LARGE_MATMUL_TILES) + active_large - 1) / active_large;
-    if (k <= lofi::LARGE_MATMUL_TILES.block || 4 * small_rounds < 5 * large_rounds) {
-        start(Small, lofi::SMALL_MATMUL_TILES, active_small);
-    } else {
-        start(Large, lofi::LARGE_MATMUL_TILES, active_large);
-    }
+    // rounds decides. A round of large blocks takes a bit longer than one of small blocks. For 1,000 random sizes on an
+    // Orin, this was about 1% slower than the best choice on average.
+    const auto prefers_small = [k](const size_t small_rounds, const size_t large_rounds) {
+        return k <= lofi::LARGE_MATMUL_TILES.rows || 4 * small_rounds < 5 * large_rounds;
+    };
+    launch_tiles<Small, Large>(lofi::SMALL_MATMUL_TILES, lofi::LARGE_MATMUL_TILES, num, m, n, prefers_small, out, a, b);
 }
 
 /**
@@ -981,20 +1017,30 @@ inline double measure_tiled_products() {
 }
 
 /**
+ * @brief The environment variable LOFI_MATMUL: "tiles" for our kernels, "cublas", or "" to let the program choose
+ */
+inline std::string_view matmul_choice() {
+    static const std::string choice = [] {
+        const char *const value = std::getenv("LOFI_MATMUL");
+        const std::string name = value ? value : "";
+        if (value && name != "tiles" && name != "cublas") {
+            throw std::invalid_argument(std::format("LOFI_MATMUL has to be tiles or cublas, and not {}", name));
+        }
+        return name;
+    }();
+    return choice;
+}
+
+/**
  * @brief Whether matmul in BF16 uses our kernels for the sizes that suit them, or always cuBLAS
  *
  * This depends on the GPU, so the first call measures it. The answer stays the same until the program ends, because
- * the results of both are rounded differently. The environment variable LOFI_MATMUL, which can be "tiles" or "cublas",
- * chooses without a measurement.
+ * the results of both are rounded differently. The environment variable LOFI_MATMUL chooses without a measurement.
  */
 inline bool prefers_tiled_products() {
     static const bool prefers = [] {
-        if (const char *const choice = std::getenv("LOFI_MATMUL")) {
-            const std::string_view name = choice;
-            if (name != "tiles" && name != "cublas") {
-                throw std::invalid_argument(std::format("LOFI_MATMUL has to be tiles or cublas, and not {}", name));
-            }
-            return name == "tiles";
+        if (!matmul_choice().empty()) {
+            return matmul_choice() == "tiles";
         }
         // On an Orin, this was 0.84 to 0.93 in 70 processes. On an A100, where cuBLAS is faster for almost all sizes,
         // our kernels took 1.2 to 1.5 times as long for similar ones.
@@ -1135,15 +1181,187 @@ inline void check_index_error() {
     }
 }
 
+#ifdef LOFI_HOPPER_KERNELS // CMake defines it if the kernels are for an H100
+
+/**
+ * @brief The kernels of matmul_hopper.cu for one operation, with a shape for each
+ */
+template <size_t N>
+struct HopperKernels {
+    const lofi::HopperTiles (&shapes)[N];
+    std::array<cudaKernel_t, N> kernels{};
+    std::array<size_t, N> active_blocks{}; //< See max_active_blocks()
+
+    HopperKernels(const std::string_view name, const lofi::HopperTiles (&shapes)[N]) : shapes(shapes) {
+        static const cudaLibrary_t library = [] {
+            cudaLibrary_t library = nullptr;
+            check_cuda(cudaLibraryLoadFromFile(&library, LOFI_KERNELS "/matmul_hopper.fatbin", nullptr, nullptr, 0,
+                                               nullptr, nullptr, 0));
+            return library;
+        }();
+        for (size_t i = 0; i < N; ++i) {
+            const size_t bytes = shapes[i].shared_bytes();
+            check_cuda(cudaLibraryGetKernel(&kernels[i], library, std::format("{}_{}", name, i).c_str()));
+            check_cuda(cudaFuncSetAttribute(static_cast<const void *>(kernels[i]),
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+            active_blocks[i] = max_active_blocks(kernels[i], shapes[i].tiles.threads, bytes);
+        }
+    }
+
+    /**
+     * @brief The number of the shape that is probably the fastest for a result with this size
+     *
+     * With too few blocks to fill the GPU, the time gets shorter, but only down to a part of it.
+     */
+    size_t choose(const size_t rows, const size_t columns) const {
+        std::array<double, N> time{};
+        for (size_t i = 0; i < N; ++i) {
+            const auto blocks = static_cast<double>(num_matmul_blocks(shapes[i].tiles, 1, rows, columns));
+            time[i] = shapes[i].round_time * std::max(0.4, blocks / static_cast<double>(active_blocks[i]));
+        }
+        return static_cast<size_t>(std::ranges::min_element(time) - time.begin());
+    }
+
+    /**
+     * @brief Start the kernel with this shape
+     */
+    template <typename... Args>
+    void launch(const size_t shape, const lofi::MatrixView<std::bfloat16_t> &out, const Args &...args) const {
+        const auto &tiles = shapes[shape].tiles;
+        launch_kernel(kernels[shape], num_matmul_blocks(tiles, 1, out.matrix.extents(0), out.matrix.extents(1)),
+                      tiles.threads, shapes[shape].shared_bytes(), out, args...,
+                      matmul_group_rows(active_blocks[shape]));
+    }
+};
+
+/**
+ * @brief The first call of each loads its kernels
+ */
+inline const auto &hopper_matmul_add_gelu_kernels() {
+    static const HopperKernels kernels("matmul_add_gelu_to_bf16", lofi::HOPPER_TILES);
+    return kernels;
+}
+inline const auto &hopper_gated_matmul_kernels() {
+    static const HopperKernels kernels("gated_matmul_to_bf16", lofi::HOPPER_GATED_TILES);
+    return kernels;
+}
+
+/**
+ * @brief Describe a matrix for the hardware that loads tiles, in boxes with 128 bytes from each of box_rows rows
+ *
+ * @return Nothing if it can't load this matrix, for example because rows overlap
+ */
+inline std::optional<lofi::TensorMap> describe_matrix(const lofi::MatrixView<const std::bfloat16_t> &x,
+                                                      const size_t box_rows) {
+    constexpr size_t max_extent = size_t{1} << 31;
+    constexpr size_t max_stride = size_t{1} << 40;
+    const size_t rows = x.matrix.extents(0);
+    const size_t columns = x.matrix.extents(1);
+    // The distance to a second row doesn't matter if there is none, but has to be a valid number
+    const ssize_t distance = rows == 1 ? static_cast<ssize_t>(columns + 7) / 8 * 8 : x.matrix.strides(0);
+    if (!x.has_aligned_rows() || distance < static_cast<ssize_t>(columns) || rows > max_extent ||
+        columns > max_extent || static_cast<size_t>(distance) * sizeof(std::bfloat16_t) >= max_stride) {
+        return std::nullopt;
+    }
+    // Through the runtime library, so that programs don't have to link to the driver
+    static const auto encode = [] {
+        void *function = nullptr;
+        cudaDriverEntryPointQueryResult status{};
+        check_cuda(
+            cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &function, 12000, cudaEnableDefault, &status));
+        if (status != cudaDriverEntryPointSuccess) {
+            throw std::runtime_error("the driver has no function cuTensorMapEncodeTiled");
+        }
+        return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(function);
+    }();
+    static_assert(sizeof(CUtensorMap) == sizeof(lofi::TensorMap) && alignof(CUtensorMap) <= alignof(lofi::TensorMap));
+    // The first dimension is the one whose elements are next to each other
+    const std::array<cuuint64_t, 2> extents = {columns, rows};
+    const std::array<cuuint64_t, 1> strides = {static_cast<size_t>(distance) * sizeof(std::bfloat16_t)};
+    const std::array<cuuint32_t, 2> box = {128 / sizeof(std::bfloat16_t), static_cast<cuuint32_t>(box_rows)};
+    const std::array<cuuint32_t, 2> steps = {1, 1};
+    lofi::TensorMap map{};
+    const CUresult error =
+        encode(reinterpret_cast<CUtensorMap *>(&map), CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, extents.size(),
+               const_cast<std::bfloat16_t *>(x.first(0, 0, 0)), extents.data(), strides.data(), box.data(),
+               steps.data(), CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (error != CUDA_SUCCESS) {
+        throw std::runtime_error(std::format("cuTensorMapEncodeTiled: error {}", static_cast<int>(error)));
+    }
+    return map;
+}
+
+/**
+ * @brief matmul_add_gelu() on an H100, where this is faster than cuBLAS and separate kernels
+ *
+ * @param bias Without gaps
+ * @return Whether it started a kernel. If not, others are faster, or the hardware can't load x or weight.
+ */
+inline bool hopper_matmul_add_gelu(const lofi::MatrixView<std::bfloat16_t> &out,
+                                   const lofi::MatrixView<const std::bfloat16_t> &x,
+                                   const lofi::MatrixView<const std::bfloat16_t> &weight, const float *const bias) {
+    const size_t m = out.matrix.extents(0);
+    const size_t n = out.matrix.extents(1);
+    // For few rows, most of the time is reading the weight, and a large one is faster with cuBLAS
+    if (m <= 16 && x.matrix.extents(1) * n >= 6'000'000) {
+        return false;
+    }
+    // For 405 sizes on an H100, this took 1.01 times as long as the best choice on average
+    const auto &kernels = hopper_matmul_add_gelu_kernels();
+    const size_t shape = kernels.choose(m, n);
+    const auto x_map = describe_matrix(x, kernels.shapes[shape].tiles.rows);
+    const auto weight_map = describe_matrix(weight, 128 / sizeof(std::bfloat16_t));
+    if (!x_map || !weight_map) {
+        return false;
+    }
+    kernels.launch(shape, out, *x_map, *weight_map, x.matrix.extents(1), bias);
+    return true;
+}
+
+/**
+ * @brief gated_matmul() on an H100
+ *
+ * @param gate, y Transposed in memory
+ * @return Whether the hardware can load the inputs
+ */
+inline bool hopper_gated_matmul(const lofi::MatrixView<std::bfloat16_t> &out,
+                                const lofi::MatrixView<const std::bfloat16_t> &x,
+                                const lofi::MatrixView<const std::bfloat16_t> &gate,
+                                const lofi::MatrixView<const std::bfloat16_t> &y) {
+    const auto &kernels = hopper_gated_matmul_kernels();
+    const size_t shape = kernels.choose(out.matrix.extents(0), out.matrix.extents(1));
+    const auto &tiles = kernels.shapes[shape].tiles;
+    const auto x_map = describe_matrix(x, tiles.rows);
+    const auto gate_map = describe_matrix(gate, tiles.columns);
+    const auto y_map = describe_matrix(y, tiles.columns);
+    if (!x_map || !gate_map || !y_map) {
+        return false;
+    }
+    kernels.launch(shape, out, *x_map, *gate_map, *y_map, x.matrix.extents(1));
+    return true;
+}
+
+#endif
+
 /**
  * @brief Whether gated_matmul() is probably faster than one product for the gate and the weight, and then SiLU
  *
  * On an Orin, it was from 48 rows on, by up to 1.5 times. If cuBLAS is faster than our matmul, its product should be
  * too.
  */
-inline bool prefers_gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> & /* gate and weight */,
+inline bool prefers_gated_matmul([[maybe_unused]] const Elements<std::bfloat16_t, Device::CUDA> &weights,
                                  const size_t rows) {
+#ifdef LOFI_HOPPER_KERNELS
+    // With few rows, both take about as long as reading the weights, and cuBLAS does that a bit faster. The hardware
+    // that loads tiles reads 32 bytes at once, so it reads more if rows don't start at multiples of that. For sizes
+    // that are multiples of 64, like in most models, this took 0.82 to 0.89 of the time of cuBLAS on average.
+    const bool whole_reads = weights.layout.strides(1) * sizeof(std::bfloat16_t) % 32 == 0;
+    const bool large = weights.layout.size() >= 3'000'000;
+    return matmul_choice() != "cublas" && (!large || rows > (whole_reads ? 32 : 300));
+#else
     return rows >= 48 && prefers_tiled_products();
+#endif
 }
 
 /**
@@ -1174,29 +1392,70 @@ inline bool gated_matmul(const Elements<std::bfloat16_t, Device::CUDA> &out,
         return false;
     }
     const size_t rows = extents[extents.size() - 2];
+#ifdef LOFI_HOPPER_KERNELS
+    if (matmul_choice() != "cublas" && hopper_gated_matmul(out_view, x_view, gate_view, y_view)) {
+        return true;
+    }
+#endif
     // With fewer rows, most of each tile is empty. Separate kernels then took 3% less time per token for 8 and 16 texts
     // of Qwen3 on an A100, and the same on an Orin.
     if (rows < 48) {
         return false;
     }
-    const size_t columns = 2 * extents[extents.size() - 1]; // Of both products, which share the tiles
-    constexpr size_t small = find_kernel<float>("gated_matmul_to_bf16");
-    constexpr size_t large = find_kernel<float>("large_gated_matmul_to_bf16");
-    static const size_t active_small = max_active_blocks(get_kernel(small), lofi::SMALL_MATMUL_TILES.threads);
-    static const size_t active_large = max_active_blocks(get_kernel(large), lofi::LARGE_MATMUL_TILES.threads);
-    const size_t small_blocks = num_matmul_blocks(lofi::SMALL_MATMUL_TILES, 1, rows, columns);
-    const size_t large_blocks = num_matmul_blocks(lofi::LARGE_MATMUL_TILES, 1, rows, columns);
-    const size_t small_rounds = (small_blocks + active_small - 1) / active_small;
-    const size_t large_rounds = (large_blocks + active_large - 1) / active_large;
-    // Like in launch_matmul(). For the sizes of Qwen3 and 2 to 1,024 rows on an Orin, this chose the faster tiles,
-    // except for 96 rows, which took 1.1 times as long.
-    if (2 * small_rounds < 3 * large_rounds) {
-        launch_blocks(small, small_blocks, lofi::SMALL_MATMUL_TILES.threads, out_view, x_view, gate_view, y_view,
-                      matmul_group_rows(active_small));
-    } else {
-        launch_blocks(large, large_blocks, lofi::LARGE_MATMUL_TILES.threads, out_view, x_view, gate_view, y_view,
-                      matmul_group_rows(active_large));
+    // For the sizes of Qwen3 and 2 to 1,024 rows on an Orin, this chose the faster tiles, except for 96 rows, which
+    // took 1.1 times as long.
+    const auto prefers_small = [](const size_t small_rounds, const size_t large_rounds) {
+        return 2 * small_rounds < 3 * large_rounds;
+    };
+    launch_tiles<find_kernel<float>("gated_matmul_to_bf16"), find_kernel<float>("large_gated_matmul_to_bf16")>(
+        lofi::SMALL_GATED_TILES, lofi::LARGE_GATED_TILES, 1, rows, extents[extents.size() - 1], prefers_small, out_view,
+        x_view, gate_view, y_view);
+    return true;
+}
+
+/**
+ * @brief out = gelu(x @ weight + bias) with tensor cores, as one kernel
+ *
+ * @return Whether there is a fast kernel for this. It needs rows that start at multiples of 16 bytes, a weight that
+ * isn't transposed in memory, a bias without gaps, and all rows of x in one matrix.
+ */
+inline bool matmul_add_gelu(const Elements<std::bfloat16_t, Device::CUDA> &out,
+                            const Elements<std::bfloat16_t, Device::CUDA> &x,
+                            const Elements<std::bfloat16_t, Device::CUDA> &weight,
+                            const Elements<float, Device::CUDA> &bias) {
+    const size_t k = x.layout.extents(x.layout.rank() - 1);
+    const size_t n = out.layout.extents(out.layout.rank() - 1);
+    if (out.layout.size() == 0 || k == 0 || weight.layout.rank() != 2 || bias.layout.extents() != extent_type{n} ||
+        !bias.layout.is_compact()) {
+        return false;
     }
+    const size_t m = out.layout.size() / n;
+    const auto x_layout = x.layout.view({m, k});
+    const auto out_layout = out.layout.view({m, n});
+    if (!x_layout || !out_layout || matmul_choice() == "cublas") {
+        return false;
+    }
+    using In = const std::bfloat16_t;
+    const auto x_view = matrix_view(Elements<In, Device::CUDA>{x.data, *x_layout}, {});
+    const auto weight_view = matrix_view(Elements<In, Device::CUDA>{weight.data, weight.layout}, {});
+    const auto out_view = matrix_view(Elements<std::bfloat16_t, Device::CUDA>{out.data, *out_layout}, {});
+    const auto *const first_bias = static_cast<const float *>(bias.data + bias.layout.offset());
+#ifdef LOFI_HOPPER_KERNELS
+    if (hopper_matmul_add_gelu(out_view, x_view, weight_view, first_bias)) {
+        return true;
+    }
+#endif
+    if (!x_view.has_aligned_rows() || !weight_view.has_aligned_rows() || !prefers_tiled_products()) {
+        return false;
+    }
+    // For 384 to 1,600 columns of x and 2 to 4,096 rows on an Orin, this chose the faster tiles. Large ones that are
+    // partly empty are slow, probably because GELU makes their code large.
+    const auto prefers_small = [k](const size_t small_rounds, const size_t large_rounds) {
+        return k <= 512 || large_rounds == 1 || 5 * small_rounds < 8 * large_rounds;
+    };
+    launch_tiles<find_kernel<float>("matmul_add_gelu_to_bf16"), find_kernel<float>("large_matmul_add_gelu_to_bf16")>(
+        lofi::SMALL_MATMUL_TILES, lofi::LARGE_MATMUL_TILES, 1, m, n, prefers_small, out_view, x_view, weight_view,
+        first_bias);
     return true;
 }
 

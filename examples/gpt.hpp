@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 
+#include <lofi/fused.hpp>
 #include <lofi/nn.hpp>
 
 /**
@@ -30,6 +31,12 @@ struct Block : Module {
 
     Tensor<T, D> operator()(const Tensor<T, D> &x, const Tensor<T, D> &mask) const {
         const auto h = x + attention(attention_norm(x), mask);
+        if (no_grad_) {
+            // The same, but one operation if nothing needs its gradient
+            const auto x_mlp = mlp_norm(h).template to<InProducts>();
+            const auto weight = expand.weight.template to<InProducts>();
+            return h + shrink(matmul_add_gelu_to<InProducts>(x_mlp, weight, *expand.bias));
+        }
         return h + shrink(gelu(expand(mlp_norm(h))));
     }
 

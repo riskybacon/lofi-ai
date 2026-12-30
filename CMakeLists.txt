@@ -30,11 +30,20 @@ if(CUDAToolkit_FOUND AND TARGET CUDA::cublas)
     endif()
     set(LOFI_GPU ${LOFI_GPU} CACHE STRING "The GPU to compile kernels for, like sm_87 or native")
 
+    # An H100 also has instructions that no later GPU understands. nvcc only knows them with another name for it.
+    set(GPU_VERSION ${LOFI_GPU})
+    if(LOFI_GPU STREQUAL native)
+        execute_process(COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+            OUTPUT_VARIABLE GPU_VERSION ERROR_QUIET)
+    endif()
+
     # Compiles the kernels in SOURCE to the file OUTPUT, with a target called NAME
-    file(GLOB_RECURSE KERNEL_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/lofi/shared/*.hpp ${PROJECT_SOURCE_DIR}/lofi/cuda/*.cu)
+    file(GLOB_RECURSE KERNEL_SOURCES CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/lofi/shared/*.hpp
+        ${PROJECT_SOURCE_DIR}/lofi/cuda/*.hpp ${PROJECT_SOURCE_DIR}/lofi/cuda/*.cu)
+    set(KERNEL_TARGET -arch=${LOFI_GPU})
     function(add_kernels NAME SOURCE OUTPUT)
         add_custom_command(OUTPUT ${OUTPUT}
-            COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -std=c++23 -arch=${LOFI_GPU} -ccbin ${CMAKE_CXX_COMPILER}
+            COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -std=c++23 ${KERNEL_TARGET} -ccbin ${CMAKE_CXX_COMPILER}
                 --expt-relaxed-constexpr -Werror all-warnings -I${LOFI_INCLUDE_DIR}
                 -fatbin ${SOURCE} -o ${OUTPUT}
             DEPENDS ${SOURCE} ${KERNEL_SOURCES} ${ARGN}
@@ -43,11 +52,21 @@ if(CUDAToolkit_FOUND AND TARGET CUDA::cublas)
         add_custom_target(${NAME} DEPENDS ${OUTPUT})
     endfunction()
 
-    set(KERNELS ${PROJECT_BINARY_DIR}/kernels.fatbin)
-    add_kernels(kernels ${PROJECT_SOURCE_DIR}/lofi/cuda/kernels.cu ${KERNELS})
+    # lofi/cuda.hpp has the same list. These are two files, so that make can compile them at the same time.
     add_library(lofi_cuda INTERFACE)
-    add_dependencies(lofi_cuda kernels)
-    target_compile_definitions(lofi_cuda INTERFACE LOFI_KERNELS="${KERNELS}")
+    foreach(KERNELS kernels matmul)
+        add_kernels(${KERNELS} ${PROJECT_SOURCE_DIR}/lofi/cuda/${KERNELS}.cu ${PROJECT_BINARY_DIR}/${KERNELS}.fatbin)
+        add_dependencies(lofi_cuda ${KERNELS})
+    endforeach()
+    if(GPU_VERSION MATCHES "^(9\\.0|sm_90a?)")
+        set(KERNEL_TARGET -gencode arch=compute_90a,code=sm_90a)
+        add_kernels(matmul_hopper ${PROJECT_SOURCE_DIR}/lofi/cuda/matmul_hopper.cu
+            ${PROJECT_BINARY_DIR}/matmul_hopper.fatbin)
+        set(KERNEL_TARGET -arch=${LOFI_GPU}) # For all other kernels
+        add_dependencies(lofi_cuda matmul_hopper)
+        target_compile_definitions(lofi_cuda INTERFACE LOFI_HOPPER_KERNELS)
+    endif()
+    target_compile_definitions(lofi_cuda INTERFACE LOFI_KERNELS="${PROJECT_BINARY_DIR}")
     target_link_libraries(lofi_cuda INTERFACE CUDA::cublas CUDA::cudart)
 else()
     message(STATUS "Building without the GPU, because there is no nvcc 13.3 or newer, or no cuBLAS")

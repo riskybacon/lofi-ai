@@ -31,7 +31,7 @@ struct Shape {
     unsigned group_rows = 1;
 
     size_t num_blocks(const size_t rows, const size_t columns) const {
-        return ((rows + tiles.block - 1) / tiles.block) * ((columns + tiles.block - 1) / tiles.block);
+        return num_matmul_blocks(tiles, 1, rows, columns);
     }
 
     template <typename In>
@@ -55,9 +55,9 @@ struct Shape {
  * @param type The end of the names of the kernels: float or bf16
  */
 std::vector<Shape> load_shapes(const std::string &type) {
-#define SHAPE(BLOCK, THREADS, ROWS, COLUMNS)                                                                           \
-    Shape { {BLOCK, THREADS, ROWS, COLUMNS}, "tiles_" #BLOCK "_" #THREADS "_" #ROWS "_" #COLUMNS }                     \
-    ,
+#define SHAPE(ROWS, COLUMNS, THREADS, WARP_ROWS, WARP_COLUMNS)                                                         \
+    Shape({ROWS, COLUMNS, THREADS, WARP_ROWS, WARP_COLUMNS},                                                           \
+          "tiles_" #ROWS "_" #COLUMNS "_" #THREADS "_" #WARP_ROWS "_" #WARP_COLUMNS),
     std::vector<Shape> shapes = {TILE_SHAPES(SHAPE)};
 #undef SHAPE
     cudaLibrary_t library = nullptr;
@@ -115,9 +115,10 @@ void compare(const std::string &type) {
         int blocks = 0;
         check_cuda(
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, static_cast<int>(shape.tiles.threads), 0));
-        const auto &[block, threads, rows, columns] = shape.tiles;
-        std::cout << std::format("{:<12}{:>9}{:>12}{:>24}{:>16}\n", std::format("{0} x {0}", block), threads,
-                                 std::format("{} x {}", rows, columns), attributes.numRegs, blocks);
+        const lofi::MatmulTiles &tiles = shape.tiles;
+        std::cout << std::format("{:<12}{:>9}{:>12}{:>24}{:>16}\n", std::format("{} x {}", tiles.rows, tiles.columns),
+                                 tiles.threads, std::format("{} x {}", tiles.warp_rows, tiles.warp_columns),
+                                 attributes.numRegs, blocks);
     }
 
     struct Case {
@@ -145,7 +146,8 @@ void compare(const std::string &type) {
     };
     std::cout << std::format("\n{:<22}", "sizes");
     for (const Shape &shape : shapes) {
-        std::cout << std::format("{:>10}", std::format("{}/{}", shape.tiles.block, shape.tiles.threads));
+        std::cout << std::format("{:>12}",
+                                 std::format("{}x{}/{}", shape.tiles.rows, shape.tiles.columns, shape.tiles.threads));
     }
     std::cout << "\n";
     for (const auto &[m, k, n] : cases) {
@@ -159,7 +161,7 @@ void compare(const std::string &type) {
         const auto out = CudaTensor<float>::empty({m, n});
         std::cout << std::format("{:<22}", std::format("{} x {} x {}", m, k, n));
         for (const double time : median_times(shapes, out, a, b)) {
-            std::cout << std::format("{:>10.1f}", time);
+            std::cout << std::format("{:>12.1f}", time);
         }
         std::cout << std::endl;
     }
