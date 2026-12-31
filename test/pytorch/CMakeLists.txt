@@ -1,6 +1,6 @@
 add_executable(test_pytorch_equivalence EXCLUDE_FROM_ALL test_pytorch_equivalence.cpp)
-target_include_directories(test_pytorch_equivalence PRIVATE ${INCLUDE_DIRS} ${CMAKE_BINARY_DIR}/test/pytorch)
-target_link_libraries(test_pytorch_equivalence PRIVATE ${OpenBLAS_LIBRARIES})
+target_include_directories(test_pytorch_equivalence PRIVATE ${CMAKE_BINARY_DIR}/test/pytorch)
+target_link_libraries(test_pytorch_equivalence PRIVATE lofi::ai)
 
 add_test(NAME make_pytorch_fixtures
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_SOURCE_DIR}/test/pytorch/make_tensors.py ${CMAKE_SOURCE_DIR}/examples/names.txt ${CMAKE_BINARY_DIR}/test/pytorch/data
@@ -21,8 +21,8 @@ add_test(NAME test_pytorch_equivalence
 set_tests_properties(test_pytorch_equivalence PROPERTIES FIXTURES_REQUIRED test_pytorch_equivalence_executable)
 
 add_executable(test_pytorch_equivalence_bn EXCLUDE_FROM_ALL test_pytorch_equivalence_bn.cpp)
-target_include_directories(test_pytorch_equivalence_bn PRIVATE ${INCLUDE_DIRS} ${CMAKE_BINARY_DIR}/test/pytorch)
-target_link_libraries(test_pytorch_equivalence_bn PRIVATE ${OpenBLAS_LIBRARIES})
+target_include_directories(test_pytorch_equivalence_bn PRIVATE ${CMAKE_BINARY_DIR}/test/pytorch)
+target_link_libraries(test_pytorch_equivalence_bn PRIVATE lofi::ai)
 
 add_test(NAME make_pytorch_fixtures_bn
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_SOURCE_DIR}/test/pytorch/make_tensors_bn.py ${CMAKE_SOURCE_DIR}/examples/names.txt ${CMAKE_BINARY_DIR}/test/pytorch/data_bn
@@ -44,25 +44,22 @@ set_tests_properties(test_pytorch_equivalence_bn PROPERTIES FIXTURES_REQUIRED te
 
 # Compares Tensor with PyTorch on random programs
 add_executable(run_programs run_programs.cpp)
-target_include_directories(run_programs PRIVATE ${INCLUDE_DIRS})
-target_link_libraries(run_programs PRIVATE ${OpenBLAS_LIBRARIES})
+target_link_libraries(run_programs PRIVATE lofi::ai)
 add_test(NAME compare_random_programs
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs>
 )
 
 # The same on the GPU, with the operations that have kernels
-if(TARGET lofi_cuda)
+if(TARGET lofi::cuda)
     add_executable(run_programs_on_gpu run_programs.cpp)
-    target_include_directories(run_programs_on_gpu PRIVATE ${INCLUDE_DIRS})
-    target_link_libraries(run_programs_on_gpu PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+    target_link_libraries(run_programs_on_gpu PRIVATE lofi::cuda)
     target_compile_definitions(run_programs_on_gpu PRIVATE RUN_ON_GPU)
     add_test(NAME compare_random_programs_on_gpu
         COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs_on_gpu> --gpu
     )
 
     add_executable(train_gpt_on_gpu train_gpt.cpp)
-    target_include_directories(train_gpt_on_gpu PRIVATE ${INCLUDE_DIRS})
-    target_link_libraries(train_gpt_on_gpu PRIVATE ${OpenBLAS_LIBRARIES} lofi_cuda)
+    target_link_libraries(train_gpt_on_gpu PRIVATE lofi::cuda)
     target_compile_definitions(train_gpt_on_gpu PRIVATE RUN_ON_GPU)
     add_test(NAME compare_training_on_gpu
         COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_training.py $<TARGET_FILE:train_gpt_on_gpu> ${CMAKE_SOURCE_DIR}/examples/names.txt
@@ -72,8 +69,7 @@ endif()
 
 # Compares the training of a GPT with PyTorch
 add_executable(train_gpt train_gpt.cpp)
-target_include_directories(train_gpt PRIVATE ${INCLUDE_DIRS})
-target_link_libraries(train_gpt PRIVATE ${OpenBLAS_LIBRARIES})
+target_link_libraries(train_gpt PRIVATE lofi::ai)
 add_test(NAME compare_training
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_training.py $<TARGET_FILE:train_gpt> ${CMAKE_SOURCE_DIR}/examples/names.txt
 )

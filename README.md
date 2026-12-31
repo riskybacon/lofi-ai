@@ -125,9 +125,20 @@ python3 ../test/pytorch/compare_random_programs.py ./test/pytorch/run_programs 7
 
 See MACOS.md for MacOS specific instructions.
 
-To use the library in your own program, include its headers and link to OpenBLAS.
-Compile with `-std=c++23 -O3 -fopenmp -fno-math-errno`. The last one lets the
-compiler use vector instructions for square roots, which makes `Adam` faster.
+To use the library in your own project, add its folder in CMake:
+
+```cmake
+add_subdirectory(path/to/lofi-ai lofi-ai)
+target_link_libraries(my_program PRIVATE lofi::ai)
+```
+
+With `FetchContent`, CMake can also download it. A program that uses the GPU links to
+`lofi::cuda` instead, which only exists if CMake finds an `nvcc` with C++23 and
+cuBLAS. `test/dependency` is a small example.
+
+Without CMake, include the headers and link to OpenBLAS. Compile with
+`-std=c++23 -O3 -fopenmp -fno-math-errno`. The last one lets the compiler use
+vector instructions for square roots, which makes `Adam` faster.
 
 ### ⏱️ Performance
 
