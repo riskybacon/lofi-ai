@@ -4,6 +4,9 @@ A C++23 machine learning library that I write to learn how frameworks work. It s
 read like [micrograd](https://github.com/karpathy/micrograd), behave like PyTorch, and later run on
 CUDA. A `Tensor` has up to five dimensions.
 
+[lofi-llm](https://github.com/riskybacon/lofi-llm) runs Qwen3 to 3.8 with this library. It is a repository of its own, so
+that each can be tested without the other, and uses one commit of this one.
+
 `README.md` describes the project. `PYTORCH.md` lists every difference from PyTorch. `MEASUREMENTS.md` has the numbers
 behind the rules in this file. Read it before you tune a kernel, or change a rule that chooses one, and add new results
 there and not here.
@@ -45,9 +48,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   the `.hpp` and `.cpp` files that you changed.
 - To check each commit of a branch, starting after `BASE`:
   `git rebase --exec 'cmake --build build -j && ctest --test-dir build -LE pytorch' BASE`
-- `ctest --test-dir build -L qwen` compares Qwen3 with the version of Hugging Face. It needs the model and the outputs of
-  that version, in a folder that `-DQWEN_ORACLE=...` gives to CMake, and is skipped without it. `-DQWEN35_ORACLE=...` is
-  the same for Qwen3.5-0.8B-Base. `test/qwen/compare_qwen.cpp` says what is in them. Use `-j 3`, because the CPU is slow.
+- lofi-llm compares whole models with Hugging Face. If such a test finds a bug in this library, fix it here, with a small
+  test that doesn't need a model. A change to `lofi/fused.hpp` or its kernels should also pass the tests there.
 - For memory errors, compile one test with sanitizers:
 
   ```bash
@@ -67,10 +69,6 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
 - `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
   views. Run it before and after a change to their formulas or to `compute_rows()`.
-- `build/benchmark/qwen_tokens` measures how fast Qwen3 reads a prompt and writes tokens on the GPU. It needs the folder
-  of the model. With `8 64` after it, it also writes 8 and then 64 texts at once.
-- `build/benchmark/qwen_requests` measures Qwen3 while texts of different lengths come and go, like in a server. It needs the
-  folder of the model, and a file that says when each text comes and how long it is.
 - `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
   compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
 - `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
@@ -104,7 +102,7 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
-| `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients |
+| `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients. Most of them are for language models, like attention with a cache. |
 | `lofi/optim.hpp` | `Adam` |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
@@ -121,11 +119,6 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
-| `examples/qwen.hpp` | Qwen3 and Qwen3.5 to 3.8, language models whose weights come from Hugging Face |
-| `examples/qwen_generator.hpp` | Continues several texts at once with Qwen3. It remembers the keys and values, and uses a `CudaGraph` on the GPU. |
-| `examples/qwen_tokenizer.hpp`, `examples/unicode.hpp` | Divides a text into the tokens of Qwen3 |
-| `examples/unicode_tables.hpp` | Kinds of characters. Created by `examples/make_unicode_tables.py`, so don't change it by hand. |
-| `examples/qwen.cpp` | A program that continues a text with Qwen3 |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
 | `examples/device.hpp` | The device of a program, and the type for its matrix products. CMake compiles the GPTs again for the GPU, with `float` and with BF16. |
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
@@ -134,8 +127,6 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
-| `test/qwen/compare_qwen.cpp` | Each layer of Qwen3 and Qwen3.5, and the text that it writes, compared with Hugging Face |
-| `test/qwen/compare_tokenizer.cpp` | The tokens of many texts, with every Unicode character, compared with Hugging Face |
 
 ## Design decisions
 
@@ -315,16 +306,10 @@ CPU first, then CUDA. Update this list when a step is done, and write its result
 - [x] Fused kernels for softmax, layer norm and `Adam`, and a faster `exp` for softmax on the CPU. Only for `float`:
       `Tensor::exp()` still uses `std::exp`.
 - [x] Training with products in BF16 and weights in `float`, and weights in BF16 for writing text
-- [x] Qwen3-0.6B from Hugging Face, with its tokenizer, a cache, and the same results. The small GPTs don't have a cache,
-      because they add the position to each token, so it would only work until the context is full.
-- [x] Several texts at once with Qwen3, which come and go at any time, with long prompts in parts
+- [x] Reading models from Hugging Face, and kernels for language models: attention with a cache, linear attention
 - [x] Fused products for an H100 with `wgmma` and TMA, see `lofi/cuda/warpgroup_math.hpp`
-- [x] Qwen3.5-0.8B, with the same results as Hugging Face. Three of four layers have linear attention: a head stores what it
-      knows about a text in a matrix.
-- [x] Qwen3.8-27B, which has the same layers, on an H100, with the same results as Hugging Face
+- [x] Qwen3 to 3.8 moved to lofi-llm
 - [ ] The fused products for Blackwell (B200), whose tensor cores have other instructions again (`tcgen05`).
 - [ ] FP16, whose range is smaller. The `eps` of `Adam` is 0 in it.
-- [ ] Write text in a loop on the GPU: a CUDA graph with a condition, started once, that also chooses the tokens. It needs a
-      cache with a fixed size, and tensors that stay at the same address.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to change while
       they are here.

@@ -84,22 +84,8 @@ With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu input.txt` do the sam
 Jetson AGX Orin, Shakespeare then takes about 1.5 minutes. `./names_gpt_on_gpu_bf16` and `./gpt_on_gpu_bf16` multiply
 matrices with 16-bit floats, which is faster for larger models and just as accurate.
 
-`./qwen` continues a text with [Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base), a language model with
-600 million parameters. Download it first, which needs 1.2 GB:
-
-```bash
-mkdir qwen3
-for file in config.json tokenizer.json model.safetensors; do
-  curl -L -o qwen3/$file https://huggingface.co/Qwen/Qwen3-0.6B-Base/resolve/main/$file
-done
-./qwen qwen3 "The capital of France is" 50
-```
-
-On a Jetson AGX Orin, `./qwen_on_gpu_bf16` writes 127 tokens per second, `./qwen_on_gpu` 63, and `./qwen` 8 on the CPU.
-
-It also works with the text part of Qwen3.5 and later models, like
-[Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base), which writes 106 tokens per second there. Download all
-of their `.safetensors` files to the same folder.
+[lofi-llm](https://github.com/riskybacon/lofi-llm) is an application of this library. It runs Qwen3 to 3.8, language
+models with up to 27 billion parameters, and gives the same results as the version of Hugging Face.
 
 4. Test, from the `build` directory
 ```bash

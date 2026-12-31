@@ -10,15 +10,12 @@ target_link_libraries(gpt PRIVATE lofi::ai)
 add_executable(names_gpt names_gpt.cpp)
 target_link_libraries(names_gpt PRIVATE lofi::ai)
 
-add_executable(qwen qwen.cpp)
-target_link_libraries(qwen PRIVATE lofi::ai)
-
 add_executable(one_layer one_layer.cpp)
 target_link_libraries(one_layer PRIVATE lofi::ai)
 
 # The same programs on the GPU, and with matrix products in BF16
 if(TARGET lofi::cuda)
-    foreach(EXAMPLE gpt names_gpt qwen)
+    foreach(EXAMPLE gpt names_gpt)
         foreach(SUFFIX on_gpu on_gpu_bf16)
             set(PROGRAM ${EXAMPLE}_${SUFFIX})
             add_executable(${PROGRAM} ${EXAMPLE}.cpp)

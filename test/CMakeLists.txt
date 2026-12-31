@@ -62,5 +62,4 @@ add_test(NAME use_as_dependency
 )
 
 add_subdirectory(pytorch)
-add_subdirectory(qwen)
 add_subdirectory(shared)

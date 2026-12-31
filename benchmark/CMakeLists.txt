@@ -11,12 +11,6 @@ if(TARGET lofi::cuda)
     add_executable(tensor_cores tensor_cores.cpp)
     target_link_libraries(tensor_cores PRIVATE lofi::cuda)
 
-    foreach(BENCHMARK qwen_tokens qwen_requests)
-        add_executable(${BENCHMARK} ${BENCHMARK}.cpp)
-        target_link_libraries(${BENCHMARK} PRIVATE lofi::cuda)
-        target_compile_definitions(${BENCHMARK} PRIVATE RUN_ON_GPU)
-    endforeach()
-
     set(TILE_KERNELS ${CMAKE_CURRENT_BINARY_DIR}/matmul_tiles.fatbin)
     add_kernels(tile_kernels ${CMAKE_CURRENT_SOURCE_DIR}/matmul_tiles.cu ${TILE_KERNELS}
         ${CMAKE_CURRENT_SOURCE_DIR}/matmul_tiles.hpp)
