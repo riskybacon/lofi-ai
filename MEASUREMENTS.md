@@ -35,6 +35,10 @@ new one takes 0.8 times as long.
 - Reading neighbors with one instruction, like `float4`, was up to 4 times faster.
 - Copying 16 bytes as one `uint4` made `gated_matmul()` up to 1.5 times faster.
 - `LD` instead of `LDG`, from an array of pointers with an index, made loads up to 2 times slower.
+- Moving the barrier of `multiply_with_vector()` behind its three branches made it 8 to 14% slower on an H100, and on an Orin
+  about the same: the compiler then started some loads only after it had used the first ones. So the CPU makes sure that a
+  block only has rows of one matrix. Three matrices with 41 rows of 4,096 numbers take 3.7 instead of 2.1 µs because of
+  this, and sizes like the ones of Qwen as long as before.
 - `divide_fast()` made `silu_multiply_to()` 1.35 times faster. Dividing each element by the same root took a third of the
   time that attention needs for a new token without earlier ones.
 - `argmax` of the logits had only one block, and took 415 instead of 27 µs.

@@ -88,11 +88,13 @@ class TileCopy {
             auto &x = loaded_[i].x;
             if constexpr (Aligned) {
                 // This can read a few elements after the end of a row, but only from the same 16 bytes as its last one.
-                // Such memory always exists, and write() doesn't use them.
+                // Such memory always exists, see Memory<Device::CUDA>, and write() doesn't use them. With double, a
+                // thread reads 16 bytes twice, and the second ones can be completely after the end.
 #pragma unroll
                 for (unsigned word = 0; word < sizeof(Words) / 4; word += 4) {
-                    const uint4 four =
-                        row(i) < num_rows ? *reinterpret_cast<const uint4 *>(from + word * 4 / sizeof(T)) : uint4{};
+                    const size_t first = word * 4 / sizeof(T);
+                    const bool exists = row(i) < num_rows && (word == 0 || column() + first < num_columns_);
+                    const uint4 four = exists ? *reinterpret_cast<const uint4 *>(from + first) : uint4{};
                     x[word] = four.x;
                     x[word + 1] = four.y;
                     x[word + 2] = four.z;

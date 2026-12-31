@@ -72,12 +72,14 @@ inline cudaStream_t cuda_stream() { return current_recording ? current_recording
  *
  * Memory can be freed while kernels still use it. The pool only gives it to work that was started
  * later, and that waits for these kernels, because everything runs in order.
+ *
+ * The size is a multiple of 16 bytes, because kernels read that much at once, also at the end of a tensor.
  */
 template <>
 struct Memory<Device::CUDA> {
     template <typename T>
     static std::shared_ptr<T[]> allocate(const size_t size) {
-        const size_t num_bytes = std::max<size_t>(1, size) * sizeof(T);
+        const size_t num_bytes = (std::max<size_t>(1, size) * sizeof(T) + 15) / 16 * 16;
         const auto block = current_recording ? allocate_for_graph(current_recording, num_bytes) : allocate(num_bytes);
         return {block, static_cast<T *>(block.get())};
     }
@@ -902,7 +904,9 @@ bool multiply_with_vector(const std::vector<std::optional<VectorProduct<T, std::
         rows += product->matrix.rows;
     }
     auto team = static_cast<unsigned>(std::min<size_t>(std::bit_ceil((products[0]->n + 1023) / 1024), size_t{warps}));
-    while (team > 1 && rows * team > active_warps) {
+    // If warps share a result, they wait for their block. So its rows then have to be from one matrix, see the kernel.
+    const auto fills_blocks = [&](const auto &product) { return product->matrix.rows * team % warps == 0; };
+    while (team > 1 && (rows * team > active_warps || !std::ranges::all_of(products, fills_blocks))) {
         team /= 2;
     }
     launch_products(kernel, products, products[0]->x, team);

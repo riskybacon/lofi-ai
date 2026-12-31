@@ -656,7 +656,8 @@ __device__ void with_row(const lofi::RowToNormalize &x, const unsigned n, const 
  * doesn't know that they are in GPU memory. The loads were then up to 2 times slower.
  *
  * @param team How many warps of a block compute each result. With long rows, one alone has to wait for its loads
- *             several times, one after the other.
+ *             several times, one after the other. If this isn't 1, a block must have rows of only one matrix, and no
+ *             threads without a row, because all of them have to wait at the same __syncthreads().
  */
 template <typename T>
 __device__ void
@@ -689,8 +690,6 @@ multiply_with_vector(const lofi::MatrixTimesVector<T, bf16> &a, const lofi::Matr
         compute(b);
     } else if (row -= b.rows; row < c.rows) {
         compute(c);
-    } else if (team > 1) {
-        __syncthreads(); // The last block can have too many threads, but the others wait for them
     }
 }
 

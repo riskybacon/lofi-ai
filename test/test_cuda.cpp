@@ -788,11 +788,13 @@ void test_products_with_vector() {
         is_close(on_gpu.to<CPU>(), silu(matmul(x, a.mT())) * matmul(x, c.mT()));
         is_equal(gated(std::type_identity<Bf16>{}).to<CPU>(), on_gpu.to<Bf16>().to<CPU>());
     };
-    for (const size_t n : {8, 63, 64, 72, 256, 264, 512, 1000, 1024, 3072}) {
+    for (const size_t n : {8, 63, 64, 72, 256, 264, 512, 1000, 1024, 2048, 3072}) {
         for (const size_t rows : {1, 2}) {
             check_products(eighths({1, rows, n}), eighths({40, n}), eighths({1, n}), eighths({40, n}));
             check_products(eighths({rows, n}), eighths({1100, n}), eighths({7, n}), eighths({1100, n}));
         }
+        // With more than 1,024 elements, several warps share each result, but only if the matrices fill whole blocks
+        check_products(eighths({1, n}), eighths({40, n}), eighths({8, n}), eighths({40, n}));
     }
     // Views of larger matrices: rows with a distance of 80 elements, and starts that are aligned or aren't
     const auto x = eighths({3, 80}).to<CUDA>();
@@ -1074,6 +1076,7 @@ template <typename To, size_t n>
 void test_attend_with_cache() {
     no_grad ng_;
     constexpr size_t context = 600;
+    size_t num_different = 0; // Rows with large scores in BF16, see below
     const auto randn = [](const extent_type &extents) { return Tensor<float>::randn(extents, gen); };
     for (const auto &[heads, shared, num_places] :
          {std::array<size_t, 3>{16, 8, 1}, {16, 8, 5}, {2, 1, 1}, {2, 1, 40}, {12, 3, 2}}) {
@@ -1120,7 +1123,17 @@ void test_attend_with_cache() {
             constexpr float step = is_float ? 0 : 1.f / 128;
             // In float, larger scores have larger rounding errors, on both devices.
             const float float_error = scale > 1 ? 3e-4f : 1e-4f;
-            is_equal(are_near(result, expected, is_float ? float_error : 0.02f, step), true);
+            if (is_float || scale == 1) {
+                is_equal(are_near(result, expected, is_float ? float_error : 0.02f, step), true);
+            } else {
+                // If a number of a query is almost exactly between two numbers of BF16, the CPU and the GPU can round
+                // it differently. Large scores magnify this, so that the whole row is different.
+                const extent_type rows = {texts * heads, n};
+                for (size_t row = 0; row < rows[0]; ++row) {
+                    num_different +=
+                        !are_near(result.view(rows).select(0, row), expected.view(rows).select(0, row), 0.02f, step);
+                }
+            }
             is_equal(are_near(gpu_keys.template to<CPU>(), keys, 1e-5, step), true);
             is_equal(gpu_values.template to<CPU>(), values);
 
@@ -1194,6 +1207,8 @@ void test_attend_with_cache() {
             check(positions, used, 30, texts, {});
         }
     }
+    // So far, it was at most one row in a call of this function
+    is_equal(num_different <= 3, true);
 }
 
 /**

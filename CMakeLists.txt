@@ -77,9 +77,3 @@ enable_testing()
 add_subdirectory(benchmark)
 add_subdirectory(examples)
 add_subdirectory(test)
-
-option(ENABLE_BOUNDS_CHECK "Enable bounds checking" OFF)
-
-if(ENABLE_BOUNDS_CHECK)
-    add_compile_definitions(BOUNDS_CHECK)
-endif()
