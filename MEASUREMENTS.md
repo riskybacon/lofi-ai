@@ -181,3 +181,24 @@ H100 on the same day. This GPU was about 2% faster, so don't compare these numbe
 - "Before" has the rule that uses cuBLAS for the gated product. The requests ran once, everything else twice, except for vLLM.
 - Of the 24.6 ms for a prompt with 128 tokens in a profile, the GPU is idle for 1.5 ms. The two kernels of linear attention
   take 1.1 ms, and the products of the gates, which are kernels of their own next to cuBLAS, 1.0 ms.
+
+### Breaks between tokens while new prompts come in
+
+A third H100 on the same day, with at most 32 texts, and with at most 1,024 or 256 tokens of prompts in a step. Two runs,
+except where it says one. "99%" means that this part of the times is below:
+
+| | 1,024 | 256 | vLLM |
+| --- | --- | --- | --- |
+| 4 new requests per second: between two tokens, 99% | 55 ms | 34 ms | 38 to 40 ms |
+| The same: longest step while texts wait | 71 to 73 ms | 40 ms | 83 to 86 ms |
+| The same: median time to the first token | 40 to 42 ms | 41 to 42 ms | 61 ms |
+| The same: time to the first token, 99% | 81 to 84 ms | 113 to 121 ms | 104 to 120 ms |
+| 96 requests at once: between two tokens, 99% | 72 ms (one run) | 38 ms | 66 ms |
+| 96 requests at once: tokens per second | 885 | 890 | 903 to 905 |
+
+- So 256 is the default. A limit of 512 didn't help, in one run. With Qwen3.5-0.8B on an Orin and one run each, 256 made the
+  99% between two tokens 38 instead of 65 ms for 96 requests at once. It didn't help with 4 per second, where 99% of the
+  first tokens took up to 100 instead of 60 ms.
+- vLLM 0.36.0 reads whole prompts in one step here, because its limit is 16,384 tokens. It starts the next step before it
+  hands out the tokens of the last one, on the same thread. So the token before a prompt comes late, and the one after it
+  early. To compare, add both: 80 ms with vLLM and 86 ms with ours for more than 400 tokens, and 57 and 60 ms for 256 to 400.

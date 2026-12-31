@@ -26,9 +26,10 @@ struct QwenLimits {
     /**
      * @brief How many tokens of prompts decode() reads at most, while other texts wait for it
      *
-     * With fewer, there are shorter breaks between the tokens of the other texts, but new texts have to wait longer.
+     * With fewer, there are shorter breaks between the tokens of the other texts, but new texts with long prompts have
+     * to wait longer. See MEASUREMENTS.md for the default.
      */
-    size_t prompt_tokens = 1024;
+    size_t prompt_tokens = 256;
 };
 
 /**
