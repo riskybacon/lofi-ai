@@ -16,7 +16,7 @@ if(NOT CLANG_FORMAT)
 endif()
 
 # These only take a few seconds. The target `quick_tests` builds them, and `ctest -L quick` runs them. With -O1, they
-# compile in half the time. The comparisons with PyTorch use -O3, like other programs.
+# and the tests on the GPU compile in half the time. The comparisons with PyTorch use -O3, like other programs.
 add_custom_target(quick_tests)
 function(add_quick_test NAME)
     add_executable(${NAME} ${NAME}.cpp ${ARGN})
@@ -37,10 +37,13 @@ add_quick_test(test_gpt)
 add_quick_test(test_safetensors)
 
 if(TARGET lofi::cuda)
-    add_executable(test_cuda test_cuda.cpp)
-    target_link_libraries(test_cuda PRIVATE lofi::cuda)
-    add_test(NAME test_cuda COMMAND test_cuda)
-    set_tests_properties(test_cuda PROPERTIES SKIP_RETURN_CODE 77) # There is no GPU
+    foreach(NAME test_cuda test_cuda_fused)
+        add_executable(${NAME} ${NAME}.cpp)
+        target_link_libraries(${NAME} PRIVATE lofi::cuda)
+        target_compile_options(${NAME} PRIVATE $<$<CONFIG:Release>:-O1>)
+        add_test(NAME ${NAME} COMMAND ${NAME})
+        set_tests_properties(${NAME} PROPERTIES SKIP_RETURN_CODE 77) # There is no GPU
+    endforeach()
 endif()
 
 # `pixi run test-one NAME` builds the target NAME. For a test that isn't a program itself, this adds one that builds

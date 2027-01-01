@@ -48,7 +48,8 @@ pixi run example mlp       # Builds and runs an example
   | An operation or its gradient | `compare_random_programs` |
   | Layers, `Adam` or the GPT | `compare_training` |
   | Kernels, `lofi/cuda.hpp` and everything else for the GPU | `test_cuda`, and the two above with `_on_gpu` at the end |
-  | `lofi/shared/` | `compile_kernels`, `compare_overhead` and `test_cuda` |
+  | `lofi/fused.hpp` and its kernels, `lofi/cuda/matmul.cu` | `test_cuda_fused` |
+  | `lofi/shared/` | `compile_kernels`, `compare_overhead`, `test_cuda` and `test_cuda_fused` |
   | CMake files | `use_as_dependency` |
 
 - These tasks are in `pixi.toml`. An example that needs data gets a task of its own, which also downloads it into `data`,
@@ -143,6 +144,7 @@ pixi run example mlp       # Builds and runs an example
 | `test/shared/` | Checks that `lofi/shared` can be used in CUDA kernels |
 | `test/dependency/` | A small project that uses this library with CMake, like an application does |
 | `test/test_cuda.cpp` | Tensors on the GPU. Only built if there are an `nvcc` with C++23 and cuBLAS. |
+| `test/test_cuda_fused.cpp` | The same for `lofi/fused.hpp` |
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |

@@ -369,7 +369,8 @@ void test_silu() {
 }
 
 /**
- * @brief The operations in lofi/fused.hpp. The CPU computes one part after the other, and test_cuda checks the GPU.
+ * @brief The operations in lofi/fused.hpp. The CPU computes one part after the other, and
+ * test_cuda_fused checks the GPU.
  */
 void test_fused() {
     using Bf16 = std::bfloat16_t;
