@@ -31,3 +31,67 @@ python = "3.12.*"
 # From PyTorch itself, for the CUDA version of the driver. Its kernels also run on the Orin.
 [pypi-dependencies]
 torch = { version = ">=2.16", index = "https://download.pytorch.org/whl/cu132" }
+
+# Short commands, like `pixi run test`. `pixi task list` shows them. Arguments at the end go to the program.
+# They build in `build/release`, and keep texts and trained models in `data`, so that deleting `build` is safe.
+[tasks._configure]
+cmd = """cmake -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 \
+  -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas"""
+# Only when these change, or if there is no build yet. CMake notices by itself when a CMakeLists.txt changes.
+inputs = ["pixi.toml", "pixi.lock"]
+outputs = ["build/release/CMakeCache.txt"]
+
+[tasks.build]
+description = "Build everything, or one program: pixi run build mlp"
+args = [{ arg = "program", default = "all" }]
+depends-on = ["_configure"]
+cmd = "cmake --build build/release -j --target {{ program }}"
+
+[tasks.test-quick]
+description = "Build and run only the tests of the library on the CPU, and check the format"
+depends-on = [{ task = "build", args = ["quick_tests"] }]
+cmd = "ctest --test-dir build/release --output-on-failure -j3 -L quick --no-tests=error"
+
+[tasks.test-one]
+description = "Build and run only one test: pixi run test-one test_cuda"
+args = ["name"]
+depends-on = [{ task = "build", args = ["{{ name }}"] }]
+cmd = "ctest --test-dir build/release --output-on-failure -R '^{{ name }}$' --no-tests=error"
+
+[tasks.test]
+description = "Build everything and run all tests, or some: pixi run test -L pytorch"
+depends-on = ["build"]
+cmd = "ctest --test-dir build/release --output-on-failure -j3"
+
+[tasks.format]
+description = "Format all code"
+cmd = "clang-format -i $(git ls-files '*.hpp' '*.cpp' '*.cu')"
+
+[tasks.example]
+description = "Build and run an example: pixi run example mlp. Its own arguments need a --, like: names_gpt -- 6000 1"
+args = ["program"]
+depends-on = [{ task = "build", args = ["{{ program }}"] }]
+cmd = "build/release/examples/{{ program }}"
+
+[tasks._shakespeare-text]
+cmd = """mkdir -p data && curl -fLo data/shakespeare.txt \
+  https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"""
+outputs = ["data/shakespeare.txt"]
+
+[tasks.shakespeare]
+description = "Train the GPT on the GPU, or continue. For fewer steps: pixi run shakespeare 2000"
+depends-on = [{ task = "build", args = ["gpt_on_gpu"] }, "_shakespeare-text"]
+cwd = "data"
+cmd = "../build/release/examples/gpt_on_gpu shakespeare.txt"
+
+[tasks.shakespeare-cpu]
+description = "The same on the CPU. Both use the model in data/shakespeare."
+depends-on = [{ task = "build", args = ["gpt"] }, "_shakespeare-text"]
+cwd = "data"
+cmd = "../build/release/examples/gpt shakespeare.txt"
+
+[tasks.write]
+description = "Write a new text with the trained GPT"
+depends-on = [{ task = "build", args = ["gpt_on_gpu"] }]
+cwd = "data"
+cmd = "../build/release/examples/gpt_on_gpu --write shakespeare"

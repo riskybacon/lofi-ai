@@ -48,6 +48,7 @@ target_link_libraries(run_programs PRIVATE lofi::ai)
 add_test(NAME compare_random_programs
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs>
 )
+add_test_target(compare_random_programs run_programs)
 
 # The same on the GPU, with the operations that have kernels
 if(TARGET lofi::cuda)
@@ -57,6 +58,7 @@ if(TARGET lofi::cuda)
     add_test(NAME compare_random_programs_on_gpu
         COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_random_programs.py $<TARGET_FILE:run_programs_on_gpu> --gpu
     )
+    add_test_target(compare_random_programs_on_gpu run_programs_on_gpu)
 
     add_executable(train_gpt_on_gpu train_gpt.cpp)
     target_link_libraries(train_gpt_on_gpu PRIVATE lofi::cuda)
@@ -64,6 +66,7 @@ if(TARGET lofi::cuda)
     add_test(NAME compare_training_on_gpu
         COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_training.py $<TARGET_FILE:train_gpt_on_gpu> ${CMAKE_SOURCE_DIR}/examples/names.txt
     )
+    add_test_target(compare_training_on_gpu train_gpt_on_gpu)
     set_tests_properties(compare_random_programs_on_gpu compare_training_on_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS pytorch)
 endif()
 
@@ -73,6 +76,7 @@ target_link_libraries(train_gpt PRIVATE lofi::ai)
 add_test(NAME compare_training
     COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_training.py $<TARGET_FILE:train_gpt> ${CMAKE_SOURCE_DIR}/examples/names.txt
 )
+add_test_target(compare_training train_gpt)
 
 # These need PyTorch. Skip them with `ctest -LE pytorch`.
 set_tests_properties(

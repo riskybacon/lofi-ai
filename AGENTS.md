@@ -16,7 +16,10 @@ and isn't committed, because this repository is public.
 
 ## How we work
 
-- Work in small steps. Each step is one commit that builds, passes all tests and is formatted.
+- Work in small steps. Each step is one commit that builds and is formatted. It passes the quick tests, and the ones
+  that its changes affect.
+- **Keep the time between a change and its result short.** Don't run all tests after each change. Run them once, before
+  a branch is merged or pushed.
 - Each review gets its own branch. I review it, and then you squash-merge it into `main`.
 - **Never merge into `main` or push to it unless I say so for that branch.**
 - A branch in review may be rewritten to keep it easy to read. Fix a mistake in the commit that made
@@ -30,24 +33,36 @@ and isn't committed, because this repository is public.
 ## Build and test
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 \
-  -DOpenBLAS_DIR=/usr/lib/$(uname -m)-linux-gnu/openblas-openmp/cmake/openblas
-cmake --build build -j
-ctest --test-dir build -LE pytorch --output-on-failure  # Before every commit
-ctest --test-dir build -L pytorch --output-on-failure   # Before every push, needs torch and numpy
+pixi run test-quick        # While you work, and before every commit
+pixi run test-one test_nn  # Builds and runs only one test
+pixi run test              # Everything, once before a branch is merged or pushed
+pixi run format            # Formats all code
+pixi run build mlp         # Builds one program, or everything without a name
+pixi run example mlp       # Builds and runs an example
 ```
 
-- On an Arm computer with Linux, like a Jetson Orin, `pixi.toml` adds what Ubuntu 24.04 doesn't have:
-  an `nvcc` with C++23, cuBLAS, PyTorch with CUDA and numpy. Start each command with `pixi run`. The compiler, OpenBLAS, CMake and clang-format still
+- Some changes affect more than the quick tests. Run these with `pixi run test-one`:
+
+  | Change | Tests |
+  | --- | --- |
+  | An operation or its gradient | `compare_random_programs` |
+  | Layers, `Adam` or the GPT | `compare_training` |
+  | Kernels, `lofi/cuda.hpp` and everything else for the GPU | `test_cuda`, and the two above with `_on_gpu` at the end |
+  | `lofi/shared/` | `compile_kernels`, `compare_overhead` and `test_cuda` |
+  | CMake files | `use_as_dependency` |
+
+- These tasks are in `pixi.toml`. An example that needs data gets a task of its own, which also downloads it into `data`,
+  like `pixi run shakespeare`. `README.md` has the commands without pixi.
+- `pixi.toml` adds what Ubuntu 24.04 doesn't have: an `nvcc` with C++23, cuBLAS, PyTorch with CUDA and numpy. Start
+  other commands that need them with `pixi run`, too. The compiler, OpenBLAS, CMake and clang-format still
   come from Ubuntu: `sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format`.
 - If you call this `nvcc` yourself for code that runs on an Orin, add `-arch=sm_87`. Without it, the
   driver of JetPack 7.2 can't start the kernel, and only `cudaGetLastError()` tells you.
 - Needs g++ 14 or newer, and `libopenblas-openmp-dev` on Ubuntu. The default OpenBLAS of Ubuntu has
   its own threads, which compete with OpenMP and can make training several times slower.
-- The `format` test fails if clang-format would change a file. To fix it, run `clang-format -i` on
-  the `.hpp` and `.cpp` files that you changed.
+- The `format` test fails if clang-format would change a file. `pixi run format` fixes it.
 - To check each commit of a branch, starting after `BASE`:
-  `git rebase --exec 'cmake --build build -j && ctest --test-dir build -LE pytorch' BASE`
+  `git rebase --exec 'pixi run test-quick' BASE`
 - lofi-llm compares whole models with Hugging Face. If such a test finds a bug in this library, fix it here, with a small
   test that doesn't need a model. A change to `lofi/fused.hpp` or its kernels should also pass the tests there.
 - For memory errors, compile one test with sanitizers:
@@ -65,21 +80,21 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   need about as few instructions as code by hand. They are disabled without `nvcc` 13.3, or if the compiler
   isn't g++ 14 or newer, because `nvcc` only supports C++23 with those. They need no GPU:
   `pip install "cuda-toolkit[nvcc,cudart,cccl]"` is enough, with `-DNVCC=...` for its path.
-- `build/benchmark/training_step` measures a training step of `mlp` and its parts, and
-  `build/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
-- `build/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
+- `build/release/benchmark/training_step` measures a training step of `mlp` and its parts, and
+  `build/release/benchmark/tiled_matmul` the speed of tiles, code by hand and OpenBLAS.
+- `build/release/benchmark/row_operations` measures softmax, `standardize` and `Adam` on the CPU, along rows, columns and
   views. Run it before and after a change to their formulas or to `compute_rows()`.
-- `build/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and `build/benchmark/matmul_tiles`
-  compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
-- `build/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
+- `build/release/benchmark/tensor_cores` compares our `matmul_bf16()` on the GPU with cuBLAS, and
+  `build/release/benchmark/matmul_tiles` compares tiles of different shapes for it. Run the second one on a new GPU, to choose the shapes for it.
+- `build/release/examples/mlp` and `mlp_bn` train on names. The last loss that they print is the test loss,
   2.056 and 2.070. Changes to the code must not make it worse. It depends on the random numbers: with
   other seeds, both get between 2.03 and 2.07, and 2.05 on average. If a change draws other random
   numbers, compare the averages of several seeds.
-- `build/examples/names_gpt` also trains on names. Its test loss is 1.983, and 1.99 on average over five
+- `build/release/examples/names_gpt` also trains on names. Its test loss is 1.983, and 1.99 on average over five
   seeds. The arguments `6000 1` set the number of steps and the seed.
-- `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
+- `build/release/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.56. It continues a training that it finds in the folder of the model, so delete that folder
-  before you compare two versions.
+  before you compare two versions. For `pixi run shakespeare`, it is `data/shakespeare`.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
   little: threads add up the gradient of the token embeddings in a random order.

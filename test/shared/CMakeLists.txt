@@ -21,10 +21,12 @@ set(COMPILE_KERNELS ${NVCC} -x cu -std=c++23 -ccbin ${CMAKE_CXX_COMPILER} --expt
 add_test(NAME compile_kernels
     COMMAND ${COMPILE_KERNELS} ${CMAKE_CURRENT_SOURCE_DIR}/kernels.cpp -o ${CMAKE_CURRENT_BINARY_DIR}/kernels.ptx
 )
+add_test_target(compile_kernels)
 add_test(NAME compare_overhead
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_overhead.py
         ${COMPILE_KERNELS} ${CMAKE_CURRENT_SOURCE_DIR}/overhead.cpp -o -
 )
+add_test_target(compare_overhead)
 if(NVCC)
     execute_process(COMMAND ${NVCC} --version OUTPUT_VARIABLE NVCC_VERSION)
     string(REGEX MATCH "release ([0-9.]+)" NVCC_VERSION "${NVCC_VERSION}")

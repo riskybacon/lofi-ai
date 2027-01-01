@@ -42,13 +42,36 @@ computational graph being traversed in a single call.
 
 ### 🛠️ Build and run
 
-1. Clone the repository:
 ```bash
 git clone https://github.com/riskybacon/lofi-ai.git
 cd lofi-ai
 ```
 
-2. Build
+#### With pixi
+
+On Linux, [pixi](https://pixi.sh) is the easiest way. It downloads `nvcc`, cuBLAS and
+PyTorch. The rest comes from Ubuntu:
+
+```bash
+sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format
+```
+
+Each of these commands builds what it needs first, in `build/release`:
+
+```bash
+pixi run example mlp   # Makes up new names
+pixi run shakespeare   # Trains a small GPT on the GPU, and continues if it was stopped
+pixi run write         # Lets it write a new text
+pixi run test-quick    # Runs the tests that only take a few seconds
+pixi run test          # Runs all tests
+```
+
+`pixi task list` shows all of them. The text and the trained model are in `data`. To train a
+new model, delete `data/shakespeare`.
+
+#### Without pixi
+
+1. Build
 ```bash
 mkdir build
 cd build
@@ -60,7 +83,7 @@ cmake \
 make -j
 ```
 
-3. Run examples:
+2. Run examples:
 ```bash
 cd examples
 ./mlp
@@ -98,7 +121,7 @@ matrices with 16-bit floats, which is faster for larger models and just as accur
 [lofi-llm](https://github.com/riskybacon/lofi-llm) is an application of this library. It runs Qwen3 to 3.8, language
 models with up to 27 billion parameters, and gives the same results as the version of Hugging Face.
 
-4. Test, from the `build` directory
+3. Test, from the `build` directory
 ```bash
 ctest -LE pytorch --output-on-failure
 ```
@@ -122,7 +145,9 @@ python3 ../test/pytorch/compare_random_programs.py ./test/pytorch/run_programs 7
 
 See MACOS.md for MacOS specific instructions.
 
-To use the library in your own project, add its folder in CMake:
+#### In your own project
+
+Add the folder of the library in CMake:
 
 ```cmake
 add_subdirectory(path/to/lofi-ai lofi-ai)

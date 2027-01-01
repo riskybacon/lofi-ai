@@ -41,5 +41,8 @@ build/
 TODO.md
 pt1_one_layer
 
+# Texts and trained models of the examples
+/data/
+
 # Notes about your own computers, see AGENTS.md
 LOCAL.md
