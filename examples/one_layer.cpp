@@ -21,7 +21,7 @@ struct OneLayer : Module {
 
     explicit OneLayer(std::mt19937 &gen) : W(Tensor<T>::randn({num_tokens, num_tokens}, gen)) {}
 
-    auto members(this auto &self) { return std::tie(self.W); }
+    auto members(this auto &self) { return std::tuple{named("W", self.W)}; }
 
     Tensor<T> operator()(const Tensor<size_t> &contexts) const {
         return matmul(one_hot<T>(contexts.view({contexts.size()}), num_tokens), W);

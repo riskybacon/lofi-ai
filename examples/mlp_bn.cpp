@@ -29,7 +29,9 @@ struct MlpWithBatchNorm : Module {
                  BatchNorm<T>(hidden), Tanh{},
                  Linear<T>(hidden, num_tokens, gen, T(5) / 3 / std::sqrt(static_cast<T>(hidden)))} {}
 
-    auto members(this auto &self) { return std::tie(self.embeddings, self.layers); }
+    auto members(this auto &self) {
+        return std::tuple{named("embeddings", self.embeddings), named("layers", self.layers)};
+    }
 
     Tensor<T> operator()(const Tensor<size_t> &contexts) {
         return layers(embeddings(contexts).view({contexts.extents(0), inputs}));

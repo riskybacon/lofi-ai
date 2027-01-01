@@ -41,7 +41,8 @@ struct Block : Module {
     }
 
     auto members(this auto &self) {
-        return std::tie(self.attention_norm, self.attention, self.mlp_norm, self.expand, self.shrink);
+        return std::tuple{named("attention_norm", self.attention_norm), named("attention", self.attention),
+                          named("mlp_norm", self.mlp_norm), named("expand", self.expand), named("shrink", self.shrink)};
     }
 };
 
@@ -105,7 +106,9 @@ struct Gpt : Module {
     }
 
     auto members(this auto &self) {
-        return std::tie(self.token_embeddings, self.position_embeddings, self.blocks, self.norm, self.head);
+        return std::tuple{named("token_embeddings", self.token_embeddings),
+                          named("position_embeddings", self.position_embeddings), named("blocks", self.blocks),
+                          named("norm", self.norm), named("head", self.head)};
     }
 
   private:

@@ -115,7 +115,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/cuda/tensor_core.hpp` | The instructions of tensor cores, for both |
 | `lofi/cuda/parts.hpp` | For a result that several blocks compute together: finds the last block, which adds up the parts |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
-| `lofi/json.hpp`, `lofi/safetensors.hpp` | Read the files of a model from Hugging Face |
+| `lofi/json.hpp` | Reads JSON, like the header of a safetensors file |
+| `lofi/safetensors.hpp` | `save()` and `load()` for models, and reads the files of models from Hugging Face |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
@@ -166,6 +167,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
   outside before they are used. Extents that are so large that a number would overflow are an error.
 - **Layers have no virtual functions.** A `Module` lists its parts in `members()`, and `parameters()`,
   `train()` and `eval()` use that list. Layers can therefore have any inputs and element types.
+- **Each part has a name in that list**, like `named("weight", self.weight)`. Files use these names, so renaming a
+  variable doesn't make old files unreadable. What no optimizer should change is `not_trained()`.
 - **The element type and the device are known at compile time**, as in `Tensor<T, Device::CUDA>`. The
   default is `Device::CPU`. Mixing devices, or reading elements of a GPU tensor with `at()` or an
   iterator, doesn't compile. `item()` waits for the GPU and copies one value. A model on another

@@ -7,9 +7,12 @@
 
 #include <cmath>
 #include <concepts>
+#include <cstddef>
+#include <format>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -34,10 +37,37 @@ Tensor<T> one_hot(const Tensor<size_t> &index, const size_t num_classes) {
 }
 
 /**
+ * @brief A part of a module with its name: a tensor, a layer, or a std::vector or std::optional of these
+ *
+ * @tparam Trained Whether the model learns it
+ */
+template <typename T, bool Trained>
+struct Member {
+    std::string name;
+    T &value;
+};
+
+/**
+ * @brief Something that the model learns, for the list in members(). See Module.
+ */
+template <typename T>
+Member<T, true> named(std::string name, T &value) {
+    return {std::move(name), value};
+}
+
+/**
+ * @brief A tensor that belongs to the model, but isn't changed by its gradient, like the averages of BatchNorm
+ */
+template <typename T>
+Member<T, false> not_trained(std::string name, T &value) {
+    return {std::move(name), value};
+}
+
+/**
  * @brief The base of all layers and models, like torch.nn.Module
  *
- * It finds the parameters of a model, and switches all of its layers between training and evaluation.
- * For that, each layer lists what it consists of: tensors that it learns, other layers, and a
+ * It finds the tensors of a model, and switches all of its layers between training and evaluation.
+ * For that, each layer lists what it consists of, with names: tensors that it learns, other layers, and a
  * std::vector or std::optional of these. Whatever isn't in the list isn't trained.
  *
  *     template <std::floating_point T>
@@ -45,7 +75,9 @@ Tensor<T> one_hot(const Tensor<size_t> &index, const size_t num_classes) {
  *         Linear<T> first;
  *         Linear<T> second;
  *
- *         auto members(this auto &self) { return std::tie(self.first, self.second); }
+ *         auto members(this auto &self) {
+ *             return std::tuple{named("first", self.first), named("second", self.second)};
+ *         }
  *         Tensor<T> operator()(const Tensor<T> &x) const { return second(first(x).tanh()); }
  *     };
  *
@@ -58,15 +90,32 @@ struct Module {
     bool training = true;
 
     /**
+     * @brief Call func with each tensor as a Member, whose name is its path in the model, like `blocks.1.shrink.bias`
+     *
+     * Also with those that are not_trained(). They can have different element types.
+     */
+    template <typename Func>
+    void for_each_tensor(this const auto &self, const Func &func) {
+        for_each_member(self, [&func]<typename T, bool Trained>(const Member<T, Trained> &member) {
+            if constexpr (std::derived_from<T, Module>) {
+                static_assert(Trained, "not_trained() is only for tensors");
+                member.value.for_each_tensor([&]<typename U, bool InnerTrained>(const Member<U, InnerTrained> &inner) {
+                    func(Member<U, InnerTrained>{member.name + "." + inner.name, inner.value});
+                });
+            } else {
+                func(member);
+            }
+        });
+    }
+
+    /**
      * @brief Call func with each tensor that the model learns. They can have different element types.
      */
     template <typename Func>
     void for_each_parameter(this const auto &self, const Func &func) {
-        for_each_member(self, [&func]<typename Member>(const Member &member) {
-            if constexpr (std::derived_from<Member, Module>) {
-                member.for_each_parameter(func);
-            } else {
-                func(member);
+        self.for_each_tensor([&func]<typename T, bool Trained>(const Member<T, Trained> &member) {
+            if constexpr (Trained) {
+                func(member.value);
             }
         });
     }
@@ -107,9 +156,9 @@ struct Module {
      */
     void train(this auto &self, const bool training = true) {
         self.training = training;
-        for_each_member(self, [training]<typename Member>(Member &member) {
-            if constexpr (std::derived_from<Member, Module>) {
-                member.train(training);
+        for_each_member(self, [training]<typename T, bool Trained>(const Member<T, Trained> &member) {
+            if constexpr (std::derived_from<T, Module>) {
+                member.value.train(training);
             }
         });
     }
@@ -119,26 +168,29 @@ struct Module {
   private:
     template <typename>
     static constexpr bool is_vector = false;
-    template <typename Member>
-    static constexpr bool is_vector<std::vector<Member>> = true;
+    template <typename T>
+    static constexpr bool is_vector<std::vector<T>> = true;
     template <typename>
     static constexpr bool is_optional = false;
-    template <typename Member>
-    static constexpr bool is_optional<std::optional<Member>> = true;
+    template <typename T>
+    static constexpr bool is_optional<std::optional<T>> = true;
 
     static void for_each_member(auto &module, const auto &func) {
-        std::apply([&func](auto &...members) { (visit(members, func), ...); }, module.members());
+        std::apply([&func](const auto &...members) { (visit(members, func), ...); }, module.members());
     }
 
-    template <typename Member>
-    static void visit(Member &member, const auto &func) {
-        if constexpr (is_vector<std::remove_const_t<Member>>) {
-            for (auto &element : member) {
-                visit(element, func);
+    template <typename T, bool Trained>
+    static void visit(const Member<T, Trained> &member, const auto &func) {
+        if constexpr (is_vector<std::remove_const_t<T>>) {
+            size_t i = 0;
+            for (auto &element : member.value) {
+                using Element = std::remove_reference_t<decltype(element)>;
+                visit(Member<Element, Trained>{std::format("{}.{}", member.name, i++), element}, func);
             }
-        } else if constexpr (is_optional<std::remove_const_t<Member>>) {
-            if (member) {
-                visit(*member, func);
+        } else if constexpr (is_optional<std::remove_const_t<T>>) {
+            if (member.value) {
+                using Value = std::remove_reference_t<decltype(*member.value)>;
+                visit(Member<Value, Trained>{member.name, *member.value}, func);
             }
         } else {
             func(member);
@@ -148,17 +200,20 @@ struct Module {
     /**
      * @brief The type of all parameters, like Tensor<float>, as a std::type_identity, with void if there are none
      */
-    template <typename Member>
+    template <typename T, bool Trained = true>
     static consteval auto parameter_type() {
-        if constexpr (std::derived_from<Member, Module>) {
-            using Members = decltype(std::declval<const Member &>().members());
-            return []<typename... M>(std::type_identity<std::tuple<M...>>) {
-                return common_type(parameter_type<std::remove_cvref_t<M>>()...);
-            }(std::type_identity<Members>{});
-        } else if constexpr (is_vector<Member> || is_optional<Member>) {
-            return parameter_type<typename Member::value_type>();
+        if constexpr (!Trained) {
+            return std::type_identity<void>{};
+        } else if constexpr (std::derived_from<T, Module>) {
+            using Members = decltype(std::declval<const T &>().members());
+            return
+                []<typename... M, bool... MemberTrained>(std::type_identity<std::tuple<Member<M, MemberTrained>...>>) {
+                    return common_type(parameter_type<std::remove_const_t<M>, MemberTrained>()...);
+                }(std::type_identity<Members>{});
+        } else if constexpr (is_vector<T> || is_optional<T>) {
+            return parameter_type<typename T::value_type>();
         } else {
-            return std::type_identity<Member>{};
+            return std::type_identity<T>{};
         }
     }
 
@@ -181,8 +236,9 @@ struct Module {
 /**
  * @brief Layers that are called one after the other, each with the result of the one before
  *
- * Create it with braces, like `Sequential{Linear<float>(2, 3, gen), Tanh{}}`. Unlike with parentheses,
- * C++ then creates the layers from left to right, so that they get their random numbers in this order.
+ * Their names are their positions, as in PyTorch. Create it with braces, like `Sequential{Linear<float>(2, 3, gen),
+ * Tanh{}}`. Unlike with parentheses, C++ then creates the layers from left to right, so that they get their random
+ * numbers in this order.
  */
 template <std::derived_from<Module>... Layers>
 struct Sequential : Module {
@@ -191,7 +247,9 @@ struct Sequential : Module {
     explicit Sequential(Layers... layers) : layers(std::move(layers)...) {}
 
     auto members(this auto &self) {
-        return std::apply([](auto &...layers) { return std::tie(layers...); }, self.layers);
+        return [&self]<size_t... I>(std::index_sequence<I...>) {
+            return std::tuple{named(std::to_string(I), std::get<I>(self.layers))...};
+        }(std::index_sequence_for<Layers...>{});
     }
 
     auto operator()(this auto &self, const auto &x) { return call<0>(self.layers, x); }
@@ -231,7 +289,7 @@ struct Embedding : Module {
     Embedding(const size_t num_tokens, const size_t channels, std::mt19937 &gen, const T stddev = 1)
         : weight(Tensor<InWeight, D>::randn({num_tokens, channels}, gen, static_cast<InWeight>(stddev))) {}
 
-    auto members(this auto &self) { return std::tie(self.weight); }
+    auto members(this auto &self) { return std::tuple{named("weight", self.weight)}; }
 
     /**
      * @brief The rows for tokens with any extents. The result has one more dimension.
@@ -269,7 +327,7 @@ struct Linear : Module {
         }
     }
 
-    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+    auto members(this auto &self) { return std::tuple{named("weight", self.weight), named("bias", self.bias)}; }
 
     /**
      * @param x In T, or already in InProducts, which is faster if several layers use it
@@ -297,7 +355,7 @@ struct LayerNorm : Module {
         return weight * x.standardize(x.rank() - 1, 1e-5).values + bias;
     }
 
-    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+    auto members(this auto &self) { return std::tuple{named("weight", self.weight), named("bias", self.bias)}; }
 };
 
 /**
@@ -314,7 +372,7 @@ struct RmsNorm : Module {
 
     Tensor<T, D> operator()(const Tensor<T, D> &x) const { return rms_norm(x, weight, eps); }
 
-    auto members(this auto &self) { return std::tie(self.weight); }
+    auto members(this auto &self) { return std::tuple{named("weight", self.weight)}; }
 };
 
 /**
@@ -355,7 +413,11 @@ struct BatchNorm : Module {
         return weight * values + bias;
     }
 
-    auto members(this auto &self) { return std::tie(self.weight, self.bias); }
+    auto members(this auto &self) {
+        return std::tuple{named("weight", self.weight), named("bias", self.bias),
+                          not_trained("running_mean", self.running_mean),
+                          not_trained("running_variance", self.running_variance)};
+    }
 
   private:
     void update_averages(const Tensor<T, D> &mean, const Tensor<T, D> &stddev, const T n) {
@@ -413,5 +475,7 @@ struct CausalSelfAttention : Module {
         return projection(collected.transpose(1, 2).copy().view({batch, tokens, channels}));
     }
 
-    auto members(this auto &self) { return std::tie(self.queries_keys_values, self.projection); }
+    auto members(this auto &self) {
+        return std::tuple{named("queries_keys_values", self.queries_keys_values), named("projection", self.projection)};
+    }
 };

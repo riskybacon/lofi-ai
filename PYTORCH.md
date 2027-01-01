@@ -21,6 +21,7 @@ A wrong index or size is an error here. It never gives you other elements than t
 | A negative index or dimension, like `a[-1]` or `a.transpose(-2, -1)` | Counts from the end | Error |
 | `matmul` with matrices that BLAS can't read, because their rows and their columns have gaps or are repeated | Copied first | Error. Use `copy()` first. |
 | `matmul` with matrices in BF16 | The result is in BF16 | The result is in `float`, so it isn't rounded again |
+| Extents of the weight in `Linear`, also in files from `save()` | (outputs, inputs) | (inputs, outputs). Transpose it before you use such a file in PyTorch: with a square matrix, PyTorch can't notice. |
 | Number of dimensions | Not limited to 5 | Up to 5, and up to 4 for the result of `a[index]` |
 
 The number of dimensions is limited so that a layout never has to allocate memory.
@@ -121,6 +122,10 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `optimizer.zero_grad()` | `loss.zero_grad()`, for all tensors that `loss` depends on |
 | `torch.optim.Adam(parameters, betas=(0.9, 0.99))` | `Adam<float> adam(parameters, {.beta2 = 0.99});` |
 | `optimizer.step()` | `adam.step(learning_rate)` |
+| `save_model(model, path)` from `safetensors.torch` | `save(model, path)` |
+| `load_model(model, path)` | `load(model, path)`. If a tensor is missing or doesn't fit, nothing is loaded. |
+| `self.register_buffer("mean", mean)` | `not_trained("mean", self.mean)` in the list of `members()` |
+| `for name, tensor in model.state_dict().items()` | `model.for_each_tensor([](const auto &member) { ... })`, with `member.name` and `member.value` |
 
 ## Strides
 

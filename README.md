@@ -199,10 +199,9 @@ in which I want to build them, because later ones use parts of earlier ones.
 examples need this too.
 
 - [x] A learning rate that changes: `cosine_learning_rate()`
-- [ ] **Discuss first:** names for parameters, like `blocks.0.attention.weight`.
-      Files need them, but `members()` only lists the parameters in order.
-- [ ] Save the weights as safetensors, and load them into a model.
-      `lofi/safetensors.hpp` can only read so far.
+- [x] Names for parameters, like `blocks.0.expand.weight`, which files need
+- [x] Save the weights as safetensors, and load them into a model: `save()` and
+      `load()`
 - [ ] Continue a training: also save the averages and the step of `Adam`, and
       the random number generator
 - [ ] `AdamW`: `Adam` that also makes weights a little smaller in each step

@@ -1,5 +1,5 @@
 /**
- * @brief Reads safetensors files, in which Hugging Face stores the weights of models
+ * @brief Saves and loads models as safetensors files, in which Hugging Face also stores the weights of models
  *
  * Such a file starts with the size of a header, then the header as JSON, with the type, the extents and the position
  * of each tensor, and then the numbers. See https://github.com/huggingface/safetensors
@@ -7,17 +7,24 @@
 #pragma once
 
 #include <bit>
+#include <cerrno>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <locale>
 #include <map>
 #include <memory>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -30,6 +37,7 @@
 #include <unistd.h>
 
 #include <lofi/json.hpp>
+#include <lofi/nn.hpp>
 #include <lofi/tensor.hpp>
 
 /**
@@ -54,27 +62,6 @@ class SafetensorsFile {
         throw std::runtime_error(std::format("`{}`: {}", path_.string(), reason));
     }
 
-    template <typename T>
-    static constexpr std::string_view type_name() {
-        if constexpr (std::same_as<T, float>) {
-            return "F32";
-        } else if constexpr (std::same_as<T, double>) {
-            return "F64";
-        } else if constexpr (std::same_as<T, int64_t>) {
-            return "I64";
-#ifdef __STDCPP_FLOAT16_T__
-        } else if constexpr (std::same_as<T, std::float16_t>) {
-            return "F16";
-#endif
-#ifdef __STDCPP_BFLOAT16_T__
-        } else if constexpr (std::same_as<T, std::bfloat16_t>) {
-            return "BF16";
-#endif
-        } else {
-            static_assert(false, "this element type isn't supported");
-        }
-    }
-
     static std::shared_ptr<std::byte[]> map(const std::filesystem::path &path, const size_t size) {
         const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (file == -1) {
@@ -97,6 +84,30 @@ class SafetensorsFile {
     }
 
   public:
+    /**
+     * @brief What these files call an element type, like "BF16"
+     */
+    template <typename T>
+    static constexpr std::string_view type_name() {
+        if constexpr (std::same_as<T, float>) {
+            return "F32";
+        } else if constexpr (std::same_as<T, double>) {
+            return "F64";
+        } else if constexpr (std::same_as<T, int64_t>) {
+            return "I64";
+#ifdef __STDCPP_FLOAT16_T__
+        } else if constexpr (std::same_as<T, std::float16_t>) {
+            return "F16";
+#endif
+#ifdef __STDCPP_BFLOAT16_T__
+        } else if constexpr (std::same_as<T, std::bfloat16_t>) {
+            return "BF16";
+#endif
+        } else {
+            static_assert(false, "this element type isn't supported");
+        }
+    }
+
     explicit SafetensorsFile(std::filesystem::path path) : path_(std::move(path)) {
         std::error_code error;
         const size_t size = std::filesystem::file_size(path_, error);
@@ -166,6 +177,28 @@ class SafetensorsFile {
         }
         return Tensor<T>(layout, std::shared_ptr<T[]>(bytes_, reinterpret_cast<T *>(first)), layout.size());
     }
+
+    /**
+     * @brief The same, but converted if the file has another floating point type
+     */
+    template <std::floating_point T>
+    Tensor<T> read_as(const std::string_view name) const {
+        const std::string &in_file = type(name);
+        if (in_file == "F32") {
+            return read<float>(name).template to<T>();
+        } else if (in_file == "F64") {
+            return read<double>(name).template to<T>();
+#ifdef __STDCPP_FLOAT16_T__
+        } else if (in_file == "F16") {
+            return read<std::float16_t>(name).template to<T>();
+#endif
+#ifdef __STDCPP_BFLOAT16_T__
+        } else if (in_file == "BF16") {
+            return read<std::bfloat16_t>(name).template to<T>();
+#endif
+        }
+        fail(std::format("`{}` has the type {}, which can't be converted", name, in_file));
+    }
 };
 
 /**
@@ -222,3 +255,103 @@ class SafetensorsFolder {
         return file(name).read<T>(name);
     }
 };
+
+/**
+ * @brief Save all tensors of a model, also those that aren't trained. load() reads them again.
+ *
+ * An old file is only replaced when the new one is complete. If the program or the computer stops before that, the old
+ * one is still there.
+ */
+void save(const std::derived_from<Module> auto &model, const std::filesystem::path &path) {
+    no_grad ng_;
+    std::ostringstream entries;
+    entries.imbue(std::locale::classic()); // No separators in large numbers
+    std::set<std::string> names;
+    size_t end = 0;
+    model.for_each_tensor([&]<typename T, Device D, bool Trained>(const Member<const Tensor<T, D>, Trained> &member) {
+        const auto &[name, tensor] = member;
+        if (name == "__metadata__" || name.find_first_of("\"\\\n") != std::string::npos) {
+            throw std::invalid_argument(std::format("save: a tensor can't have the name `{}`", name));
+        }
+        if (!names.insert(name).second) {
+            throw std::invalid_argument(std::format("save: two tensors have the name `{}`", name));
+        }
+        const size_t begin = std::exchange(end, end + tensor.size() * sizeof(T));
+        entries << (names.size() > 1 ? "," : "") << '"' << name << "\":{\"dtype\":\"" << SafetensorsFile::type_name<T>()
+                << "\",\"shape\":" << tensor.extents() << ",\"data_offsets\":[" << begin << "," << end << "]}";
+    });
+    std::string header = "{" + entries.str() + "}";
+    header.resize((header.size() + 7) / 8 * 8, ' '); // The numbers start at a multiple of 8 bytes
+    const uint64_t header_size = header.size();
+
+    auto new_path = path;
+    new_path += ".new";
+    const auto check = [&](const bool is_ok) {
+        if (!is_ok) {
+            throw std::runtime_error(std::format("`{}`: can't write the file: {}", new_path.string(), strerror(errno)));
+        }
+    };
+    std::ofstream file(new_path, std::ios::binary);
+    check(file.is_open());
+    try {
+        const auto write = [&](const void *bytes, const size_t size) {
+            check(file.write(static_cast<const char *>(bytes), static_cast<std::streamsize>(size)).good());
+        };
+        write(&header_size, sizeof(header_size));
+        write(header.data(), header.size());
+        model.for_each_tensor(
+            [&]<typename T, Device D, bool Trained>(const Member<const Tensor<T, D>, Trained> &member) {
+                const auto values = member.value.template to<Device::CPU>().copy(); // Row by row
+                write(values.elements().data, values.size() * sizeof(T));
+            });
+        file.close();
+        check(file.good());
+
+        // Otherwise, the new name could be on the disk before the numbers
+        const int written = open(new_path.c_str(), O_RDONLY | O_CLOEXEC);
+        check(written != -1);
+        const int error = fsync(written);
+        close(written);
+        check(error == 0);
+        std::filesystem::rename(new_path, path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(new_path, ignored);
+        throw;
+    }
+}
+
+/**
+ * @brief Give a model the values from save(), also if its tensors have other floating point types or are on a GPU
+ *
+ * The file must have exactly the tensors of the model. Otherwise this throws, and the model stays as it was.
+ */
+void load(const std::derived_from<Module> auto &model, const std::filesystem::path &path) {
+    no_grad ng_;
+    const SafetensorsFile file(path);
+    std::set<std::string> names;
+    std::vector<std::function<void()>> copies;
+    model.for_each_tensor([&]<typename T, Device D, bool Trained>(const Member<const Tensor<T, D>, Trained> &member) {
+        const auto values = file.read_as<T>(member.name);
+        if (values.extents() != member.value.extents()) {
+            std::ostringstream message;
+            message << "`" << path.string() << "`: `" << member.name << "` has the extents " << values.extents()
+                    << ", and not " << member.value.extents() << " like in the model";
+            throw std::runtime_error(message.str());
+        }
+        if (!member.value.layout().is_compact()) {
+            throw std::invalid_argument(
+                std::format("load: `{}` is a view whose elements aren't stored row by row", member.name));
+        }
+        names.insert(member.name);
+        copies.push_back([values, tensor = member.value]() mutable { tensor.copy_from(values); });
+    });
+    for (const auto &name : file.names()) {
+        if (!names.contains(name)) {
+            throw std::runtime_error(std::format("`{}`: the model has no tensor `{}`", path.string(), name));
+        }
+    }
+    for (const auto &copy : copies) {
+        copy();
+    }
+}

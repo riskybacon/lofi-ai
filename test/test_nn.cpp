@@ -124,14 +124,17 @@ struct Everything : Module {
         : without_bias(4, 5, gen, 1, Bias::False),
           layers{Linear<float>(6, 7, gen), Sequential{BatchNorm<float>(7), Tanh{}}} {}
 
-    auto members(this auto &self) { return std::tie(self.tensor, self.norms, self.without_bias, self.layers); }
+    auto members(this auto &self) {
+        return std::tuple{named("tensor", self.tensor), named("norms", self.norms),
+                          named("without_bias", self.without_bias), named("layers", self.layers)};
+    }
 };
 
 struct MixedTypes : Module {
     Tensor<float> a{extent_type{1}};
     Tensor<double> b{extent_type{2}};
 
-    auto members(this auto &self) { return std::tie(self.a, self.b); }
+    auto members(this auto &self) { return std::tuple{named("a", self.a), named("b", self.b)}; }
 };
 
 void test_module() {
@@ -144,6 +147,37 @@ void test_module() {
     }
     const std::vector<extent_type> expected = {{1}, {2}, {2}, {3}, {3}, {4, 5}, {6, 7}, {7}, {7}, {7}};
     is_equal(extents == expected, true);
+
+    // The names of all tensors, also of those that aren't trained
+    std::vector<std::string> names;
+    std::vector<std::string> not_trained_names;
+    model.for_each_tensor([&]<typename T, bool Trained>(const Member<T, Trained> &member) {
+        names.push_back(member.name);
+        if (!Trained) {
+            not_trained_names.push_back(member.name);
+        }
+    });
+    const std::vector<std::string> expected_names = {"tensor",
+                                                     "norms.0.weight",
+                                                     "norms.0.bias",
+                                                     "norms.0.running_mean",
+                                                     "norms.0.running_variance",
+                                                     "norms.1.weight",
+                                                     "norms.1.bias",
+                                                     "norms.1.running_mean",
+                                                     "norms.1.running_variance",
+                                                     "without_bias.weight",
+                                                     "layers.0.weight",
+                                                     "layers.0.bias",
+                                                     "layers.1.0.weight",
+                                                     "layers.1.0.bias",
+                                                     "layers.1.0.running_mean",
+                                                     "layers.1.0.running_variance"};
+    is_equal(names == expected_names, true);
+    const std::vector<std::string> expected_not_trained = {"norms.0.running_mean",    "norms.0.running_variance",
+                                                           "norms.1.running_mean",    "norms.1.running_variance",
+                                                           "layers.1.0.running_mean", "layers.1.0.running_variance"};
+    is_equal(not_trained_names == expected_not_trained, true);
 
     // They are the tensors of the model, and not copies
     is_equal(model.parameters().front().node() == model.tensor.node(), true);

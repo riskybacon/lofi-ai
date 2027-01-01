@@ -39,7 +39,10 @@ struct Mlp : Module {
         return matmul_add(h, w2, b2);
     }
 
-    auto members(this auto &self) { return std::tie(self.embeddings, self.w1, self.b1, self.w2, self.b2); }
+    auto members(this auto &self) {
+        return std::tuple{named("embeddings", self.embeddings), named("w1", self.w1), named("b1", self.b1),
+                          named("w2", self.w2), named("b2", self.b2)};
+    }
 };
 
 int main() {

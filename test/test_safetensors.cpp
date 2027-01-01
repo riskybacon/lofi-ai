@@ -1,18 +1,27 @@
 /**
- * @brief Tests of the files that come with a model: JSON and safetensors
+ * @brief Tests of the files of a model: JSON and safetensors
  */
+#include <concepts>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
+#include <random>
 #include <stdexcept>
+#include <stdfloat>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <lofi/json.hpp>
+#include <lofi/nn.hpp>
 #include <lofi/safetensors.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -170,11 +179,151 @@ void test_broken_files() {
     throws_exception(std::runtime_error, SafetensorsFile("/does/not/exist"));
 }
 
+template <std::floating_point T>
+struct SmallModel : Module {
+    std::vector<Linear<T>> layers;
+    BatchNorm<T> norm;
+
+    SmallModel(const size_t num_layers, std::mt19937 &gen) : norm(4) {
+        for (size_t i = 0; i < num_layers; ++i) {
+            layers.emplace_back(4, 4, gen, 1, i == 0 ? Bias::True : Bias::False);
+        }
+        norm.running_mean.copy_from(Tensor<T>::randn({4}, gen));
+    }
+
+    auto members(this auto &self) { return std::tuple{named("layers", self.layers), named("norm", self.norm)}; }
+};
+
+template <typename T>
+struct OneTensor : Module {
+    std::string name;
+    Tensor<T> tensor;
+
+    OneTensor(std::string name, Tensor<T> tensor) : name(std::move(name)), tensor(std::move(tensor)) {}
+
+    auto members(this auto &self) { return std::tuple{named(self.name, self.tensor)}; }
+};
+
+/**
+ * @brief The values of all tensors, one after the other
+ */
+std::vector<double> values_of(const auto &model) {
+    std::vector<double> out;
+    model.for_each_tensor([&](const auto &member) {
+        for (const auto &x : member.value) {
+            out.push_back(static_cast<double>(x));
+        }
+    });
+    return out;
+}
+
+std::string contents_of(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+void test_save() {
+    const TemporaryFile temporary("");
+    const auto &path = temporary.path;
+    std::mt19937 gen(1);
+
+    // The spaces at the end of the header make its size a multiple of 8
+    save(OneTensor("x", Tensor<float>({2}, {1, 2})), path);
+    is_equal(contents_of(path),
+             with_header(R"({"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}  )", bytes_of(1.f) + bytes_of(2.f)));
+
+    // Numbers that are still read from the old file don't change
+    const auto from_old_file = SafetensorsFile(path).read<float>("x");
+    const SmallModel<float> model(2, gen);
+    save(model, path);
+    is_equal(from_old_file.copy(), Tensor<float>({2}, {1, 2}));
+    is_equal((SafetensorsFile(path).names() == std::vector{"layers.0.bias"s, "layers.0.weight"s, "layers.1.weight"s,
+                                                           "norm.bias"s, "norm.running_mean"s, "norm.running_variance"s,
+                                                           "norm.weight"s}),
+             true);
+
+    // A view is saved row by row, but nothing can be loaded into it
+    const Tensor<float> matrix({2, 3}, {1, 2, 3, 4, 5, 6});
+    const OneTensor transposed("x", matrix.mT());
+    save(transposed, path);
+    is_equal(SafetensorsFile(path).read<float>("x").copy(), Tensor<float>({3, 2}, {1, 4, 2, 5, 3, 6}));
+    throws_exception(std::invalid_argument, load(transposed, path));
+
+    // Also into other types
+    save(model, path);
+    const SmallModel<float> loaded(2, gen);
+    is_equal(values_of(loaded) == values_of(model), false);
+    load(loaded, path);
+    is_equal(values_of(loaded) == values_of(model), true);
+    const SmallModel<double> in_double(2, gen);
+    load(in_double, path);
+    is_equal(values_of(in_double) == values_of(model), true);
+#ifdef __STDCPP_BFLOAT16_T__
+    save(OneTensor("x", Tensor<double>({2}, {1, 1.0 / 3})), path);
+    const OneTensor in_bf16("x", Tensor<std::bfloat16_t>::zeros({2}));
+    load(in_bf16, path);
+    is_equal(in_bf16.tensor.to<float>(), Tensor<double>({2}, {1, 1.0 / 3}).to<std::bfloat16_t>().to<float>());
+#endif
+}
+
+/**
+ * @brief If something goes wrong, neither the model nor the old file change
+ */
+void test_save_errors() {
+    const TemporaryFile temporary("");
+    const auto &path = temporary.path;
+    std::mt19937 gen(1);
+    save(SmallModel<float>(2, gen), path);
+    const std::string old_file = contents_of(path);
+
+    const auto fails_to_load = [&](const auto &model) {
+        const auto before = values_of(model);
+        throws_exception(std::runtime_error, load(model, path));
+        is_equal(values_of(model) == before, true);
+    };
+    fails_to_load(SmallModel<float>(1, gen)); // The file has more layers
+    fails_to_load(SmallModel<float>(3, gen)); // The model has more layers
+    save(OneTensor("x", Tensor<float>({2, 3})), path);
+    fails_to_load(OneTensor("y", Tensor<float>({2, 3})));
+    fails_to_load(OneTensor("x", Tensor<float>({3, 2})));
+    save(OneTensor("x", Tensor<int64_t>({2, 3})), path);
+    fails_to_load(OneTensor("x", Tensor<float>({2, 3})));
+    throws_exception(std::runtime_error, load(SmallModel<float>(1, gen), "/does/not/exist"));
+    throws_exception(std::runtime_error, save(SmallModel<float>(1, gen), "/does/not/exist"));
+
+    save(SmallModel<float>(2, gen), path);
+    const std::string file = contents_of(path);
+    is_equal(file.size(), old_file.size());
+    for (const auto &name : {"a\"b"s, "a\\b"s, "a\nb"s}) {
+        throws_exception(std::invalid_argument, save(OneTensor(name, Tensor<float>({1})), path));
+    }
+    throws_exception(std::invalid_argument, save(OneTensor("__metadata__", Tensor<float>({1})), path));
+
+    // A disk that is full after 1000 bytes
+    rlimit limit;
+    getrlimit(RLIMIT_FSIZE, &limit);
+    const rlimit small = {1000, limit.rlim_max};
+    signal(SIGXFSZ, SIG_IGN); // Otherwise, it would end the program
+    setrlimit(RLIMIT_FSIZE, &small);
+    bool has_failed = false;
+    try {
+        save(OneTensor("x", Tensor<float>({100'000})), path);
+    } catch (const std::runtime_error &) {
+        has_failed = true;
+    }
+    setrlimit(RLIMIT_FSIZE, &limit);
+    is_equal(has_failed, true);
+    is_equal(contents_of(path) == file, true);
+    is_equal(std::filesystem::exists(path.string() + ".new"), false);
+}
+
 int main(int, char **argv) {
     test_json();
     test_safetensors();
     test_folder();
     test_broken_files();
+    test_save();
+    test_save_errors();
 
     return report_results(argv[0]);
 }

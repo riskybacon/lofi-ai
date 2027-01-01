@@ -1,18 +1,23 @@
 /**
  * @brief Tests of tensors on the GPU
  */
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <random>
 #include <stdfloat>
+#include <string>
 #include <type_traits>
 #include <vector>
+
+#include <unistd.h>
 
 #include <lofi/cuda.hpp>
 #include <lofi/cuda_graph.hpp>
 #include <lofi/fused.hpp>
 #include <lofi/nn.hpp>
 #include <lofi/optim.hpp>
+#include <lofi/safetensors.hpp>
 #include <lofi/tensor.hpp>
 #include <lofi/test_helper.hpp>
 
@@ -606,6 +611,33 @@ void test_copy_parameters() {
     no_grad ng_;
     on_gpu.copy_from(on_gpu.transpose(0, 1));
     is_equal(on_gpu.to<CPU>(), square.transpose(0, 1).copy());
+}
+
+/**
+ * @brief A model that was saved on the GPU can be loaded on the CPU, and the other way around
+ */
+void test_save() {
+    using std::bfloat16_t;
+    const auto path = std::filesystem::temp_directory_path() / ("lofi_cuda_" + std::to_string(getpid()));
+    std::mt19937 model_gen(9);
+    const Linear<float, CUDA, bfloat16_t> trained(20, 30, model_gen);
+    const Linear<float, CUDA, bfloat16_t, bfloat16_t> writer(20, 30, model_gen);
+    const Linear<float, CPU> on_cpu(20, 30, model_gen);
+
+    save(trained, path);
+    load(on_cpu, path);
+    is_equal(on_cpu.weight.copy(), trained.weight.to<CPU>());
+    load(writer, path);
+    const auto rounded = trained.weight.to<CPU>().to<bfloat16_t>().to<float>();
+    is_equal(writer.weight.to<CPU>().to<float>(), rounded);
+
+    save(writer, path);
+    load(on_cpu, path);
+    is_equal(on_cpu.weight.copy(), rounded);
+    save(on_cpu, path);
+    load(trained, path);
+    is_equal(trained.weight.to<CPU>(), rounded);
+    std::filesystem::remove(path);
 }
 
 void test_layers() {
@@ -1554,6 +1586,7 @@ int main(int, char **argv) {
     test_matmul_in_bf16();
     test_layers();
     test_copy_parameters();
+    test_save();
     test_layers_in_bf16();
     test_rows<float>();
     test_rows<double>();
