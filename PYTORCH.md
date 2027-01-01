@@ -124,6 +124,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `optimizer.step()` | `adam.step(learning_rate)` |
 | `save_model(model, path)` from `safetensors.torch` | `save(model, path)` |
 | `load_model(model, path)` | `load(model, path)`. If a tensor is missing or doesn't fit, nothing is loaded. |
+| `torch.save(optimizer.state_dict(), path)` | `save(adam, path)`, and `load(adam, path)` for a new `Adam` with the same parameters |
 | `self.register_buffer("mean", mean)` | `not_trained("mean", self.mean)` in the list of `members()` |
 | `for name, tensor in model.state_dict().items()` | `model.for_each_tensor([](const auto &member) { ... })`, with `member.name` and `member.value` |
 

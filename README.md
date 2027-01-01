@@ -72,15 +72,26 @@ more accurate predictions.
 To train a small GPT on the plays of Shakespeare, and see what it writes:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
-./gpt input.txt
+curl -Lo shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+./gpt shakespeare.txt
 ```
 
 This takes about 20 minutes on 2 CPU cores, and prints a sample every 2 minutes.
-`./gpt input.txt 2000` trains for 2,000 steps instead of 10,000. It also works with
+`./gpt shakespeare.txt 2000` trains for 2,000 steps instead of 10,000. It also works with
 any other text.
 
-With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu input.txt` do the same on the GPU. On a
+With each sample, it saves the model in the folder `shakespeare`. If you stop the program
+and start it again, it continues from there. To let a saved model write a new text:
+
+```bash
+./gpt --write shakespeare
+```
+
+The folder has the same files as a model on Hugging Face: `config.json` with the sizes of the
+model and its vocabulary, and `model.safetensors` with the weights. `training.safetensors` is
+only needed to continue the training.
+
+With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu shakespeare.txt` do the same on the GPU. On a
 Jetson AGX Orin, Shakespeare then takes about 1.5 minutes. `./names_gpt_on_gpu_bf16` and `./gpt_on_gpu_bf16` multiply
 matrices with 16-bit floats, which is faster for larger models and just as accurate.
 
@@ -195,20 +206,19 @@ in which I want to build them, because later ones use parts of earlier ones.
 
 #### 1. Shakespeare GPT: stop, save and continue
 
-`examples/gpt.cpp` trains, but forgets everything when it ends. All later
-examples need this too.
+All later examples need this too.
 
 - [x] A learning rate that changes: `cosine_learning_rate()`
 - [x] Names for parameters, like `blocks.0.expand.weight`, which files need
 - [x] Save the weights as safetensors, and load them into a model: `save()` and
       `load()`
-- [ ] Continue a training: also save the averages and the step of `Adam`, and
+- [x] Continue a training: also save the averages and the step of `Adam`, and
       the random number generator
 - [ ] `AdamW`: `Adam` that also makes weights a little smaller in each step
 - [ ] Limit the size of the gradients, like `clip_grad_norm_` in PyTorch
 - [ ] Dropout. On the GPU, the random numbers should be made there. `randn()`
       makes them on the CPU and copies them.
-- [ ] Write text with a saved model, without training it again
+- [x] Write text with a saved model, without training it again
 
 Done when a training on the CPU that was stopped and continued ends with the
 same weights as one that wasn't, and the validation loss isn't worse than today

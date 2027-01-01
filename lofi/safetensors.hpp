@@ -95,6 +95,8 @@ class SafetensorsFile {
             return "F64";
         } else if constexpr (std::same_as<T, int64_t>) {
             return "I64";
+        } else if constexpr (std::unsigned_integral<T> && sizeof(T) == 8) { // size_t has another name on some systems
+            return "U64";
 #ifdef __STDCPP_FLOAT16_T__
         } else if constexpr (std::same_as<T, std::float16_t>) {
             return "F16";
@@ -257,10 +259,45 @@ class SafetensorsFolder {
 };
 
 /**
- * @brief Save all tensors of a model, also those that aren't trained. load() reads them again.
+ * @brief Write a file, and only replace an old one when the new one is complete and on the disk
  *
- * An old file is only replaced when the new one is complete. If the program or the computer stops before that, the old
- * one is still there.
+ * If the program or the computer stops before that, the old file is still there.
+ *
+ * @param write_contents Gets a function write(bytes, size), which it can call several times
+ */
+void replace_file(const std::filesystem::path &path, const auto &write_contents) {
+    auto new_path = path;
+    new_path += ".new";
+    const auto check = [&](const bool is_ok) {
+        if (!is_ok) {
+            throw std::runtime_error(std::format("`{}`: can't write the file: {}", new_path.string(), strerror(errno)));
+        }
+    };
+    std::ofstream file(new_path, std::ios::binary);
+    check(file.is_open());
+    try {
+        write_contents([&](const void *bytes, const size_t size) {
+            check(file.write(static_cast<const char *>(bytes), static_cast<std::streamsize>(size)).good());
+        });
+        file.close();
+        check(file.good());
+
+        // Otherwise, the new name could be on the disk before the contents
+        const int written = open(new_path.c_str(), O_RDONLY | O_CLOEXEC);
+        check(written != -1);
+        const int error = fsync(written);
+        close(written);
+        check(error == 0);
+        std::filesystem::rename(new_path, path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(new_path, ignored);
+        throw;
+    }
+}
+
+/**
+ * @brief Save all tensors of a model, also those that aren't trained. load() reads them again.
  */
 void save(const std::derived_from<Module> auto &model, const std::filesystem::path &path) {
     no_grad ng_;
@@ -284,19 +321,7 @@ void save(const std::derived_from<Module> auto &model, const std::filesystem::pa
     header.resize((header.size() + 7) / 8 * 8, ' '); // The numbers start at a multiple of 8 bytes
     const uint64_t header_size = header.size();
 
-    auto new_path = path;
-    new_path += ".new";
-    const auto check = [&](const bool is_ok) {
-        if (!is_ok) {
-            throw std::runtime_error(std::format("`{}`: can't write the file: {}", new_path.string(), strerror(errno)));
-        }
-    };
-    std::ofstream file(new_path, std::ios::binary);
-    check(file.is_open());
-    try {
-        const auto write = [&](const void *bytes, const size_t size) {
-            check(file.write(static_cast<const char *>(bytes), static_cast<std::streamsize>(size)).good());
-        };
+    replace_file(path, [&](const auto &write) {
         write(&header_size, sizeof(header_size));
         write(header.data(), header.size());
         model.for_each_tensor(
@@ -304,21 +329,7 @@ void save(const std::derived_from<Module> auto &model, const std::filesystem::pa
                 const auto values = member.value.template to<Device::CPU>().copy(); // Row by row
                 write(values.elements().data, values.size() * sizeof(T));
             });
-        file.close();
-        check(file.good());
-
-        // Otherwise, the new name could be on the disk before the numbers
-        const int written = open(new_path.c_str(), O_RDONLY | O_CLOEXEC);
-        check(written != -1);
-        const int error = fsync(written);
-        close(written);
-        check(error == 0);
-        std::filesystem::rename(new_path, path);
-    } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove(new_path, ignored);
-        throw;
-    }
+    });
 }
 
 /**
@@ -332,7 +343,13 @@ void load(const std::derived_from<Module> auto &model, const std::filesystem::pa
     std::set<std::string> names;
     std::vector<std::function<void()>> copies;
     model.for_each_tensor([&]<typename T, Device D, bool Trained>(const Member<const Tensor<T, D>, Trained> &member) {
-        const auto values = file.read_as<T>(member.name);
+        const auto values = [&] {
+            if constexpr (std::floating_point<T>) {
+                return file.read_as<T>(member.name);
+            } else {
+                return file.read<T>(member.name);
+            }
+        }();
         if (values.extents() != member.value.extents()) {
             std::ostringstream message;
             message << "`" << path.string() << "`: `" << member.name << "` has the extents " << values.extents()

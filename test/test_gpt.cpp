@@ -1,14 +1,23 @@
 #include <algorithm>
 #include <concepts>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #if __has_include(<stdfloat>)
 #include <stdfloat>
 #endif
 
+#include <unistd.h>
+
 #include <examples/gpt.hpp>
+#include <examples/gpt_folder.hpp>
+#include <examples/training_state.hpp>
 #include <lofi/optim.hpp>
+#include <lofi/safetensors.hpp>
 #include <lofi/test_helper.hpp>
 
 const GptConfig tiny{.vocab_size = 5, .context_size = 4, .channels = 6, .heads = 2, .layers = 2};
@@ -106,6 +115,83 @@ void test_weights_in_bf16() {
 }
 #endif
 
+/**
+ * @brief A folder that is deleted at the end
+ */
+struct TemporaryFolder {
+    std::filesystem::path path = std::filesystem::temp_directory_path() / ("lofi_gpt_" + std::to_string(getpid()));
+
+    TemporaryFolder() { std::filesystem::create_directory(path); }
+    ~TemporaryFolder() { std::filesystem::remove_all(path); }
+};
+
+/**
+ * @brief A training that was stopped and continued ends with exactly the same weights as one that wasn't
+ */
+void test_continue() {
+    const TemporaryFolder temporary;
+    const GptFolder folder(temporary.path);
+    const auto take_steps = [](const Gpt<float> &model, Adam<float> &adam, const int steps, std::mt19937 &gen) {
+        for (int i = 0; i < steps; ++i) {
+            const auto tokens = random_tokens({2, 4}, gen);
+            const auto next_tokens = random_tokens({2, 4}, gen);
+            const auto loss = model.loss(tokens, next_tokens);
+            loss.zero_grad();
+            loss.backward();
+            adam.step(0.01);
+        }
+    };
+    std::mt19937 gen(5);
+    const Gpt<float> model(tiny, gen);
+    Adam<float> adam(model.parameters());
+    take_steps(model, adam, 10, gen);
+    save(TrainingState(model, adam, 10, gen), folder.training());
+    take_steps(model, adam, 10, gen);
+
+    std::mt19937 other_gen(6);
+    const Gpt<float> continued(tiny, other_gen);
+    Adam<float> continued_adam(continued.parameters());
+    const TrainingState state(continued, continued_adam, 0, other_gen);
+    load(state, folder.training());
+    is_equal(state.num_steps.item(), 10ul);
+    other_gen = state.generator();
+    take_steps(continued, continued_adam, 10, other_gen);
+
+    is_equal(other_gen == gen, true);
+    const auto expected = model.parameters();
+    const auto actual = continued.parameters();
+    for (size_t i = 0; i < expected.size(); ++i) {
+        is_equal(actual[i].copy(), expected[i]);
+    }
+}
+
+/**
+ * @brief config.json has the sizes of a model and its vocabulary, also with bytes that aren't characters
+ */
+void test_config() {
+    const TemporaryFolder temporary;
+    const GptFolder folder(temporary.path);
+    std::string all_bytes;
+    for (int i = 0; i < 256; ++i) {
+        all_bytes += static_cast<char>(i);
+    }
+    for (const std::string &text : {std::string("To be,\nor \"not\" \\ to be"), all_bytes}) {
+        const Vocabulary vocabulary(text);
+        const GptConfig config{
+            .vocab_size = vocabulary.size(), .context_size = 7, .channels = 8, .heads = 2, .layers = 3};
+        folder.write_config(config, vocabulary);
+        const auto [saved_config, saved_vocabulary] = folder.read_config();
+        is_equal(saved_config == config, true);
+        is_equal(saved_vocabulary.characters() == vocabulary.characters(), true);
+        is_equal(saved_vocabulary.encode(text) == vocabulary.encode(text), true);
+    }
+
+    std::ofstream(folder.config()) << R"({"vocab_size": 3, "context_size": 1, "channels": 1, "heads": 1, "layers": 1,)"
+                                   << R"( "vocabulary": "ab"})";
+    throws_exception(std::runtime_error, folder.read_config());
+    throws_exception(std::runtime_error, GptFolder("/does/not/exist").read_config());
+}
+
 int main(int, char **argv) {
     test_gradients();
     test_causal();
@@ -114,6 +200,8 @@ int main(int, char **argv) {
     test_training<std::bfloat16_t>();
     test_weights_in_bf16();
 #endif
+    test_continue();
+    test_config();
 
     return report_results(argv[0]);
 }

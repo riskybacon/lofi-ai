@@ -52,6 +52,8 @@ struct GptConfig {
     size_t channels = 128;
     size_t heads = 4;
     size_t layers = 4;
+
+    bool operator==(const GptConfig &) const = default;
 };
 
 /**

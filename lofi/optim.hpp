@@ -8,8 +8,10 @@
 #include <numbers>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
+#include <lofi/nn.hpp>
 #include <lofi/tensor.hpp>
 
 /**
@@ -39,18 +41,17 @@ struct AdamOptions {
  *
  * It follows the average gradient of the last steps instead of only the current one. Each element is
  * divided by the usual size of its gradient, so that all of them change at a similar speed.
+ *
+ * It is a Module, so save() and load() also work for what it remembers. The parameters belong to the model, and
+ * aren't a part of that.
  */
 template <std::floating_point T, Device D = Device::CPU>
-class Adam {
-    struct State {
-        Tensor<T, D> parameter;
-        Tensor<T, D> mean;   //< The average gradient
-        Tensor<T, D> square; //< The average of the squared gradient
-    };
-
-    std::vector<State> states_;
+class Adam : public Module {
+    std::vector<Tensor<T, D>> parameters_;
+    std::vector<Tensor<T, D>> means_;   //< The average gradient of each parameter
+    std::vector<Tensor<T, D>> squares_; //< The average of the squared gradient
+    Tensor<size_t> num_steps_ = Tensor<size_t>::zeros({});
     AdamOptions<T> options_;
-    size_t num_steps_ = 0;
 
   public:
     explicit Adam(const std::span<const Tensor<T, D>> parameters, const AdamOptions<T> &options = {})
@@ -59,7 +60,9 @@ class Adam {
             if (p.layout().has_repeats()) {
                 throw std::invalid_argument("Adam: can't change a broadcast tensor, because its elements are repeated");
             }
-            states_.push_back({p, Tensor<T, D>::zeros_like(p), Tensor<T, D>::zeros_like(p)});
+            parameters_.push_back(p);
+            means_.push_back(Tensor<T, D>::zeros_like(p));
+            squares_.push_back(Tensor<T, D>::zeros_like(p));
         }
     }
 
@@ -69,17 +72,23 @@ class Adam {
     void step(const T learning_rate) {
         const auto [beta1, beta2, eps] = options_;
 
-        ++num_steps_;
-        const T mean_scale = 1 / (1 - std::pow(beta1, static_cast<T>(num_steps_)));
-        const T square_scale = 1 / (1 - std::pow(beta2, static_cast<T>(num_steps_)));
+        const size_t num_steps = num_steps_.item() + 1;
+        num_steps_ = num_steps;
+        const T mean_scale = 1 / (1 - std::pow(beta1, static_cast<T>(num_steps)));
+        const T square_scale = 1 / (1 - std::pow(beta2, static_cast<T>(num_steps)));
 
         const lofi::AdamStep<T> func{learning_rate, beta1, beta2, eps, mean_scale, square_scale};
-        for (const auto &[parameter, mean, square] : states_) {
+        for (const auto &[parameter, mean, square] : zip(parameters_, means_, squares_)) {
             for_each_element(func, parameter.elements(), mean.elements(), square.elements(),
                              parameter.grad().elements());
             for (const auto &changed : {parameter, mean, square}) {
                 changed.node()->data->mark_changed();
             }
         }
+    }
+
+    auto members(this auto &self) {
+        return std::tuple{not_trained("means", self.means_), not_trained("squares", self.squares_),
+                          not_trained("num_steps", self.num_steps_)};
     }
 };

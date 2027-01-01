@@ -1,7 +1,12 @@
 #include <cmath>
+#include <filesystem>
+#include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include <lofi/optim.hpp>
+#include <lofi/safetensors.hpp>
 #include <lofi/test_helper.hpp>
 
 /**
@@ -39,6 +44,38 @@ void test_adam() {
     is_equal(x.at(1, 1), start[3]);
 }
 
+/**
+ * @brief Adam continues exactly like before if it gets its averages and its number of steps back
+ */
+void test_save_adam() {
+    const auto path = std::filesystem::temp_directory_path() / ("lofi_adam_" + std::to_string(getpid()));
+    const auto take_steps = [](Adam<float> &adam, const Tensor<float> &x, const int steps) {
+        for (int i = 0; i < steps; ++i) {
+            const auto loss = (x * x * x).sum();
+            loss.zero_grad();
+            loss.backward();
+            adam.step(0.1);
+        }
+    };
+    const Tensor<float> x({3}, {1, -2, 3});
+    Adam<float> adam(std::vector{x});
+    take_steps(adam, x, 5);
+    save(adam, path);
+    const Tensor<float> continued = x.copy();
+    const Tensor<float> started_again = x.copy();
+    take_steps(adam, x, 5);
+
+    Adam<float> loaded(std::vector{continued});
+    load(loaded, path);
+    take_steps(loaded, continued, 5);
+    is_equal(continued.copy(), x);
+
+    Adam<float> fresh(std::vector{started_again});
+    take_steps(fresh, started_again, 5);
+    is_equal((started_again - x).pow(2).sum().item() > 0, true); // Without them, it goes another way
+    std::filesystem::remove(path);
+}
+
 void test_cosine_learning_rate() {
     const auto rate = [](const size_t step) { return cosine_learning_rate<double>(step, 110, 10, 3, 1); };
     is_close(static_cast<float>(rate(0)), 0.3f);
@@ -52,6 +89,7 @@ int main(int, char **argv) {
     test_cosine_learning_rate();
     test_adam<float>();
     test_adam<double>();
+    test_save_adam();
 
     return report_results(argv[0]);
 }

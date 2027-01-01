@@ -78,7 +78,8 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 - `build/examples/names_gpt` also trains on names. Its test loss is 1.983, and 1.99 on average over five
   seeds. The arguments `6000 1` set the number of steps and the seed.
 - `build/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
-  after all steps is about 1.56.
+  after all steps is about 1.56. It continues a training that it finds in the folder of the model, so delete that folder
+  before you compare two versions.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
   little: threads add up the gradient of the token embeddings in a random order.
@@ -116,8 +117,10 @@ ctest --test-dir build -L pytorch --output-on-failure   # Before every push, nee
 | `lofi/cuda/parts.hpp` | For a result that several blocks compute together: finds the last block, which adds up the parts |
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `lofi/json.hpp` | Reads JSON, like the header of a safetensors file |
-| `lofi/safetensors.hpp` | `save()` and `load()` for models, and reads the files of models from Hugging Face |
+| `lofi/safetensors.hpp` | `save()` and `load()` for models and `Adam`, and reads the files of models from Hugging Face |
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
+| `examples/gpt_folder.hpp` | The folder of a trained GPT, like on Hugging Face: `config.json` with the vocabulary, and the weights |
+| `examples/training_state.hpp` | Everything that a training needs to continue, in one file |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |

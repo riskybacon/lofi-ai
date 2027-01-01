@@ -2,15 +2,20 @@
  * @brief Trains a small GPT on a text, one character at a time, and lets it write
  *
  * Usage: gpt TEXT_FILE [number of steps]
+ *        gpt --write FOLDER
  *
- * gpt_on_gpu does the same on the GPU.
+ * The model of `shakespeare.txt` is saved in the folder `shakespeare`, about 12 times during the training. If the
+ * program is started again, it continues from there. With --write, it only writes a new text with the model in a
+ * folder.
+ *
+ * gpt_on_gpu does the same on the GPU, and can also continue what was trained on the CPU.
  *
  * README.md says where to get the plays of Shakespeare. It trains on the first 90% of the text and is
  * tested on the rest. The model has 818,241 parameters for the 65 characters of Shakespeare.
  */
 #include <algorithm>
-#include <array>
 #include <chrono>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -19,21 +24,25 @@
 #include <iterator>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <examples/device.hpp>
 #include <examples/gpt.hpp>
+#include <examples/gpt_folder.hpp>
 #include <examples/predictor.hpp>
+#include <examples/training_state.hpp>
 #include <lofi/optim.hpp>
+#include <lofi/safetensors.hpp>
 
 constexpr size_t context_size = 64;
 constexpr size_t batch_size = 12;
 constexpr size_t warmup_steps = 100;
 constexpr float max_learning_rate = 2e-3;
 constexpr float min_learning_rate = 1e-4;
+constexpr float temperature = 0.8;
 
 /**
  * @brief Read a file, or return an error message
@@ -49,35 +58,6 @@ std::expected<std::string, std::string> read_text(const std::filesystem::path &p
     }
     return text;
 }
-
-/**
- * @brief Gives each different character of a text a number
- */
-class Vocabulary {
-    std::string characters_;
-    std::array<size_t, 256> tokens_{};
-
-  public:
-    explicit Vocabulary(std::string text) : characters_(std::move(text)) {
-        std::ranges::sort(characters_);
-        const auto rest = std::ranges::unique(characters_);
-        characters_.erase(rest.begin(), rest.end());
-        for (size_t i = 0; i < characters_.size(); ++i) {
-            tokens_[static_cast<unsigned char>(characters_[i])] = i;
-        }
-    }
-
-    size_t size() const { return characters_.size(); }
-
-    char decode(const size_t token) const { return characters_.at(token); }
-
-    std::vector<size_t> encode(const std::string_view text) const {
-        std::vector<size_t> out;
-        std::ranges::transform(text, std::back_inserter(out),
-                               [this](const char c) { return tokens_[static_cast<unsigned char>(c)]; });
-        return out;
-    }
-};
 
 struct Batch {
     Tensor<size_t, device> tokens;
@@ -134,7 +114,32 @@ std::string write_text(Predictor<float, device, InProducts, InProducts> &predict
     return out;
 }
 
-void run(const std::string &text, const size_t num_steps) {
+/**
+ * @brief Check that a model in this folder fits to the text, or prepare the folder for a new one
+ *
+ * @return Whether there is a training to continue
+ */
+bool prepare_folder(const GptFolder &folder, const GptConfig &config, const Vocabulary &vocabulary) {
+    if (std::filesystem::exists(folder.training())) {
+        const auto [saved_config, saved_vocabulary] = folder.read_config();
+        if (saved_config != config || saved_vocabulary.characters() != vocabulary.characters()) {
+            throw std::runtime_error(std::format("The model in `{}` has other sizes, or was trained with other "
+                                                 "characters. Rename the folder to train a new one.",
+                                                 folder.path().string()));
+        }
+        return true;
+    }
+    if (std::filesystem::exists(folder.model())) {
+        throw std::runtime_error(std::format("`{}` is missing, so the training can't continue. Rename the folder to "
+                                             "train a new model.",
+                                             folder.training().string()));
+    }
+    std::filesystem::create_directories(folder.path());
+    folder.write_config(config, vocabulary);
+    return false;
+}
+
+void train(const std::string &text, const GptFolder &folder, const size_t num_steps) {
     const Vocabulary vocabulary(text);
     const std::vector<size_t> all = vocabulary.encode(text);
     const auto training = std::span(all).first(all.size() * 9 / 10);
@@ -145,6 +150,15 @@ void run(const std::string &text, const size_t num_steps) {
                                                init_gen);
     const auto parameters = model.parameters();
     Adam<float, device> adam(parameters, {.beta2 = 0.99});
+    std::mt19937 gen(1337);
+
+    size_t first_step = 0;
+    if (prepare_folder(folder, model.config, vocabulary)) {
+        const TrainingState state(model, adam, first_step, gen);
+        load(state, folder.training());
+        first_step = state.num_steps.item();
+        gen = state.generator();
+    }
 
     size_t num_parameters = 0;
     for (const auto &parameter : parameters) {
@@ -152,20 +166,23 @@ void run(const std::string &text, const size_t num_steps) {
     }
     std::cout << std::format("{} characters, {} different ones, {} parameters\n", all.size(), vocabulary.size(),
                              num_parameters)
-              << std::format("untrained: validation loss {:.4f}", evaluate(model, validation)) << std::endl;
+              << std::format("{} `{}` after step {}: validation loss {:.4f}",
+                             first_step == 0 ? "New model in" : "Continue in", folder.path().string(), first_step,
+                             evaluate(model, validation))
+              << std::endl;
 
     // Writes text with weights in the type for matrix products, so that they aren't converted for each token
     std::mt19937 unused_gen;
     const Gpt<float, device, InProducts, InProducts> writer(model.config, unused_gen);
-    Predictor<float, device, InProducts, InProducts> predict(writer, 0.8);
-    std::mt19937 gen(1337);
+    Predictor<float, device, InProducts, InProducts> predict(writer, temperature);
     std::uniform_int_distribution<size_t> random_start(0, training.size() - context_size - 1);
     std::vector<size_t> starts(batch_size);
 
     const size_t steps_per_report = std::max<size_t>(1, num_steps / 12);
     const auto start_time = std::chrono::steady_clock::now();
     float loss_sum = 0;
-    for (size_t step = 0; step < num_steps; ++step) {
+    size_t num_losses = 0;
+    for (size_t step = first_step; step < num_steps; ++step) {
         std::ranges::generate(starts, [&]() { return random_start(gen); });
         const auto [tokens, next_tokens] = make_batch(training, starts);
 
@@ -175,16 +192,23 @@ void run(const std::string &text, const size_t num_steps) {
         adam.step(cosine_learning_rate(step, num_steps, warmup_steps, max_learning_rate, min_learning_rate));
 
         loss_sum += loss.item();
-        if ((step + 1) % steps_per_report == 0) {
+        ++num_losses;
+        const bool is_report = (step + 1) % steps_per_report == 0;
+        if (is_report || step + 1 == num_steps) {
+            save(TrainingState(model, adam, step + 1, gen), folder.training());
+            save(model, folder.model());
+        }
+        if (is_report) {
             const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start_time;
             writer.copy_parameters(model);
             std::mt19937 text_gen(1);
             std::cout << std::format("step {}: training loss {:.4f}, validation loss {:.4f}, {:.0f} s\n", step + 1,
-                                     loss_sum / static_cast<float>(steps_per_report), evaluate(model, validation),
+                                     loss_sum / static_cast<float>(num_losses), evaluate(model, validation),
                                      seconds.count())
                       << write_text(predict, vocabulary, "\n", 200, text_gen) << "\n"
                       << std::endl;
             loss_sum = 0;
+            num_losses = 0;
         }
     }
 
@@ -192,16 +216,38 @@ void run(const std::string &text, const size_t num_steps) {
     std::cout << "----------------" << write_text(predict, vocabulary, "\n", 2000, gen) << std::endl;
 }
 
+/**
+ * @brief Write another text each time, with a model that was trained before
+ */
+void write(const GptFolder &folder) {
+    const auto [config, vocabulary] = folder.read_config();
+    std::mt19937 gen(std::random_device{}());
+    const Gpt<float, device, InProducts, InProducts> model(config, gen);
+    load(model, folder.model());
+    Predictor<float, device, InProducts, InProducts> predict(model, temperature);
+    std::cout << write_text(predict, vocabulary, "\n", 2000, gen) << std::endl;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " TEXT_FILE [number of steps]" << std::endl;
+    if (argc < 2 || (argv[1] == std::string_view("--write") && argc < 3)) {
+        std::cerr << "Usage: " << argv[0] << " TEXT_FILE [number of steps]\n"
+                  << "       " << argv[0] << " --write FOLDER" << std::endl;
         return 1;
     }
-    const auto text = read_text(argv[1]);
-    if (!text) {
-        std::cerr << text.error() << std::endl;
+    try {
+        if (argv[1] == std::string_view("--write")) {
+            write(GptFolder(argv[2]));
+            return 0;
+        }
+        const auto text = read_text(argv[1]);
+        if (!text) {
+            std::cerr << text.error() << std::endl;
+            return 1;
+        }
+        train(*text, GptFolder(std::filesystem::path(argv[1]).stem()), argc > 2 ? std::stoul(argv[2]) : 10000);
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << std::endl;
         return 1;
     }
-    run(*text, argc > 2 ? std::stoul(argv[2]) : 10000);
     return 0;
 }
