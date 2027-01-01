@@ -94,7 +94,7 @@ pixi run example mlp       # Builds and runs an example
 - `build/release/examples/names_gpt` also trains on names. Its test loss is 1.983, and 1.99 on average over five
   seeds. The arguments `6000 1` set the number of steps and the seed.
 - `build/release/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
-  after all steps is about 1.56. It continues a training that it finds in the folder of the model, so delete that folder
+  after all steps is about 1.54. It continues a training that it finds in the folder of the model, so delete that folder
   before you compare two versions. For `pixi run shakespeare`, it is `data/shakespeare`.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
@@ -120,7 +120,7 @@ pixi run example mlp       # Builds and runs an example
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients. Most of them are for language models, like attention with a cache. |
-| `lofi/optim.hpp` | `Adam` |
+| `lofi/optim.hpp` | `Adam`, which is also `AdamW`, and a learning rate that changes |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
 | `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |
@@ -134,7 +134,7 @@ pixi run example mlp       # Builds and runs an example
 | `lofi/graphviz.hpp` | Draws the graph of a tensor |
 | `lofi/json.hpp` | Reads JSON, like the header of a safetensors file |
 | `lofi/safetensors.hpp` | `save()` and `load()` for models and `Adam`, and reads the files of models from Hugging Face |
-| `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, and a program that trains it on a text |
+| `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, with its `GptAdam`, and a program that trains it on a text |
 | `examples/gpt_folder.hpp` | The folder of a trained GPT, like on Hugging Face: `config.json` with the vocabulary, and the weights |
 | `examples/training_state.hpp` | Everything that a training needs to continue, in one file |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |

@@ -13,10 +13,10 @@
  * @brief Compare a few steps with the formulas of the paper, for one element at a time
  */
 template <typename T>
-void test_adam() {
+void test_adam(const T weight_decay) {
     const std::vector<T> start = {1, -2, 3, 0.5};
     const T learning_rate = 0.1;
-    const AdamOptions<T> options{.beta1 = 0.8, .beta2 = 0.9, .eps = 1e-6};
+    const AdamOptions<T> options{.beta1 = 0.8, .beta2 = 0.9, .eps = 1e-6, .weight_decay = weight_decay};
 
     const Tensor<T> x({2, 2}, start);
     const Tensor<T> scale({2, 2}, {1, 10, -0.1, 0}); // The last element never has a gradient
@@ -37,11 +37,13 @@ void test_adam() {
             square[i] = options.beta2 * square[i] + (1 - options.beta2) * grad * grad;
             const T mean_hat = mean[i] / (1 - std::pow(options.beta1, T(step)));
             const T square_hat = square[i] / (1 - std::pow(options.beta2, T(step)));
+            expected[i] -= learning_rate * weight_decay * expected[i];
             expected[i] -= learning_rate * mean_hat / (std::sqrt(square_hat) + options.eps);
         }
         is_close(x, Tensor<T>({2, 2}, expected));
     }
-    is_equal(x.at(1, 1), start[3]);
+    // Without a gradient, only the weight decay changes it
+    is_close(x.at(1, 1), start[3] * std::pow(1 - learning_rate * weight_decay, T(5)));
 }
 
 /**
@@ -87,8 +89,10 @@ void test_cosine_learning_rate() {
 
 int main(int, char **argv) {
     test_cosine_learning_rate();
-    test_adam<float>();
-    test_adam<double>();
+    test_adam<float>(0);
+    test_adam<double>(0);
+    test_adam<float>(0.5);
+    test_adam<double>(0.5);
     test_save_adam();
 
     return report_results(argv[0]);

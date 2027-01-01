@@ -656,7 +656,7 @@ void test_layers() {
     const auto x = Tensor<double>::randn({16, 4}, gen);
     const auto labels = Tensor<size_t>::randint(0, 3, {16}, gen);
     const auto train = [&]<Device D>(auto &model, const std::vector<Tensor<double, D>> &parameters) {
-        Adam<double, D> adam(parameters);
+        Adam<double, D> adam(parameters, {.weight_decay = 0.1});
         for (int i = 0; i < 10; ++i) {
             const auto loss = cross_entropy(model(x.to<D>()), labels.to<D>());
             loss.zero_grad();

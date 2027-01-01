@@ -2,7 +2,7 @@
 Trains the same small GPT with Tensor and with PyTorch, and compares them after each step.
 
 Both get the same start values and batches. PyTorch uses its own layer norm, attention, GELU, cross
-entropy and Adam, so a mistake in any of them, or in a gradient, shows up as a different loss.
+entropy and AdamW, so a mistake in any of them, or in a gradient, shows up as a different loss.
 
 Usage: python3 compare_training.py PATH_TO_TRAIN_GPT TEXT_FILE [NUMBER_OF_STEPS]
 """
@@ -15,6 +15,7 @@ import torch.nn.functional as F
 VOCAB_SIZE, CONTEXT_SIZE, CHANNELS, HEADS, LAYERS = 27, 16, 32, 4, 2
 BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
+WEIGHT_DECAY = 0.1
 TOLERANCE = 1e-9  # In double precision, only rounding errors are left
 
 
@@ -62,8 +63,9 @@ def main():
         text = torch.tensor([max(0, ord(c) - 96) if c <= "z" else 0 for c in file.read().lower()])
 
     parameters = start_values()
-    optimizer = torch.optim.Adam(parameters, lr=LEARNING_RATE)
-    config = [VOCAB_SIZE, CONTEXT_SIZE, CHANNELS, HEADS, LAYERS, num_steps, BATCH_SIZE, LEARNING_RATE]
+    optimizer = torch.optim.AdamW(parameters, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    config = [VOCAB_SIZE, CONTEXT_SIZE, CHANNELS, HEADS, LAYERS, num_steps, BATCH_SIZE, LEARNING_RATE,
+              WEIGHT_DECAY]
     program = [" ".join(map(str, config))] + [numbers(p) for p in parameters]
 
     expected = []

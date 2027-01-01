@@ -42,6 +42,7 @@ constexpr size_t batch_size = 12;
 constexpr size_t warmup_steps = 100;
 constexpr float max_learning_rate = 2e-3;
 constexpr float min_learning_rate = 1e-4;
+constexpr float weight_decay = 0.1;
 constexpr float temperature = 0.8;
 
 /**
@@ -149,7 +150,7 @@ void train(const std::string &text, const GptFolder &folder, const size_t num_st
     const Gpt<float, device, InProducts> model({.vocab_size = vocabulary.size(), .context_size = context_size},
                                                init_gen);
     const auto parameters = model.parameters();
-    Adam<float, device> adam(parameters, {.beta2 = 0.99});
+    GptAdam<float, device> adam(parameters, {.beta2 = 0.99, .weight_decay = weight_decay});
     std::mt19937 gen(1337);
 
     size_t first_step = 0;

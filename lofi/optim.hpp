@@ -31,16 +31,21 @@ T cosine_learning_rate(const size_t step, const size_t num_steps, const size_t w
 
 template <std::floating_point T>
 struct AdamOptions {
-    T beta1 = 0.9;   //< How much of the average gradient to keep in each step
-    T beta2 = 0.999; //< The same for the average of the squared gradient
-    T eps = 1e-8;    //< Prevents a division by zero
+    T beta1 = 0.9;      //< How much of the average gradient to keep in each step
+    T beta2 = 0.999;    //< The same for the average of the squared gradient
+    T eps = 1e-8;       //< Prevents a division by zero
+    T weight_decay = 0; //< Each step shrinks the parameters by this times the learning rate. It is then AdamW.
 };
 
 /**
- * @brief Adam, like in torch.optim.Adam. See https://arxiv.org/abs/1412.6980
+ * @brief Adam, like in torch.optim.Adam, and AdamW. See https://arxiv.org/abs/1412.6980
  *
  * It follows the average gradient of the last steps instead of only the current one. Each element is
  * divided by the usual size of its gradient, so that all of them change at a similar speed.
+ *
+ * With a weight decay, it is torch.optim.AdamW: no parameter gets large without a reason. See
+ * https://arxiv.org/abs/1711.05101. A weight decay that is added to the gradient instead, like the one of
+ * torch.optim.Adam, would be divided by the size of the gradients, too.
  *
  * It is a Module, so save() and load() also work for what it remembers. The parameters belong to the model, and
  * aren't a part of that.
@@ -70,14 +75,14 @@ class Adam : public Module {
      * @brief Change the parameters once, with the gradients that backward() gave them
      */
     void step(const T learning_rate) {
-        const auto [beta1, beta2, eps] = options_;
+        const auto [beta1, beta2, eps, weight_decay] = options_;
 
         const size_t num_steps = num_steps_.item() + 1;
         num_steps_ = num_steps;
         const T mean_scale = 1 / (1 - std::pow(beta1, static_cast<T>(num_steps)));
         const T square_scale = 1 / (1 - std::pow(beta2, static_cast<T>(num_steps)));
-
-        const lofi::AdamStep<T> func{learning_rate, beta1, beta2, eps, mean_scale, square_scale};
+        const T keep = 1 - learning_rate * weight_decay;
+        const lofi::AdamStep<T> func{learning_rate, beta1, beta2, eps, mean_scale, square_scale, keep};
         for (const auto &[parameter, mean, square] : zip(parameters_, means_, squares_)) {
             for_each_element(func, parameter.elements(), mean.elements(), square.elements(),
                              parameter.grad().elements());

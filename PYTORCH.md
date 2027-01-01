@@ -47,6 +47,9 @@ A kernel can't throw. If an index in a GPU tensor is out of range, the next copy
 in `item()`. No memory outside of the tensor is used, and the program can go on after the exception.
 In PyTorch, every later operation on the GPU fails as well.
 
+The `weight_decay` of our `Adam` is the one of `torch.optim.AdamW`: it makes the parameters smaller. The one of
+`torch.optim.Adam` is added to the gradient instead, which usually works less well.
+
 If `index` is a tensor without dimensions, `a[index]` is a copy, like for every other index. In
 PyTorch it is a view.
 
@@ -121,6 +124,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `with torch.no_grad():` | `no_grad guard;` until the end of the block |
 | `optimizer.zero_grad()` | `loss.zero_grad()`, for all tensors that `loss` depends on |
 | `torch.optim.Adam(parameters, betas=(0.9, 0.99))` | `Adam<float> adam(parameters, {.beta2 = 0.99});` |
+| `torch.optim.AdamW(parameters, weight_decay=0.1)` | `Adam<float> adam(parameters, {.weight_decay = 0.1});` |
 | `optimizer.step()` | `adam.step(learning_rate)` |
 | `save_model(model, path)` from `safetensors.torch` | `save(model, path)` |
 | `load_model(model, path)` | `load(model, path)`. If a tensor is missing or doesn't fit, nothing is loaded. |
@@ -154,4 +158,4 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
 * Two tensors with different element types in one operation. Convert one of them with `to()`.
 * On the GPU: converting the element type, and math with other types than `float` and `double`
 * Gradients of gradients, like with `create_graph=True`
-* Optimizers other than `Adam`, and its options other than `betas` and `eps`
+* Optimizers other than `Adam` and `AdamW`, and their options other than `betas`, `eps` and `weight_decay`

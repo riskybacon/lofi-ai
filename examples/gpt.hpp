@@ -5,7 +5,9 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <concepts>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <tuple>
@@ -13,6 +15,7 @@
 
 #include <lofi/fused.hpp>
 #include <lofi/nn.hpp>
+#include <lofi/optim.hpp>
 
 /**
  * @brief Tokens first collect information from each other, then each one works on its own
@@ -120,5 +123,36 @@ struct Gpt : Module {
             blocks.emplace_back(config.channels, config.heads, gen);
         }
         return blocks;
+    }
+};
+
+/**
+ * @brief Adam for a GPT, with weight decay only for its matrices, like in nanoGPT
+ *
+ * A bias or a layer norm has only a few numbers for each channel. They can't memorize much, so making them smaller
+ * doesn't help.
+ */
+template <std::floating_point T, Device D = Device::CPU>
+struct GptAdam : Module {
+    Adam<T, D> matrices;
+    Adam<T, D> others;
+
+    GptAdam(const std::vector<Tensor<T, D>> &parameters, const AdamOptions<T> &options)
+        : matrices(select(parameters, true), options),
+          others(select(parameters, false), {.beta1 = options.beta1, .beta2 = options.beta2, .eps = options.eps}) {}
+
+    void step(const T learning_rate) {
+        matrices.step(learning_rate);
+        others.step(learning_rate);
+    }
+
+    auto members(this auto &self) { return std::tuple{named("matrices", self.matrices), named("others", self.others)}; }
+
+  private:
+    static std::vector<Tensor<T, D>> select(const std::vector<Tensor<T, D>> &parameters, const bool matrices) {
+        std::vector<Tensor<T, D>> out;
+        std::ranges::copy_if(parameters, std::back_inserter(out),
+                             [&](const auto &parameter) { return (parameter.rank() > 1) == matrices; });
+        return out;
     }
 };

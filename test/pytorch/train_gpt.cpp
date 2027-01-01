@@ -43,6 +43,7 @@ int main() {
     const auto num_steps = read<size_t>();
     const auto batch = read<size_t>();
     const auto learning_rate = read<double>();
+    const auto weight_decay = read<double>();
 
     std::mt19937 gen;
     const Gpt<double, device> model(config, gen);
@@ -55,7 +56,7 @@ int main() {
         parameter += values.to<device>();
     }
 
-    Adam<double, device> adam(parameters);
+    Adam<double, device> adam(parameters, {.weight_decay = weight_decay});
     for (size_t step = 0; step < num_steps; ++step) {
         const auto tokens = read_tokens(batch, config.context_size);
         const auto next_tokens = read_tokens(batch, config.context_size);

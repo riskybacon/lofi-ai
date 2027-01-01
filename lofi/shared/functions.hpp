@@ -282,11 +282,12 @@ struct AdamStep {
     T eps;
     T mean_scale; //< The averages start at zero, so they are too small in the first steps. This corrects them.
     T square_scale;
+    T keep; //< How much of the parameter is left after the weight decay. 1 without it.
 
     constexpr void operator()(T &parameter, T &mean, T &square, const T &grad) const {
         mean = beta1 * mean + (1 - beta1) * grad;
         square = beta2 * square + (1 - beta2) * grad * grad;
-        parameter -= learning_rate * (mean * mean_scale) / (std::sqrt(square * square_scale) + eps);
+        parameter = keep * parameter - learning_rate * (mean * mean_scale) / (std::sqrt(square * square_scale) + eps);
     }
 };
 

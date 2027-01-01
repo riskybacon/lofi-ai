@@ -125,3 +125,13 @@ How long everything took before and after a step of the plan. Times on a GPU wit
 - One kernel adds the result of a layer and normalizes the sum, instead of two. On an Orin, this makes at most 1% of a
   difference, which is about as much as the measurements vary. On an H100, it takes 3.6 µs for 128 tokens, 128 times for each
   step, and makes a token of 8 to 64 texts of Qwen3.8-27B 0.5 to 0.6 ms faster.
+
+## How well models learn
+
+- Weight decay, for the GPT that writes Shakespeare. The validation loss after all steps, for two seeds, on an Orin:
+
+  | Weight decay | Seed 0 | Seed 1 |
+  | --- | --- | --- |
+  | None | 1.556 | 1.551 |
+  | 0.1 for all parameters | 1.553 | 1.548 |
+  | 0.1 only for the matrices, like in nanoGPT | 1.546 | 1.541 |

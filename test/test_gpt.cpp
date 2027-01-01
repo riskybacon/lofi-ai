@@ -131,7 +131,7 @@ struct TemporaryFolder {
 void test_continue() {
     const TemporaryFolder temporary;
     const GptFolder folder(temporary.path);
-    const auto take_steps = [](const Gpt<float> &model, Adam<float> &adam, const int steps, std::mt19937 &gen) {
+    const auto take_steps = [](const Gpt<float> &model, GptAdam<float> &adam, const int steps, std::mt19937 &gen) {
         for (int i = 0; i < steps; ++i) {
             const auto tokens = random_tokens({2, 4}, gen);
             const auto next_tokens = random_tokens({2, 4}, gen);
@@ -143,14 +143,14 @@ void test_continue() {
     };
     std::mt19937 gen(5);
     const Gpt<float> model(tiny, gen);
-    Adam<float> adam(model.parameters());
+    GptAdam<float> adam(model.parameters(), {.weight_decay = 0.1});
     take_steps(model, adam, 10, gen);
     save(TrainingState(model, adam, 10, gen), folder.training());
     take_steps(model, adam, 10, gen);
 
     std::mt19937 other_gen(6);
     const Gpt<float> continued(tiny, other_gen);
-    Adam<float> continued_adam(continued.parameters());
+    GptAdam<float> continued_adam(continued.parameters(), {.weight_decay = 0.1});
     const TrainingState state(continued, continued_adam, 0, other_gen);
     load(state, folder.training());
     is_equal(state.num_steps.item(), 10ul);
@@ -162,6 +162,25 @@ void test_continue() {
     const auto actual = continued.parameters();
     for (size_t i = 0; i < expected.size(); ++i) {
         is_equal(actual[i].copy(), expected[i]);
+    }
+}
+
+/**
+ * @brief The weight decay changes matrices, but not biases and layer norms
+ */
+void test_weight_decay() {
+    std::mt19937 gen(5);
+    const Gpt<float> model(tiny, gen);
+    std::vector<Tensor<float>> before;
+    for (const auto &parameter : model.parameters()) {
+        before.push_back(parameter.copy());
+    }
+    GptAdam<float> adam(model.parameters(), {.weight_decay = 0.1});
+    adam.step(0.5); // All gradients are still 0
+    size_t i = 0;
+    for (const auto &parameter : model.parameters()) {
+        is_close(parameter, before[i] * (parameter.rank() > 1 ? 0.95f : 1.f));
+        ++i;
     }
 }
 
@@ -201,6 +220,7 @@ int main(int, char **argv) {
     test_weights_in_bf16();
 #endif
     test_continue();
+    test_weight_decay();
     test_config();
 
     return report_results(argv[0]);
