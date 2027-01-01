@@ -126,6 +126,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `torch.optim.Adam(parameters, betas=(0.9, 0.99))` | `Adam<float> adam(parameters, {.beta2 = 0.99});` |
 | `torch.optim.AdamW(parameters, weight_decay=0.1)` | `Adam<float> adam(parameters, {.weight_decay = 0.1});` |
 | `optimizer.step()` | `adam.step(learning_rate)` |
+| `torch.nn.utils.clip_grad_norm_(parameters, 1.0)` | `clip_grad_norm(parameters, 1.0)`, which returns a number and not a tensor |
 | `save_model(model, path)` from `safetensors.torch` | `save(model, path)` |
 | `load_model(model, path)` | `load(model, path)`. If a tensor is missing or doesn't fit, nothing is loaded. |
 | `torch.save(optimizer.state_dict(), path)` | `save(adam, path)`, and `load(adam, path)` for a new `Adam` with the same parameters |

@@ -44,6 +44,7 @@ int main() {
     const auto batch = read<size_t>();
     const auto learning_rate = read<double>();
     const auto weight_decay = read<double>();
+    const auto max_norm = read<double>();
 
     std::mt19937 gen;
     const Gpt<double, device> model(config, gen);
@@ -64,6 +65,7 @@ int main() {
         std::cout << std::format("{}\n", loss.item());
         loss.zero_grad();
         loss.backward();
+        clip_grad_norm(parameters, max_norm);
         adam.step(learning_rate);
     }
     for (const auto &parameter : parameters) {

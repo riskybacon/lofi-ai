@@ -16,6 +16,7 @@ VOCAB_SIZE, CONTEXT_SIZE, CHANNELS, HEADS, LAYERS = 27, 16, 32, 4, 2
 BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 0.1
+MAX_NORM = 1.0  # Some gradients are longer, and some aren't
 TOLERANCE = 1e-9  # In double precision, only rounding errors are left
 
 
@@ -65,10 +66,11 @@ def main():
     parameters = start_values()
     optimizer = torch.optim.AdamW(parameters, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     config = [VOCAB_SIZE, CONTEXT_SIZE, CHANNELS, HEADS, LAYERS, num_steps, BATCH_SIZE, LEARNING_RATE,
-              WEIGHT_DECAY]
+              WEIGHT_DECAY, MAX_NORM]
     program = [" ".join(map(str, config))] + [numbers(p) for p in parameters]
 
     expected = []
+    num_clipped = 0
     for _ in range(num_steps):
         starts = torch.randint(len(text) - CONTEXT_SIZE, (BATCH_SIZE, 1))
         pieces = text[starts + torch.arange(CONTEXT_SIZE + 1)]
@@ -79,6 +81,7 @@ def main():
         expected.append(loss.item())
         optimizer.zero_grad()
         loss.backward()
+        num_clipped += (torch.nn.utils.clip_grad_norm_(parameters, MAX_NORM) > MAX_NORM).item()
         optimizer.step()
 
     result = subprocess.run([path], input="\n".join(program), capture_output=True, text=True)
@@ -94,6 +97,7 @@ def main():
     loss_error = (losses - expected).abs().max().item()
     parameter_error = (actual_parameters - expected_parameters).abs().max().item()
     print(f"{num_steps} steps, {len(expected_parameters)} parameters, loss {expected[0]:.4f} to {expected[-1]:.4f}")
+    print(f"{num_clipped} gradients were too long")
     print(f"largest difference: loss {loss_error:.1e}, parameters {parameter_error:.1e}")
     return 0 if max(loss_error, parameter_error) < TOLERANCE else 1
 

@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include <lofi/nn.hpp>
@@ -27,6 +28,34 @@ T cosine_learning_rate(const size_t step, const size_t num_steps, const size_t w
     }
     const T progress = static_cast<T>(step - warmup_steps) / static_cast<T>(num_steps - warmup_steps);
     return min + (max - min) * T(0.5) * (1 + std::cos(std::numbers::pi_v<T> * progress));
+}
+
+/**
+ * @brief Limit the length of the gradient, like torch.nn.utils.clip_grad_norm_. Call it before Adam::step().
+ *
+ * The gradients of all parameters are one long vector. If it is longer than max_norm, all of them get smaller by the
+ * same factor, so the direction stays the same. An unusual batch then can't push the parameters far away, and doesn't
+ * change the averages of Adam for many steps.
+ *
+ * @return The length before that. If it suddenly gets much larger, something is wrong with the training.
+ */
+template <std::floating_point T, Device D>
+T clip_grad_norm(const std::vector<Tensor<T, D>> &parameters, const std::type_identity_t<T> max_norm) {
+    no_grad ng_;
+    auto sum = Tensor<T, D>::zeros({});
+    for (const auto &parameter : parameters) {
+        const auto grad = parameter.grad();
+        sum += (grad * grad).sum();
+    }
+    const T norm = std::sqrt(sum.item());
+    const T scale = max_norm / (norm + T(1e-6));
+    if (!(scale >= 1)) { // Also if it is NaN, like in PyTorch
+        for (const auto &parameter : parameters) {
+            auto grad = parameter.grad();
+            grad *= scale;
+        }
+    }
+    return norm;
 }
 
 template <std::floating_point T>

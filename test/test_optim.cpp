@@ -1,5 +1,6 @@
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,35 @@ void test_save_adam() {
     std::filesystem::remove(path);
 }
 
+/**
+ * @brief The gradients of all parameters together have a limited length, and keep their direction
+ */
+template <typename T>
+void test_clip_grad_norm() {
+    const Tensor<T> x({2}, {1, 2});
+    const Tensor<T> y({1, 2}, {3, 4});
+    const auto backward = [&](const T factor) {
+        const auto loss =
+            (x * Tensor<T>({2}, {1, -2})).sum() * factor + (y * Tensor<T>({1, 2}, {4, 10})).sum() * factor;
+        loss.zero_grad();
+        loss.backward();
+    };
+    backward(1);
+    is_close(clip_grad_norm(std::vector{x, y}, 5.5), T(11)); // sqrt(1 + 4 + 16 + 100)
+    is_close(x.grad(), Tensor<T>({2}, {0.5, -1}));
+    is_close(y.grad(), Tensor<T>({1, 2}, {2, 5}));
+    is_close(clip_grad_norm(std::vector{x, y}, 5.6), T(5.5)); // Short enough, so nothing changes
+    is_close(x.grad(), Tensor<T>({2}, {0.5, -1}));
+
+    backward(0);
+    is_equal(clip_grad_norm(std::vector{x, y}, 1), T(0));
+    is_equal(x.grad(), Tensor<T>({2}, {0, 0}));
+    is_equal(clip_grad_norm(std::vector<Tensor<T>>{}, 1), T(0));
+
+    backward(std::numeric_limits<T>::quiet_NaN());
+    is_equal(std::isnan(clip_grad_norm(std::vector{x, y}, 1)), true);
+}
+
 void test_cosine_learning_rate() {
     const auto rate = [](const size_t step) { return cosine_learning_rate<double>(step, 110, 10, 3, 1); };
     is_close(static_cast<float>(rate(0)), 0.3f);
@@ -94,6 +124,8 @@ int main(int, char **argv) {
     test_adam<float>(0.5);
     test_adam<double>(0.5);
     test_save_adam();
+    test_clip_grad_norm<float>();
+    test_clip_grad_norm<double>();
 
     return report_results(argv[0]);
 }

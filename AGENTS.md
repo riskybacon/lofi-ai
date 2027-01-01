@@ -120,7 +120,7 @@ pixi run example mlp       # Builds and runs an example
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients. Most of them are for language models, like attention with a cache. |
-| `lofi/optim.hpp` | `Adam`, which is also `AdamW`, and a learning rate that changes |
+| `lofi/optim.hpp` | `Adam`, which is also `AdamW`, a limit for the gradients, and a learning rate that changes |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
 | `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |

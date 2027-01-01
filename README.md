@@ -240,7 +240,8 @@ All later examples need this too.
 - [x] Continue a training: also save the averages and the step of `Adam`, and
       the random number generator
 - [x] `AdamW`: `Adam` that also makes weights a little smaller in each step
-- [ ] Limit the size of the gradients, like `clip_grad_norm_` in PyTorch
+- [x] Limit the size of the gradients: `clip_grad_norm()`. This GPT doesn't use it,
+      because its gradients have no outliers.
 - [ ] Dropout. On the GPU, the random numbers should be made there. `randn()`
       makes them on the CPU and copies them.
 - [x] Write text with a saved model, without training it again

@@ -135,3 +135,8 @@ How long everything took before and after a step of the plan. Times on a GPU wit
   | None | 1.556 | 1.551 |
   | 0.1 for all parameters | 1.553 | 1.548 |
   | 0.1 only for the matrices, like in nanoGPT | 1.546 | 1.541 |
+- A limit of 1 for the length of the gradient, for the same GPT with weight decay. The validation loss was 1.534 instead of
+  1.546 for seed 0, and 1.543 instead of 1.541 for seed 1. Two runs with the same seed can differ by 0.004, so this doesn't
+  show whether it helps. After the first 100 steps, no gradient was much more than twice as long as usual, so there are no
+  outliers. `clip_grad_norm()` starts three small kernels for each tensor, and one more if the gradient is too long. A step
+  took 9.2 instead of 7.8 ms, and the GPT therefore doesn't use it.
