@@ -298,6 +298,9 @@ How many kernels:
 
 CPU first, then CUDA. Update this list when a step is done, and write its results into `MEASUREMENTS.md`.
 
+Next are the examples in the TODO list of `README.md`, in that order. They decide which operations we
+add. What is still open below comes later.
+
 - [x] `Tensor`: graph, views, math, safe layouts, and tiles that work on the CPU and the GPU. `Matrix` is gone.
 - [x] A GPT that writes Shakespeare, and one for the names
 - [x] Graphs with several element types, and devices

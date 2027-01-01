@@ -181,19 +181,97 @@ for (size_t step = 0; step < num_steps; ++step) {
 
 ### 📝 TODO
 
-- [ ] Add features
-  - [x] max()
-  - [x] Transformer blocks
-  - [ ] Forward pass graph capture / delayed execution
-- [ ] Increase test coverage
-  - [ ] Carefully verify correctness
-- [ ] Add Perfetto support
-- [ ] Optimize for CPU
-  - [x] Faster matmul
-  - [ ] Fuse kernels in backward pass
-- [ ] Add CUDA support
-  - [ ] CUDA-based matmul replacement
-  - [ ] cuDNN
+The examples decide what the library needs. An operation is only added when an
+example uses it, and the example then shows that it works. They are in the order
+in which I want to build them, because later ones use parts of earlier ones.
+
+- An example belongs here if its model is small, learns from nothing and only
+  needs a small file. Anything that starts with downloaded weights belongs in
+  [lofi-llm](https://github.com/riskybacon/lofi-llm).
+- Each new operation is tested as described in [AGENTS.md](AGENTS.md), and each
+  example is compared with the same model in PyTorch.
+- The tests must stay fast. They train for a few steps at most, and the whole
+  training is only run by hand.
+
+#### 1. Shakespeare GPT: stop, save and continue
+
+`examples/gpt.cpp` trains, but forgets everything when it ends. All later
+examples need this too.
+
+- [x] A learning rate that changes: `cosine_learning_rate()`
+- [ ] **Discuss first:** names for parameters, like `blocks.0.attention.weight`.
+      Files need them, but `members()` only lists the parameters in order.
+- [ ] Save the weights as safetensors, and load them into a model.
+      `lofi/safetensors.hpp` can only read so far.
+- [ ] Continue a training: also save the averages and the step of `Adam`, and
+      the random number generator
+- [ ] `AdamW`: `Adam` that also makes weights a little smaller in each step
+- [ ] Limit the size of the gradients, like `clip_grad_norm_` in PyTorch
+- [ ] Dropout. On the GPU, the random numbers should be made there. `randn()`
+      makes them on the CPU and copies them.
+- [ ] Write text with a saved model, without training it again
+
+Done when a training on the CPU that was stopped and continued ends with the
+same weights as one that wasn't, and the validation loss isn't worse than today
+(about 1.56).
+
+#### 2. Recognize digits (MNIST)
+
+The first model for images. Its score is easy to understand: how many of the
+10,000 test images it gets right.
+
+- [ ] **Discuss first:** convolution with our matrix products, with a kernel of
+      its own, or with cuDNN on the GPU. All windows of a batch of images have
+      six dimensions, and a tensor has at most five.
+- [ ] Convolution with gradients, and a layer for it
+- [ ] Pooling. `view()` and `max()`, once for the rows and once for the columns,
+      may be enough.
+- [ ] `relu`
+- [ ] `SGD` with momentum
+- [ ] Read the files of MNIST
+
+Done when it gets as many test images right as the same model in PyTorch. I
+expect about 99%.
+
+#### 3. Fine-tune Qwen3-0.6B (in lofi-llm)
+
+Teaches a real model something new. It only trains small layers next to the
+fixed weights (LoRA), which needs less memory.
+
+- [ ] **Discuss first:** weights that need no gradient, like
+      `requires_grad=False` in PyTorch. Today, only `no_grad` turns gradients
+      off, and it does so for everything.
+- [ ] Choose what the model should learn, and a data set for it
+- [ ] Run the model with gradients. Its layers use the operations in
+      `lofi/fused.hpp`, which have none.
+- [ ] The small layers, and their own file for what they learned
+- [ ] Compare the loss and the gradients with Hugging Face
+
+Needs from example 1: saving, `AdamW` and the limit for gradients. Done when the
+model is better at the task, on texts that it wasn't trained with.
+
+#### 4. Make up digits (diffusion)
+
+Starts with noise and removes a little of it in each step, until a digit is
+left. Uses the data and layers of example 2.
+
+- [ ] Join tensors, like `cat` in PyTorch
+- [ ] Tell the model which step it is in, with sines and cosines. They need no
+      gradient, so a table may be enough.
+- [ ] Make images larger again. `broadcast()`, `copy()` and `view()` may be
+      enough.
+- [ ] An average of the weights over the last steps, which makes better images
+      than the last weights
+- [ ] Write images to a file
+
+Done when the model of example 2 recognizes most of the digits that this one
+makes up.
+
+#### Not now
+
+- Recurrent networks (LSTM), reinforcement learning and speech: they need little
+  that the examples above don't already need.
+- Fine-tuning Qwen3.5: its linear attention has no gradients.
 
 ### 🤝 Contributing
 
