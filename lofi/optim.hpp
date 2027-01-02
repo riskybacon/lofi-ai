@@ -59,6 +59,60 @@ T clip_grad_norm(const std::vector<Tensor<T, D>> &parameters, const std::type_id
 }
 
 template <std::floating_point T>
+struct SgdOptions {
+    T momentum = 0; //< How much of its velocity a parameter keeps in each step, like 0.9
+};
+
+/**
+ * @brief Stochastic gradient descent, like torch.optim.SGD
+ *
+ * Without momentum, a step is the gradient times the learning rate. With it, a parameter moves like a heavy ball: it
+ * gets faster while the gradients point in the same direction, and they cancel out where they don't.
+ *
+ * Unlike with Adam, parameters with small gradients learn slowly. That works well for models of images.
+ *
+ * It is a Module like Adam, so save() and load() work.
+ */
+template <std::floating_point T, Device D = Device::CPU>
+class SGD : public Module {
+    std::vector<Tensor<T, D>> parameters_;
+    std::vector<Tensor<T, D>> velocities_; //< One for each parameter, or none without momentum
+    SgdOptions<T> options_;
+
+  public:
+    explicit SGD(const std::span<const Tensor<T, D>> parameters, const SgdOptions<T> &options = {})
+        : options_(options) {
+        for (const auto &p : parameters) {
+            if (p.layout().has_repeats()) {
+                throw std::invalid_argument("SGD: can't change a broadcast tensor, because its elements are repeated");
+            }
+            parameters_.push_back(p);
+            if (options.momentum != 0) {
+                velocities_.push_back(Tensor<T, D>::zeros_like(p));
+            }
+        }
+    }
+
+    /**
+     * @brief Change the parameters once, with the gradients that backward() gave them
+     */
+    void step(const T learning_rate) {
+        no_grad ng_;
+        for (size_t i = 0; i < parameters_.size(); ++i) {
+            auto change = parameters_[i].grad();
+            if (!velocities_.empty()) {
+                velocities_[i] *= options_.momentum;
+                velocities_[i] += change;
+                change = velocities_[i];
+            }
+            parameters_[i] -= change * learning_rate;
+        }
+    }
+
+    auto members(this auto &self) { return std::tuple{not_trained("velocities", self.velocities_)}; }
+};
+
+template <std::floating_point T>
 struct AdamOptions {
     T beta1 = 0.9;      //< How much of the average gradient to keep in each step
     T beta2 = 0.999;    //< The same for the average of the squared gradient

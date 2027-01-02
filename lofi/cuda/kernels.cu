@@ -95,12 +95,13 @@ struct Team {
     /**
      * @param size 32 if the terms are next to each other in memory: a warp is fastest if its threads read
      *             neighbors. Several warps can work together, so this can also be 64, 128 or 256. Otherwise 8, and each
-     *             warp works on 32 results next to each other.
+     *             warp works on 32 results next to each other. With 1, each thread works alone, for results with only a
+     *             few terms.
      */
-    __device__ explicit Team(const unsigned size) : size(size), distance(size >= 32 ? 1 : 32) {
+    __device__ explicit Team(const unsigned size) : size(size), distance(size == 1 || size >= 32 ? 1 : 32) {
         const unsigned teams = THREADS_PER_BLOCK / size;
         member = threadIdx.x / distance % size;
-        result = size_t{blockIdx.x} * teams + (size >= 32 ? threadIdx.x / size : threadIdx.x % 32);
+        result = size_t{blockIdx.x} * teams + (distance == 1 ? threadIdx.x / size : threadIdx.x % 32);
     }
 
     /**
@@ -2335,12 +2336,14 @@ __device__ void store_recent(const lofi::NewLinearTokens<float> &token, const si
     KERNEL_1(log, T, lofi::Log)                                                                                        \
     KERNEL_1(tanh, T, lofi::Tanh)                                                                                      \
     KERNEL_1(erf, T, lofi::Erf)                                                                                        \
+    KERNEL_1(relu, T, lofi::Relu)                                                                                      \
     KERNEL_1(gelu, T, lofi::Gelu)                                                                                      \
     KERNEL_1(silu, T, lofi::Silu)                                                                                      \
     KERNEL_2(add, T, lofi::Add)                                                                                        \
     KERNEL_2(subtract, T, lofi::Subtract)                                                                              \
     KERNEL_2(multiply, T, lofi::Multiply)                                                                              \
     KERNEL_2(divide, T, lofi::Divide)                                                                                  \
+    KERNEL_2(relu_gradient, T, lofi::ReluGradient)                                                                     \
     KERNEL_2(gelu_gradient, T, lofi::GeluGradient)                                                                     \
     KERNEL_2(silu_gradient, T, lofi::SiluGradient)                                                                     \
     ROW_KERNEL_2(softmax, T, lofi::Softmax)                                                                            \

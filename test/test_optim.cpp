@@ -48,32 +48,59 @@ void test_adam(const T weight_decay) {
 }
 
 /**
- * @brief Adam continues exactly like before if it gets its averages and its number of steps back
+ * @brief The same for SGD, one element at a time
  */
-void test_save_adam() {
-    const auto path = std::filesystem::temp_directory_path() / ("lofi_adam_" + std::to_string(getpid()));
-    const auto take_steps = [](Adam<float> &adam, const Tensor<float> &x, const int steps) {
+template <typename T>
+void test_sgd(const T momentum) {
+    const std::vector<T> start = {1, -2, 3, 0.5};
+    const Tensor<T> x({2, 2}, start);
+    const Tensor<T> scale({2, 2}, {1, 2, -0.1, 0});
+    SGD<T> sgd(std::vector{x}, {.momentum = momentum});
+
+    std::vector<T> expected = start;
+    std::vector<T> velocity(4);
+    for (int step = 0; step < 5; ++step) {
+        const auto loss = (scale * x * x).sum();
+        loss.zero_grad();
+        loss.backward();
+        sgd.step(0.1);
+        for (size_t i = 0; i < 4; ++i) {
+            velocity[i] = momentum * velocity[i] + 2 * scale.at(i / 2, i % 2) * expected[i];
+            expected[i] -= T(0.1) * velocity[i];
+        }
+        is_close(x, Tensor<T>({2, 2}, expected));
+    }
+    throws_exception(std::invalid_argument, SGD<T>(std::vector{x.select(0, 0).broadcast({2, 2})}));
+}
+
+/**
+ * @brief An optimizer continues exactly like before if it gets back what it remembers
+ */
+template <typename Optimizer>
+void test_save_optimizer(const auto &options) {
+    const auto path = std::filesystem::temp_directory_path() / ("lofi_optimizer_" + std::to_string(getpid()));
+    const auto take_steps = [](Optimizer &optimizer, const Tensor<float> &x, const int steps) {
         for (int i = 0; i < steps; ++i) {
             const auto loss = (x * x * x).sum();
             loss.zero_grad();
             loss.backward();
-            adam.step(0.1);
+            optimizer.step(0.01);
         }
     };
     const Tensor<float> x({3}, {1, -2, 3});
-    Adam<float> adam(std::vector{x});
-    take_steps(adam, x, 5);
-    save(adam, path);
+    Optimizer optimizer(std::vector{x}, options);
+    take_steps(optimizer, x, 5);
+    save(optimizer, path);
     const Tensor<float> continued = x.copy();
     const Tensor<float> started_again = x.copy();
-    take_steps(adam, x, 5);
+    take_steps(optimizer, x, 5);
 
-    Adam<float> loaded(std::vector{continued});
+    Optimizer loaded(std::vector{continued}, options);
     load(loaded, path);
     take_steps(loaded, continued, 5);
     is_equal(continued.copy(), x);
 
-    Adam<float> fresh(std::vector{started_again});
+    Optimizer fresh(std::vector{started_again}, options);
     take_steps(fresh, started_again, 5);
     is_equal((started_again - x).pow(2).sum().item() > 0, true); // Without them, it goes another way
     std::filesystem::remove(path);
@@ -123,7 +150,12 @@ int main(int, char **argv) {
     test_adam<double>(0);
     test_adam<float>(0.5);
     test_adam<double>(0.5);
-    test_save_adam();
+    test_sgd<float>(0);
+    test_sgd<double>(0);
+    test_sgd<float>(0.9);
+    test_sgd<double>(0.9);
+    test_save_optimizer<Adam<float>>(AdamOptions<float>{});
+    test_save_optimizer<SGD<float>>(SgdOptions<float>{.momentum = 0.9});
     test_clip_grad_norm<float>();
     test_clip_grad_norm<double>();
 

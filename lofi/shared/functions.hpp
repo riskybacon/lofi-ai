@@ -229,6 +229,27 @@ struct SiluGradient {
     }
 };
 
+struct Relu {
+    static constexpr const char *name = "relu";
+
+    template <std::floating_point T>
+    constexpr T operator()(const T x) const {
+        return x <= 0 ? 0 : x; // NaN stays NaN
+    }
+};
+
+/**
+ * @brief The gradient of x, from the gradient of y = Relu(x)
+ */
+struct ReluGradient {
+    static constexpr const char *name = "relu_gradient";
+
+    template <std::floating_point T>
+    constexpr T operator()(const T y_grad, const T y) const {
+        return y <= 0 ? 0 : y_grad;
+    }
+};
+
 /**
  * @brief For a layer where x decides how much of y is used
  */

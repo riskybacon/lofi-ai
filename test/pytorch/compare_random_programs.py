@@ -164,6 +164,17 @@ class Program:
             i = self.create([*random.choice([[], x.shape[:-2]]), x.shape[-1], random.randint(1, 4)])
         return x @ self.tensors[i], i
 
+    def conv2d(self, x):
+        if not 1 <= x.dim() <= 4 or not x.isfinite().all():  # BLAS skips some zeros, and 0 * NaN is then 0
+            return None
+        # Dimensions of size 1 make images of any tensor
+        shape = list(x.shape)
+        while len(shape) < 4:
+            shape.insert(random.randint(0, len(shape)), 1)
+        window = [random.randint(1, min(3, size)) for size in shape[2:]]
+        i = self.create([random.randint(1, 3), shape[1], *window])
+        return F.conv2d(x.clone().view(shape), self.tensors[i]), f"{i} {extents(shape)}"
+
     def matmul_add(self, x):
         result = self.matmul(x)
         if result is None:
@@ -215,6 +226,9 @@ class Program:
 
     def erf(self, x):
         return x.erf(), ""
+
+    def relu(self, x):
+        return F.relu(x), ""
 
     def gelu(self, x):
         return F.gelu(x), ""
@@ -362,8 +376,9 @@ class Program:
 
 # The names are also the names of the instructions. Views and matmul are more likely, because they are the hardest.
 VIEWS = ["slice", "view", "broadcast", "squeeze", "select", "transpose"]
-OPERATIONS = VIEWS * 3 + ["matmul"] * 5 + ["matmul_add"] * 3
-OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "tanh", "erf", "gelu", "silu", "copy"]
+OPERATIONS = VIEWS * 3 + ["matmul"] * 5 + ["matmul_add"] * 3 + ["conv2d"]
+OPERATIONS += ["add", "subtract", "multiply", "divide", "pow", "exp", "log", "copy"]
+OPERATIONS += ["tanh", "erf", "relu", "gelu", "silu"]
 OPERATIONS += ["add_number", "multiply_number", "divide_number", "number_subtract", "number_divide"]
 OPERATIONS += ["sum", "mean", "max", "sum_all", "mean_all", "softmax", "log_softmax", "standardize"]
 OPERATIONS += ["index", "gather", "cross_entropy"]

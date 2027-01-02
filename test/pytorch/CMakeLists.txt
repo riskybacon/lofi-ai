@@ -78,10 +78,30 @@ add_test(NAME compare_training
 )
 add_test_target(compare_training train_gpt)
 
+# The same for the model that recognizes digits
+add_executable(train_digits train_digits.cpp)
+target_link_libraries(train_digits PRIVATE lofi::ai)
+add_test(NAME compare_digits
+    COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_digits.py $<TARGET_FILE:train_digits>
+)
+add_test_target(compare_digits train_digits)
+
+if(LOFI_HAS_CUDNN)
+    add_executable(train_digits_on_gpu train_digits.cpp)
+    target_link_libraries(train_digits_on_gpu PRIVATE lofi::cuda)
+    target_compile_definitions(train_digits_on_gpu PRIVATE RUN_ON_GPU)
+    add_test(NAME compare_digits_on_gpu
+        COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/compare_digits.py $<TARGET_FILE:train_digits_on_gpu>
+    )
+    add_test_target(compare_digits_on_gpu train_digits_on_gpu)
+    set_tests_properties(compare_digits_on_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS pytorch)
+endif()
+
 # These need PyTorch. Skip them with `ctest -LE pytorch`.
 set_tests_properties(
     compare_random_programs
     compare_training
+    compare_digits
     make_pytorch_fixtures
     build_test_pytorch_equivalence
     test_pytorch_equivalence

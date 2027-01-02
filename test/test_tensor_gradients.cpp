@@ -387,6 +387,16 @@ void test_standardize() {
     throws_exception(std::runtime_error, values.backward(Ten::ones({5, 3})));
 }
 
+void test_conv2d() {
+    auto x = input({3, 2, 5, 4});
+    auto weight = input({2, 2, 3, 2});
+
+    check_gradient({x, weight}, [&]() { return conv2d(x, weight); });
+    check_gradient({x, weight}, [&]() { return conv2d(x.slice({{1, 3}}), weight.slice({{1, 2}})); });
+    check_gradient({x, weight}, [&]() { return conv2d(x.transpose(2, 3).copy(), view_of(weight)); });
+    check_gradient({x}, [&]() { return conv2d(x, x.slice({{1, 2}})); }); // Each gets a part of the gradient
+}
+
 void test_functions() {
     auto a = input({4, 3});
 
@@ -395,6 +405,7 @@ void test_functions() {
     check_gradient({a}, [&]() { return a.tanh(); });
     check_gradient({a}, [&]() { return a.erf(); });
     check_gradient({a}, [&]() { return view_of((a - 1).mT()).erf(); });
+    check_gradient({a}, [&]() { return relu(view_of((a - 1).mT())); });
     check_gradient({a}, [&]() { return gelu(view_of((a - 1).mT())); });
     check_gradient({a}, [&]() { return silu(view_of((a - 1).mT())); });
     check_gradient({a}, [&]() {
@@ -779,6 +790,7 @@ int main(int argc, char **argv) {
     test_softmax();
     test_standardize();
     test_functions();
+    test_conv2d();
     test_scalars();
     test_binary();
     test_attention();

@@ -47,14 +47,15 @@ pixi run example mlp       # Builds and runs an example
   | --- | --- |
   | An operation or its gradient | `compare_random_programs` |
   | Layers, `Adam` or the GPT | `compare_training` |
-  | Kernels, `lofi/cuda.hpp` and everything else for the GPU | `test_cuda`, and the two above with `_on_gpu` at the end |
+  | Convolution, `SGD` or the model for digits | `compare_digits` |
+  | Kernels, `lofi/cuda.hpp` and everything else for the GPU | `test_cuda`, and the three above with `_on_gpu` at the end |
   | `lofi/fused.hpp` and its kernels, `lofi/cuda/matmul.cu` | `test_cuda_fused` |
   | `lofi/shared/` | `compile_kernels`, `compare_overhead`, `test_cuda` and `test_cuda_fused` |
   | CMake files | `use_as_dependency` |
 
 - These tasks are in `pixi.toml`. An example that needs data gets a task of its own, which also downloads it into `data`,
   like `pixi run shakespeare`. `README.md` has the commands without pixi.
-- `pixi.toml` adds what Ubuntu 24.04 doesn't have: an `nvcc` with C++23, cuBLAS, PyTorch with CUDA and numpy. Start
+- `pixi.toml` adds what Ubuntu 24.04 doesn't have: an `nvcc` with C++23, cuBLAS, PyTorch with CUDA and cuDNN, and numpy. Start
   other commands that need them with `pixi run`, too. The compiler, OpenBLAS, CMake and clang-format still
   come from Ubuntu: `sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format`.
 - If you call this `nvcc` yourself for code that runs on an Orin, add `-arch=sm_87`. Without it, the
@@ -98,6 +99,8 @@ pixi run example mlp       # Builds and runs an example
   before you compare two versions. For `pixi run shakespeare`, it is `data/shakespeare`.
 - `build/release/examples/gpt_on_gpu_bf16 --large` trains a larger one with dropout, in 5 minutes on an Orin. Its
   validation loss is about 1.50.
+- `build/release/examples/digits_on_gpu` trains on MNIST, see `README.md`, and gets about 9,919 of the 10,000 test images
+  right. The same model in PyTorch got 9,910 and 9,922 with two seeds.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
   little: threads add up the gradient of the token embeddings in a random order.
@@ -119,13 +122,15 @@ pixi run example mlp       # Builds and runs an example
 | `lofi/device.hpp` | `Device`, and how to get memory on it |
 | `lofi/loops.hpp` | All loops over elements. New operations should use these. |
 | `lofi/blas.hpp` | `matmul` with BLAS, and which layouts BLAS can read. The plan for both devices, and the calls on the CPU. |
+| `lofi/convolution.hpp` | `convolve()`: a convolution of images or one of its gradients, with BLAS |
 | `lofi/graph.hpp` | The order for `backward()`, and `no_grad` |
 | `lofi/node.hpp` | `Buffer` (values or gradients, shared by views) and `Node` |
 | `lofi/tensor.hpp` | `Tensor` and its operations |
 | `lofi/fused.hpp` | Several operations of a model as one kernel, without gradients. Most of them are for language models, like attention with a cache. |
-| `lofi/optim.hpp` | `Adam`, which is also `AdamW`, a limit for the gradients, and a learning rate that changes |
+| `lofi/optim.hpp` | `SGD`, `Adam`, which is also `AdamW`, a limit for the gradients, and a learning rate that changes |
 | `lofi/nn.hpp` | `Module`, `Sequential` and the layers |
 | `lofi/cuda.hpp` | What `Device::CUDA` needs: memory, copies, how to start kernels, and calls of cuBLAS |
+| `lofi/cudnn.hpp` | `convolve()` on the GPU, with cuDNN |
 | `lofi/cuda_graph.hpp` | `CudaGraph`: records the kernels of a function, to start all of them at once |
 | `lofi/cuda/kernels.cu` | The kernels, except the ones for products of large matrices |
 | `lofi/cuda/matmul.cu` | The kernels for those, with tensor cores |
@@ -140,6 +145,7 @@ pixi run example mlp       # Builds and runs an example
 | `examples/gpt.hpp`, `examples/gpt.cpp` | A GPT that only uses `Tensor`, with its `GptAdam`, and a program that trains it on a text |
 | `examples/gpt_folder.hpp` | The folder of a trained GPT, like on Hugging Face: `config.json` with the vocabulary, and the weights |
 | `examples/training_state.hpp` | Everything that a training needs to continue, in one file |
+| `examples/digits.hpp`, `examples/digits.cpp` | Images of digits (MNIST), a model with two convolutions that recognizes them, and its training |
 | `examples/names.hpp` | The names, and the training of `mlp` and `mlp_bn`, which make up new ones |
 | `examples/names_gpt.cpp` | A small GPT that does the same |
 | `examples/predictor.hpp` | Predicts the next token for both GPTs, with a `CudaGraph` on the GPU |
@@ -151,6 +157,7 @@ pixi run example mlp       # Builds and runs an example
 | `test/test_tensor_gradients.cpp` | The gradient of every operation, compared with a numerical one |
 | `test/pytorch/compare_random_programs.py` | Random programs, compared with PyTorch |
 | `test/pytorch/compare_training.py` | The training of a small GPT, compared with PyTorch |
+| `test/pytorch/compare_digits.py` | The same for the model that recognizes digits |
 
 ## Design decisions
 
@@ -209,6 +216,9 @@ pixi run example mlp       # Builds and runs an example
   H100, or with `-DLOFI_GPU=sm_90`, and defines `LOFI_HOPPER_KERNELS`. The CPU describes each matrix for the hardware that
   loads it, with one function of the driver, see `describe_matrix()`. If it can't load a matrix, the other kernels do the
   work. So far, only fused products have such a kernel, because cuBLAS is faster for a product alone.
+- **Convolution on the GPU uses cuDNN**, and not a kernel of ours. It is optional, because it is almost 1 GB, and only
+  `conv2d()` needs it. CMake looks for it in `CUDNN_ROOT`, which pixi sets to the one that PyTorch brings. On the CPU, the
+  windows are copied next to each other, and BLAS multiplies them.
 - **Kernels get layouts as arguments.** This was as fast as reading them from GPU memory, or faster,
   unless a CUDA graph is replayed with other layouts.
 - **GPU tensors are in device memory** from the pool of CUDA (`cudaMallocAsync`). The graph creates many temporary
@@ -341,6 +351,7 @@ add. What is still open below comes later.
 - [x] Reading models from Hugging Face, and kernels for language models: attention with a cache, linear attention
 - [x] Fused products for an H100 with `wgmma` and TMA, see `lofi/cuda/warpgroup_math.hpp`
 - [x] Qwen3 to 3.8 moved to lofi-llm
+- [x] Convolution with cuDNN, and a model that recognizes digits
 - [ ] The fused products for Blackwell (B200), whose tensor cores have other instructions again (`tcgen05`).
 - [ ] FP16, whose range is smaller. The `eps` of `Adam` is 0 in it.
 - [ ] Move the layouts and tiles to their own library, `lofi-tiles`. After CUDA, because they are easier to change while

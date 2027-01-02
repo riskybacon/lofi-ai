@@ -19,6 +19,7 @@ machine learning frameworks. I'm specifically interested in CUDA support.
 * Openblas
 * CMake
 * To use an Nvidia GPU: `nvcc` 13.3 or newer, and cuBLAS. Without them, everything else still works.
+* For convolution on the GPU: cuDNN 9. Without it, everything else still works there, too.
 
 ### 🚀 Features
 
@@ -30,8 +31,7 @@ other matrices.
 
 *N-dimensional tensors*: `slice`, `broadcast`, `transpose` and `view` work like in
 PyTorch, without copying. [PYTORCH.md](PYTORCH.md) lists the differences. They
-have all operations that a GPT needs, with gradients. The older layers still use
-matrices.
+have all operations that a GPT and a model for images need, with gradients.
 
 *Autograd*: Backward pass differentiation is performed automatically, with the
 computational graph being traversed in a single call.
@@ -50,7 +50,7 @@ cd lofi-ai
 #### With pixi
 
 On Linux, [pixi](https://pixi.sh) is the easiest way. It downloads `nvcc`, cuBLAS and
-PyTorch. The rest comes from Ubuntu:
+PyTorch, which brings cuDNN. The rest comes from Ubuntu:
 
 ```bash
 sudo apt install g++-14 cmake libopenblas-openmp-dev clang-format
@@ -71,6 +71,9 @@ new model, delete `data/shakespeare`.
 
 `pixi run shakespeare-large` trains a GPT that is four times as large, and
 `pixi run write shakespeare-large` lets it write.
+
+`pixi run digits` trains a model on the GPU that recognizes handwritten digits, and shows some of
+its mistakes. `pixi run digits-cpu` does the same without a GPU.
 
 #### Without pixi
 
@@ -126,6 +129,19 @@ large enough to memorize the text, and would then be worse at the part that it i
 that: in each step of the training, a fifth of the numbers between its layers become 0. Its loss in training is
 therefore higher than it would be without dropout.
 
+To recognize handwritten digits, download the images of MNIST, and train a small model with two convolutions:
+
+```bash
+mkdir mnist
+curl -L --remote-name-all --output-dir mnist \
+  "https://ossci-datasets.s3.amazonaws.com/mnist/{train-images-idx3,train-labels-idx1,t10k-images-idx3,t10k-labels-idx1}-ubyte.gz"
+gunzip mnist/*.gz
+./digits_on_gpu mnist   # Or ./digits mnist, without a GPU
+```
+
+It sees each of the 60,000 training images five times, and then gets about 99.2% of 10,000 others right. That takes
+35 seconds on the GPU of a Jetson AGX Orin, and about 9 minutes on its CPU.
+
 [lofi-llm](https://github.com/riskybacon/lofi-llm) is an application of this library. It runs Qwen3 to 3.8, language
 models with up to 27 billion parameters, and gives the same results as the version of Hugging Face.
 
@@ -164,7 +180,8 @@ target_link_libraries(my_program PRIVATE lofi::ai)
 
 With `FetchContent`, CMake can also download it. A program that uses the GPU links to
 `lofi::cuda` instead, which only exists if CMake finds an `nvcc` with C++23 and
-cuBLAS. `test/dependency` is a small example.
+cuBLAS. If it also needs convolution, set the environment variable `CUDNN_ROOT` to the
+folder of cuDNN. `test/dependency` is a small example.
 
 Without CMake, include the headers and link to OpenBLAS. Compile with
 `-std=c++23 -O3 -fopenmp -fno-math-errno`. The last one lets the compiler use
@@ -263,18 +280,15 @@ same weights as one that wasn't, and the validation loss isn't worse than before
 The first model for images. Its score is easy to understand: how many of the
 10,000 test images it gets right.
 
-- [ ] **Discuss first:** convolution with our matrix products, with a kernel of
-      its own, or with cuDNN on the GPU. All windows of a batch of images have
-      six dimensions, and a tensor has at most five.
-- [ ] Convolution with gradients, and a layer for it
-- [ ] Pooling. `view()` and `max()`, once for the rows and once for the columns,
-      may be enough.
-- [ ] `relu`
-- [ ] `SGD` with momentum
-- [ ] Read the files of MNIST
+- [x] Convolution with gradients, and a layer for it: with cuDNN on the GPU, and
+      with BLAS on the CPU
+- [x] Pooling, with `view()` and `max()`, once for the rows and once for the columns
+- [x] `relu`
+- [x] `SGD` with momentum
+- [x] Read the files of MNIST
 
-Done when it gets as many test images right as the same model in PyTorch. I
-expect about 99%.
+Done when it gets as many test images right as the same model in PyTorch. It gets
+9,919 of 10,000, and PyTorch got 9,910 and 9,922 with two seeds.
 
 #### 3. Fine-tune Qwen3-0.6B (in lofi-llm)
 

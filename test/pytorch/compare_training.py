@@ -88,6 +88,28 @@ def numbers(tensor):
     return " ".join(repr(value) for value in tensor.reshape(-1).tolist())
 
 
+def compare(path, program, losses, parameters):
+    """
+    Run the same training with Tensor, and compare the losses and the trained parameters
+
+    Returns the exit code of the test.
+    """
+    result = subprocess.run([path], input="\n".join(program), capture_output=True, text=True)
+    if result.returncode == 77:
+        print("There is no GPU")
+        return 77
+    result.check_returncode()
+    actual = torch.tensor([float(line) for line in result.stdout.split()])
+    expected = torch.tensor(losses)
+    expected_parameters = torch.cat([p.detach().flatten() for p in parameters])
+
+    loss_error = (actual[: len(losses)] - expected).abs().max().item()
+    parameter_error = (actual[len(losses) :] - expected_parameters).abs().max().item()
+    print(f"{len(losses)} steps, {len(expected_parameters)} parameters, loss {losses[0]:.4f} to {losses[-1]:.4f}")
+    print(f"largest difference: loss {loss_error:.1e}, parameters {parameter_error:.1e}")
+    return 0 if max(loss_error, parameter_error) < TOLERANCE else 1
+
+
 def main():
     path, text_file = sys.argv[1:3]
     num_steps = int(sys.argv[3]) if len(sys.argv) > 3 else 200
@@ -104,7 +126,7 @@ def main():
               WEIGHT_DECAY, MAX_NORM]
     program = [" ".join(map(str, config))] + [numbers(p) for p in parameters]
 
-    expected = []
+    losses = []
     num_clipped = 0
     masks = Masks(0)
     for step in range(num_steps):
@@ -114,28 +136,14 @@ def main():
         program += [numbers(tokens), numbers(next_tokens)]
 
         loss = gpt_loss(parameters, tokens, next_tokens, masks if step % 2 == 1 else None)
-        expected.append(loss.item())
+        losses.append(loss.item())
         optimizer.zero_grad()
         loss.backward()
         num_clipped += (torch.nn.utils.clip_grad_norm_(parameters, MAX_NORM) > MAX_NORM).item()
         optimizer.step()
 
-    result = subprocess.run([path], input="\n".join(program), capture_output=True, text=True)
-    if result.returncode == 77:
-        print("There is no GPU")
-        return 77
-    result.check_returncode()
-    actual = torch.tensor([float(line) for line in result.stdout.split()])
-    losses, actual_parameters = actual[:num_steps], actual[num_steps:]
-    expected = torch.tensor(expected)
-    expected_parameters = torch.cat([p.detach().flatten() for p in parameters])
-
-    loss_error = (losses - expected).abs().max().item()
-    parameter_error = (actual_parameters - expected_parameters).abs().max().item()
-    print(f"{num_steps} steps, {len(expected_parameters)} parameters, loss {expected[0]:.4f} to {expected[-1]:.4f}")
     print(f"{num_clipped} gradients were too long")
-    print(f"largest difference: loss {loss_error:.1e}, parameters {parameter_error:.1e}")
-    return 0 if max(loss_error, parameter_error) < TOLERANCE else 1
+    return compare(path, program, losses, parameters)
 
 
 if __name__ == "__main__":

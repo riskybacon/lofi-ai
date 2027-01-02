@@ -147,6 +147,7 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
     {"log", with_tensor([](const auto &x, auto &) { return x.log(); })},
     {"tanh", with_tensor([](const auto &x, auto &) { return x.tanh(); })},
     {"erf", with_tensor([](const auto &x, auto &) { return x.erf(); })},
+    {"relu", with_tensor([](const auto &x, auto &) { return relu(x); })},
     {"gelu", with_tensor([](const auto &x, auto &) { return gelu(x); })},
     {"silu", with_tensor([](const auto &x, auto &) { return silu(x); })},
     {"copy", with_tensor([](const auto &x, auto &) { return x.copy(); })},
@@ -167,6 +168,12 @@ const std::map<std::string, std::function<Floats(Arguments &)>> operations = {
          return x.gather(axis, args.indexes());
      })},
 
+    {"conv2d",
+     [](Arguments &args) {
+         const Floats x = args.tensor();
+         const Floats weight = args.tensor();
+         return conv2d(x.copy().view(args.extents()), weight);
+     }},
     {"matmul", with_two_tensors([](const auto &x, const auto &y) { return matmul(x, y); })},
     {"matmul_add",
      [](Arguments &args) {

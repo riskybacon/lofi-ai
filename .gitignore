@@ -40,6 +40,7 @@ build/
 *.png
 TODO.md
 pt1_one_layer
+__pycache__/
 
 # Texts and trained models of the examples
 /data/

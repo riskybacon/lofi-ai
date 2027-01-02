@@ -37,6 +37,25 @@ Tensor<T> one_hot(const Tensor<size_t> &index, const size_t num_classes) {
 }
 
 /**
+ * @brief The largest number of each square with size x size pixels, like F.max_pool2d(x, size)
+ *
+ * @param x Images, channels, rows and columns. Rows and columns at the end that don't fill a square are left out.
+ */
+template <std::floating_point T, Device D>
+Tensor<T, D> max_pool2d(const Tensor<T, D> &x, const size_t size) {
+    if (x.rank() != 4 || size == 0) {
+        throw std::invalid_argument("max_pool2d: needs images with extents (images, channels, rows, columns), and "
+                                    "squares with at least one pixel");
+    }
+    const size_t rows = x.extents(2) / size;
+    const size_t cols = x.extents(3) / size;
+    const auto whole = x.slice({{0, x.extents(0)}, {0, x.extents(1)}, {0, rows * size}, {0, cols * size}});
+    // First the rows of each square, and then the columns
+    const auto columns = whole.view({x.extents(0), x.extents(1), rows, size, cols * size}).max(3).values;
+    return columns.view({x.extents(0), x.extents(1), rows, cols, size}).max(4).values;
+}
+
+/**
  * @brief A part of a module with its name: a tensor, a layer, or a std::vector or std::optional of these
  *
  * @tparam Trained Whether the model learns it
@@ -338,6 +357,29 @@ struct Linear : Module {
         const auto weight_in = weight.template to<InProducts>();
         return bias ? matmul_add(x_in, weight_in, *bias) : matmul(x_in, weight_in);
     }
+};
+
+/**
+ * @brief Searches images for small patterns that it learns, like torch.nn.Conv2d without padding. See conv2d().
+ */
+template <std::floating_point T, Device D = Device::CPU>
+struct Conv2d : Module {
+    Tensor<T, D> weight; //< One pattern for each channel of the result
+    Tensor<T, D> bias;
+
+    /**
+     * @param in, out The channels of the images and of the result
+     * @param size The rows and the columns of a pattern
+     *
+     * The start values are about as large as in PyTorch, but with a normal distribution.
+     */
+    Conv2d(const size_t in, const size_t out, const size_t size, std::mt19937 &gen)
+        : weight(Tensor<T, D>::randn({out, in, size, size}, gen, 1 / std::sqrt(static_cast<T>(3 * in * size * size)))),
+          bias(Tensor<T, D>::zeros({out})) {}
+
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const { return conv2d(x, weight) + bias.view({bias.size(), 1, 1}); }
+
+    auto members(this auto &self) { return std::tuple{named("weight", self.weight), named("bias", self.bias)}; }
 };
 
 /**

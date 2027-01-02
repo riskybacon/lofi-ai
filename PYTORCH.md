@@ -32,7 +32,7 @@ are next to each other in memory.
 
 Except for `matmul` in BF16, the result of math always has the element type of the tensor. If `a` contains the integers 7 and -7,
 `a / 2` is 3 and -3, and `a * 2.5` is the same as `a * 2`. PyTorch changes to floating point. `exp`,
-`log`, `tanh`, `erf`, `gelu`, `silu`, `pow` and `backward` don't compile for integers.
+`log`, `tanh`, `erf`, `relu`, `gelu`, `silu`, `pow` and `backward` don't compile for integers.
 
 `double` is rounded to `std::bfloat16_t` in one step. PyTorch rounds it to `float` first, so the last bit can
 be different.
@@ -114,6 +114,10 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `with torch.cuda.graph(graph): f()` and `graph.replay()` | `const CudaGraph graph([&] { f(); })` and `graph.run()` |
 | `a.clone()` or `a.contiguous()` | `a.copy()`, which always copies |
 | `a.sum(1, keepdim=True)`, also `mean`, `max` and `argmax` | `a.sum(1, KeepDim::True)` |
+| `F.conv2d(images, weight)` | `conv2d(images, weight)` |
+| `nn.Conv2d(1, 32, 3)` | `Conv2d<float>(1, 32, 3, gen)`, with start values from a normal distribution |
+| `F.max_pool2d(images, 2)` | `max_pool2d(images, 2)` |
+| `F.relu(a)` | `relu(a)` |
 | `F.gelu(a)` | `gelu(a)` |
 | `F.silu(a)` | `silu(a)` |
 | `F.cross_entropy(logits, labels)` | `cross_entropy(logits, labels)` |
@@ -125,6 +129,7 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a.grad` | `a.grad()` |
 | `with torch.no_grad():` | `no_grad guard;` until the end of the block |
 | `optimizer.zero_grad()` | `loss.zero_grad()`, for all tensors that `loss` depends on |
+| `torch.optim.SGD(parameters, momentum=0.9)` | `SGD<float> sgd(parameters, {.momentum = 0.9});` |
 | `torch.optim.Adam(parameters, betas=(0.9, 0.99))` | `Adam<float> adam(parameters, {.beta2 = 0.99});` |
 | `torch.optim.AdamW(parameters, weight_decay=0.1)` | `Adam<float> adam(parameters, {.weight_decay = 0.1});` |
 | `optimizer.step()` | `adam.step(learning_rate)` |
@@ -156,9 +161,11 @@ Others are only possible here, such as `(a.transpose(0, 1) * 2).view(12)`.
   `a` becomes another name for `b`.
 * `sum` and `mean` over several dimensions at once, but not all of them. `max` over all elements.
 * `cross_entropy` with more than two dimensions, or without the mean
-* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `gelu`, `silu` and `pow` with a number
+* Math other than `+`, `-`, `*`, `/`, `exp`, `log`, `tanh`, `erf`, `relu`, `gelu`, `silu` and `pow` with a number
+* `conv2d` with a padding, a stride, a dilation or groups
 * `matmul` with a tensor that has only one dimension
 * Two tensors with different element types in one operation. Convert one of them with `to()`.
 * On the GPU: converting the element type, and math with other types than `float` and `double`
 * Gradients of gradients, like with `create_graph=True`
-* Optimizers other than `Adam` and `AdamW`, and their options other than `betas`, `eps` and `weight_decay`
+* Optimizers other than `SGD`, `Adam` and `AdamW`, and their options other than `momentum`, `betas`, `eps` and
+  `weight_decay`

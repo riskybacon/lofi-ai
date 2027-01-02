@@ -3,6 +3,10 @@ channels = ["conda-forge"]
 name = "lofi-ai"
 platforms = ["linux-aarch64", "linux-64"]
 
+[activation.env]
+# PyTorch comes with cuDNN, which conv2d() uses on the GPU. CMakeLists.txt looks for it here.
+CUDNN_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/nvidia/cudnn"
+
 [target.linux-aarch64.activation.env]
 # For the kernels that CMake builds. By default, nvcc 13.3 and newer also
 # create PTX that the CUDA 13.2 driver of JetPack 7.2 rejects, so choose the GPU of the Orin.
@@ -102,3 +106,21 @@ args = [{ arg = "model", default = "shakespeare" }]
 depends-on = [{ task = "build", args = ["gpt_on_gpu"] }]
 cwd = "data"
 cmd = "../build/release/examples/gpt_on_gpu --write {{ model }}"
+
+[tasks._mnist]
+cmd = """mkdir -p data/mnist && curl -fL --remote-name-all --output-dir data/mnist \
+  "https://ossci-datasets.s3.amazonaws.com/mnist/{train-images-idx3,train-labels-idx1,t10k-images-idx3,t10k-labels-idx1}-ubyte.gz" \
+  && gunzip -f data/mnist/*.gz"""
+outputs = ["data/mnist/t10k-labels-idx1-ubyte"]
+
+[tasks.digits]
+description = "Train a model on the GPU that recognizes handwritten digits. For more epochs: pixi run digits 10"
+depends-on = [{ task = "build", args = ["digits_on_gpu"] }, "_mnist"]
+cwd = "data"
+cmd = "../build/release/examples/digits_on_gpu mnist"
+
+[tasks.digits-cpu]
+description = "The same as digits, but on the CPU"
+depends-on = [{ task = "build", args = ["digits"] }, "_mnist"]
+cwd = "data"
+cmd = "../build/release/examples/digits mnist"

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <lofi/blas.hpp>
+#include <lofi/convolution.hpp>
 #include <lofi/device.hpp>
 #include <lofi/graph.hpp>
 #include <lofi/layout.hpp>
@@ -981,6 +982,39 @@ class Tensor {
     }
 
     /**
+     * @brief Multiply each window of the images with the weight and add it up, like F.conv2d(x, weight)
+     *
+     * Each channel of the result has its own weights for a window. It shows where the images look like them.
+     *
+     * @param x Images, channels, rows and columns. Stored row by row, or it is an error, and then copy() helps.
+     * @param weight Channels of the result, channels of x, and the rows and columns of a window
+     * @return Images, channels, and a row and a column for each window. There are no windows that leave the image, so
+     *         a window of 3 x 3 makes it smaller by 2.
+     */
+    friend Tensor conv2d(const Tensor &x, const Tensor &weight)
+        requires std::floating_point<T>
+    {
+        const extent_type extents = convolution_extents(x.layout(), weight.layout());
+        if (num_elements(extents) == 0 || weight.size() == 0) {
+            return record("conv2d", zeros(extents), [](auto, auto, auto) {}, x, weight);
+        }
+        const auto y = empty(extents);
+        convolve(Convolution::Result, y.elements(), x.elements(), weight.elements());
+        return record(
+            "conv2d", y,
+            [](auto y, auto x, auto weight) {
+                const auto x_grad = empty(x.data().extents());
+                convolve(Convolution::GradientOfX, y.grad().elements(), x_grad.elements(), weight.data().elements());
+                x.add_grad(x_grad);
+                const auto weight_grad = empty(weight.data().extents());
+                convolve(Convolution::GradientOfWeight, y.grad().elements(), x.data().elements(),
+                         weight_grad.elements());
+                weight.add_grad(weight_grad);
+            },
+            x, weight);
+    }
+
+    /**
      * @brief exp(x) / sum(exp(x)) along an axis, so the results are positive and add up to 1
      */
     Tensor softmax(const size_t axis) const
@@ -1165,6 +1199,17 @@ class Tensor {
                 x.add_grad(out.grad() * (-x.data() * x.data()).exp() * scale);
             },
             *this);
+    }
+
+    /**
+     * @brief max(x, 0), like F.relu(x)
+     */
+    friend Tensor relu(const Tensor &x)
+        requires std::floating_point<T>
+    {
+        return record(
+            "relu", elementwise(lofi::Relu{}, x),
+            [](auto out, auto x) { x.add_grad(elementwise(lofi::ReluGradient{}, out.grad(), out.data())); }, x);
     }
 
     /**

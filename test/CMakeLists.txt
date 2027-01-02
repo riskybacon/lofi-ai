@@ -35,6 +35,7 @@ add_quick_test(test_nn)
 add_quick_test(test_optim)
 add_quick_test(test_gpt)
 add_quick_test(test_safetensors)
+add_quick_test(test_digits)
 
 if(TARGET lofi::cuda)
     foreach(NAME test_cuda test_cuda_fused)

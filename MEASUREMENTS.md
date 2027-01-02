@@ -34,6 +34,8 @@ new one takes 0.8 times as long.
 
 - Arrays in slow local memory made the first kernels for rows 3 times slower.
 - Several threads for each result (`Team`) made sums over a dimension up to 5 times faster.
+- If a row only has a few elements, one thread for each row is faster. The largest of each of a million pairs takes 0.10
+  instead of 3.6 ms, and with 32 elements in a row 0.22 instead of 0.32 ms. So far, only `argmax()` does this.
 - Reading neighbors with one instruction, like `float4`, was up to 4 times faster.
 - Copying 16 bytes as one `uint4` made `gated_matmul()` up to 1.5 times faster.
 - `LD` instead of `LDG`, from an array of pointers with an index, made loads up to 2 times slower.
@@ -87,6 +89,21 @@ new one takes 0.8 times as long.
 - The products with the cache as one matrix, instead of a batch of them, took 1.0 instead of 3.2 ms per token.
 - Attention for one token that reads each key and value once was 1.3 to 1.5 times faster than two products and a softmax.
 - On an H100, attention for one token of one text took 7.9 instead of 13.1 µs with one block for each core, and not two.
+
+## Convolution
+
+64 images with 32 channels and 26 x 26 pixels, and 64 patterns of 3 x 3, in `float` on an Orin. The times are for the result
+and both gradients together.
+
+- With cuDNN, they take 1.5 ms. The first time takes 0.2 s longer, because cuDNN then makes a plan for these extents.
+- In PyTorch, a training step of a whole model with cuDNN took 6.6 ms. With copied windows and a matrix product in cuBLAS,
+  it took 9.9 ms.
+- On the CPU, copied windows and a product with OpenBLAS take 30 ms with 12 threads and 143 ms with one. PyTorch takes 23 and
+  181 ms. Images on different threads would be a bit faster (0.8 of the time), but not for the gradient of the weight.
+- cuDNN's ways with tensor cores have a relative error of 3e-4, because they round the inputs to TF32. The others are as
+  precise as the CPU. Without them (`allow_tf32 = False` in PyTorch), the error is the one of `float`.
+- A training step of the model for digits takes 7.4 ms on the GPU, and 118 ms on the CPU with 12 threads. On the CPU, the
+  convolutions are the largest part, and the rest is spread over many passes through 2 million numbers.
 
 ## Steps
 

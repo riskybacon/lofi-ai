@@ -203,6 +203,7 @@ void test_elementwise() {
     check([](const auto &x, const auto &y) { return x.pow(T(1.5)) * y.pow(0); });
     check([](const auto &x, const auto &y) { return x.exp() + y.log(); });
     check([](const auto &x, const auto &y) { return x.tanh() - y.erf(); });
+    check([](const auto &x, const auto &y) { return relu(x - y); });
     check([](const auto &x, const auto &y) { return gelu(x - y); });
     check([](const auto &x, const auto &y) { return silu(x - y); });
     // Different numbers for each row instead of a cosine and a sine. They aren't part of the graph.
@@ -220,6 +221,58 @@ void test_elementwise() {
     });
     check([](const auto &x, const auto &y) { return x.standardize(2, T(0.01)).values * y.mean(); });
 }
+
+#ifdef LOFI_CUDNN
+/**
+ * @brief cuDNN gives the same numbers as the CPU, and so do its gradients
+ */
+template <typename T>
+void test_conv2d() {
+    const auto check = [](const auto &view, const extent_type &x_extents, const extent_type &weight_extents) {
+        const auto x = Tensor<T>::randn(x_extents, gen);
+        const auto weight = Tensor<T>::randn(weight_extents, gen);
+        const auto on_cpu = conv2d(view(x), weight);
+        const auto y_grad = Tensor<T>::randn(on_cpu.extents(), gen);
+        on_cpu.backward(y_grad);
+        const auto x_grad = x.grad().copy();
+        const auto weight_grad = weight.grad().copy();
+        x.zero_grad();
+        weight.zero_grad();
+
+        const auto on_gpu = conv2d(view(x.template to<CUDA>()), weight.template to<CUDA>());
+        on_gpu.backward(y_grad.template to<CUDA>());
+        // With tensor cores, cuDNN rounds float to 11 bits (TF32) before it multiplies, like in PyTorch
+        const auto is_similar = [](const Tensor<T> &a, const Tensor<T> &b) {
+            no_grad ng_;
+            const double error = std::sqrt((a - b).pow(2).mean().item() / b.pow(2).mean().item());
+            is_equal(error < (std::same_as<T, float> ? 5e-4 : 1e-12), true);
+        };
+        is_similar(on_gpu.template to<CPU>(), on_cpu);
+        is_similar(x.grad(), x_grad);
+        is_similar(weight.grad(), weight_grad);
+    };
+    const auto whole = [](const auto &x) { return x; };
+    check(whole, {2, 1, 9, 8}, {3, 1, 3, 3});
+    check(whole, {3, 4, 7, 9}, {5, 4, 2, 5});
+    check(whole, {1, 3, 1, 1}, {2, 3, 1, 1});
+    check(whole, {16, 32, 26, 26}, {64, 32, 3, 3});
+    check([](const auto &x) { return x.slice({{1, 3}}); }, {4, 1, 5, 5}, {2, 1, 3, 3});
+}
+
+void test_conv2d_in_graph() {
+    no_grad ng_;
+    auto x = Tensor<float>::randn({2, 3, 8, 8}, gen).to<CUDA>();
+    const auto weight = Tensor<float>::randn({4, 3, 3, 3}, gen).to<CUDA>();
+    std::optional<Tensor<float, CUDA>> y;
+    const CudaGraph graph([&] { y = conv2d(x, weight) * 2; });
+    for (int i = 0; i < 2; ++i) {
+        const auto values = Tensor<float>::randn({2, 3, 8, 8}, gen);
+        x.copy_from(values);
+        graph.run();
+        is_close(y->to<CPU>(), conv2d(values, weight.to<CPU>()) * 2);
+    }
+}
+#endif
 
 void test_in_place() {
     no_grad ng_;
@@ -971,6 +1024,11 @@ int main(int, char **argv) {
     test_argmax_of_long_rows();
     test_graph();
     test_wrong_index();
+#ifdef LOFI_CUDNN
+    test_conv2d<float>();
+    test_conv2d<double>();
+    test_conv2d_in_graph();
+#endif
     test_in_place();
     test_changed_values();
     test_memory();

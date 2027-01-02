@@ -330,6 +330,29 @@ void test_copy_parameters() {
     throws_exception(std::invalid_argument, wider.copy_parameters(layer)); // Other extents
 }
 
+void test_max_pool2d() {
+    std::mt19937 gen(3);
+    const auto x = Tensor<float>::randn({2, 3, 7, 5}, gen);
+    for (const size_t size : {1, 2, 3}) { // What is left of 7 rows and 5 columns isn't used
+        const auto pooled = max_pool2d(x, size);
+        is_equal(pooled.extents(), extent_type({2, 3, 7 / size, 5 / size}));
+        for (size_t row = 0; row < 7 / size; ++row) {
+            for (size_t col = 0; col < 5 / size; ++col) {
+                const Dims<Range> square = {
+                    {1, 2}, {2, 3}, {row * size, (row + 1) * size}, {col * size, (col + 1) * size}};
+                is_equal(pooled.at(1, 2, row, col), std::ranges::max(x.slice(square)));
+            }
+        }
+    }
+
+    // Only the largest number of each square gets a gradient
+    const Tensor<float> image({1, 1, 2, 4}, {1, 5, 0, -1, 2, 3, -2, -3});
+    max_pool2d(image, 2).backward(Tensor<float>({1, 1, 1, 2}, {10, 20}));
+    is_equal(image.grad(), Tensor<float>({1, 1, 2, 4}, {0, 10, 20, 0, 0, 0, 0, 0}));
+    throws_exception(std::invalid_argument, max_pool2d(image, 0));
+    throws_exception(std::invalid_argument, max_pool2d(image.select(0, 0), 2));
+}
+
 int main(int, char **argv) {
     test_random();
 #ifdef __STDCPP_FLOAT16_T__
@@ -342,6 +365,7 @@ int main(int, char **argv) {
     test_given_weights();
     test_copy_parameters();
     test_sequential();
+    test_max_pool2d();
     test_batch_norm();
     test_batch_norm_gradient();
     test_graph();

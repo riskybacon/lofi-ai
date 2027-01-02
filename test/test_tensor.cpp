@@ -362,6 +362,62 @@ void test_index_copy() {
 }
 
 template <typename T>
+void test_relu() {
+    const T infinity = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const Tensor<T> x({6}, {-3, 0, 0.5, infinity, -infinity, nan});
+    const auto y = relu(x);
+    is_equal(y.slice({{0, 5}}).copy(), Tensor<T>({5}, {0, 0, 0.5, infinity, 0}));
+    is_equal(std::isnan(y.at(5)), true);
+
+    // The same as in PyTorch, also for 0 and NaN
+    y.backward(Tensor<T>({6}, {1, 2, 3, 4, 5, 6}));
+    is_equal(x.grad(), Tensor<T>({6}, {0, 0, 3, 4, 0, 6}));
+}
+
+/**
+ * @brief Compare with the definition of a convolution, one number at a time
+ */
+template <typename T>
+void test_conv2d() {
+    std::mt19937 gen(7);
+    const auto check = [](const Tensor<T> &x, const Tensor<T> &weight) {
+        const auto y = conv2d(x, weight);
+        const size_t rows = x.extents(2) - weight.extents(2) + 1;
+        const size_t cols = x.extents(3) - weight.extents(3) + 1;
+        auto expected = Tensor<T>::zeros({x.extents(0), weight.extents(0), rows, cols});
+        for (size_t image = 0; image < x.extents(0); ++image) {
+            for (size_t out = 0; out < weight.extents(0); ++out) {
+                for (size_t row = 0; row < rows; ++row) {
+                    for (size_t col = 0; col < cols; ++col) {
+                        const Dims<Range> window = {{image, image + 1},
+                                                    {0, x.extents(1)},
+                                                    {row, row + weight.extents(2)},
+                                                    {col, col + weight.extents(3)}};
+                        const auto pattern = weight.select(0, out, KeepDim::True);
+                        expected.at(image, out, row, col) = (x.slice(window) * pattern).sum().item();
+                    }
+                }
+            }
+        }
+        is_close(y, expected);
+    };
+    const auto x = Tensor<T>::randn({3, 2, 6, 5}, gen);
+    check(x, Tensor<T>::randn({4, 2, 3, 2}, gen));
+    check(x, Tensor<T>::randn({1, 2, 1, 1}, gen));
+    check(x, Tensor<T>::randn({2, 2, 6, 5}, gen));                                 // There is only one window
+    check(x.slice({{1, 3}}), Tensor<T>::randn({3, 2, 2, 3}, gen).slice({{1, 3}})); // They start inside of their memory
+
+    is_equal(conv2d(Tensor<T>({0, 2, 6, 5}), Tensor<T>({4, 2, 3, 2})).extents(), extent_type({0, 4, 4, 4}));
+    is_equal(conv2d(Tensor<T>({1, 0, 2, 2}), Tensor<T>({1, 0, 2, 2})).item(), T(0)); // A sum without terms
+    throws_exception(std::invalid_argument, conv2d(x, Tensor<T>({4, 3, 3, 2})));     // Other channels
+    throws_exception(std::invalid_argument, conv2d(x, Tensor<T>({4, 2, 7, 2})));     // Larger than the images
+    throws_exception(std::invalid_argument, conv2d(x, Tensor<T>({4, 2, 0, 2})));
+    throws_exception(std::invalid_argument, conv2d(x.select(0, 0), Tensor<T>({4, 2, 3, 2})));
+    throws_exception(std::invalid_argument, conv2d(x.transpose(2, 3), Tensor<T>({4, 2, 3, 2}))); // Needs a copy()
+}
+
+template <typename T>
 void test_silu() {
     // From PyTorch
     is_close(silu(Tensor<T>({5}, {-3, -1, 0, 0.5, 2})),
@@ -955,6 +1011,10 @@ int main(int argc, char **argv) {
     test_fused();
     test_attention_of_groups();
     test_linear_attention();
+    test_relu<float>();
+    test_relu<double>();
+    test_conv2d<float>();
+    test_conv2d<double>();
     test_silu<float>();
     test_silu<double>();
     test_rotate<float>();

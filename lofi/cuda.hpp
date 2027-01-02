@@ -140,7 +140,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 96> kernel_operations = {"multiply_few_rows",
+inline constexpr std::array<std::string_view, 98> kernel_operations = {"multiply_few_rows",
                                                                        "normalize_and_multiply_few_rows",
                                                                        "gated_multiply_few_rows_to_bf16",
                                                                        "normalize_and_gated_multiply_few_rows_to_bf16",
@@ -170,6 +170,8 @@ inline constexpr std::array<std::string_view, 96> kernel_operations = {"multiply
                                                                        "log",
                                                                        "tanh",
                                                                        "erf",
+                                                                       "relu",
+                                                                       "relu_gradient",
                                                                        "gelu",
                                                                        "gelu_gradient",
                                                                        "silu",
@@ -1355,7 +1357,8 @@ void argmax_elements(const Elements<size_t, Device::CUDA> &out, const Elements<T
                static_cast<const lofi::MaxElement<T> *>(parts.get()), num_parts);
         return;
     }
-    const unsigned team = team_size(stride != 1, num_rows, n);
+    // In short rows, like pairs of neighbors, most threads of a team would have nothing to do
+    const unsigned team = n <= 32 ? 1 : team_size(stride != 1, num_rows, n);
     launch(find_kernel<T>("argmax"), out.layout.size() * team, out_view, x_view, n, stride, team);
 }
 
@@ -1939,3 +1942,13 @@ void copy_elements(const Elements<T> &to, const Elements<T, Device::CUDA> &from)
     const Layout shifted = or_throw(Layout::create(layout.extents(), layout.strides(), layout.offset() - first));
     for_each_element([](T &to, const T &from) { to = from; }, to, Elements<T>{values.get(), shifted});
 }
+
+#ifdef LOFI_CUDNN
+#include <lofi/cudnn.hpp>
+#else
+template <typename T>
+void convolve(Convolution, const Elements<T, Device::CUDA> &, const Elements<T, Device::CUDA> &,
+              const Elements<T, Device::CUDA> &) {
+    static_assert(false, "conv2d on the GPU needs cuDNN, and CMake didn't find it. CUDNN_ROOT can say where it is.");
+}
+#endif
