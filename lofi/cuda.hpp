@@ -140,7 +140,7 @@ struct Memory<Device::CUDA> {
 /**
  * @brief The operations that have a kernel in lofi/cuda, for each type in kernel_types
  */
-inline constexpr std::array<std::string_view, 95> kernel_operations = {"multiply_few_rows",
+inline constexpr std::array<std::string_view, 96> kernel_operations = {"multiply_few_rows",
                                                                        "normalize_and_multiply_few_rows",
                                                                        "gated_multiply_few_rows_to_bf16",
                                                                        "normalize_and_gated_multiply_few_rows_to_bf16",
@@ -155,6 +155,7 @@ inline constexpr std::array<std::string_view, 95> kernel_operations = {"multiply
                                                                        "index_copy",
                                                                        "scatter_add",
                                                                        "fill",
+                                                                       "dropout_mask",
                                                                        "copy",
                                                                        "add",
                                                                        "subtract",
@@ -1865,6 +1866,20 @@ template <typename T>
 void fill_elements(const Elements<T, Device::CUDA> &y, const T &value) {
     if (y.layout.size() > 0) {
         launch(find_kernel<T>("fill"), y.layout.size(), std::get<0>(kernel_views(y)), value);
+    }
+}
+
+/**
+ * @brief The same random numbers as on the CPU. Each thread makes four of them.
+ */
+template <typename Func, typename T>
+void fill_with_random(const Func func, const uint64_t key, const Elements<T, Device::CUDA> &out) {
+    if (current_recording) {
+        throw std::logic_error(
+            "a CudaGraph can't make random numbers, because they would be the same each time it runs");
+    }
+    if (const size_t size = out.layout.size(); size > 0) {
+        launch(find_kernel<T>(Func::name), (size + 3) / 4, out.data, size, key, func);
     }
 }
 

@@ -96,6 +96,8 @@ pixi run example mlp       # Builds and runs an example
 - `build/release/examples/gpt` trains on a text file, see `README.md`. With Shakespeare, the validation loss
   after all steps is about 1.54. It continues a training that it finds in the folder of the model, so delete that folder
   before you compare two versions. For `pixi run shakespeare`, it is `data/shakespeare`.
+- `build/release/examples/gpt_on_gpu_bf16 --large` trains a larger one with dropout, in 5 minutes on an Orin. Its
+  validation loss is about 1.50.
 - `gpt_on_gpu` and `names_gpt_on_gpu` do the same on the GPU, with the same start values and batches. Because
   of rounding errors, the losses are only about the same. Two runs on the GPU also differ a
   little: threads add up the gradient of the token embeddings in a random order.
@@ -108,6 +110,7 @@ pixi run example mlp       # Builds and runs an example
 | --- | --- |
 | `lofi/shared/` | Code that runs on the CPU and in CUDA kernels |
 | `lofi/shared/functions.hpp` | Formulas for one element, for operations that run as one loop or one kernel |
+| `lofi/shared/random.hpp` | Random numbers that the CPU and the GPU make in the same way, and formulas that use them, like for dropout |
 | `lofi/shared/row_functions.hpp` | Formulas for a row, like softmax, that need a sum over it |
 | `lofi/simd.hpp` | `Simd`: several numbers that the CPU computes at once, for formulas of rows. `fast_exp()` for them. |
 | `lofi/shared/tensor_view.hpp` | `TensorView`: what a kernel gets instead of a `Tensor` |
@@ -163,6 +166,9 @@ pixi run example mlp       # Builds and runs an example
   repository, `lofi-tiles`.
 - **Tiles cost almost nothing.** Loops and kernels that have to be fast use `Tiles`, whose shape and number
   of dimensions are known at compile time. A `Layout` is for the code around them.
+- **A random number depends on a key and its position**, and not on the number before, see `lofi/shared/random.hpp`. Threads
+  can therefore make them at once, and the GPU gets the same ones as the CPU. A `std::mt19937` of the program draws
+  the keys, so its state is all that a file needs to continue. Only `randn()` still makes its numbers on the CPU.
 - **Views share their gradient** with the tensor that they are a view of, so they need no backward
   function. `grad()` of a view is an error, unless `retain_grad()` gave it a gradient of its own.
 - **Nodes have no element type.** A graph can contain several types, for example weights in `float` and

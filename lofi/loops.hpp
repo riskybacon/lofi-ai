@@ -3,6 +3,7 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -15,6 +16,7 @@
 #include <lofi/device.hpp>
 #include <lofi/layout.hpp>
 #include <lofi/shared/functions.hpp>
+#include <lofi/shared/random.hpp>
 #include <lofi/shared/row_functions.hpp>
 #include <lofi/simd.hpp>
 
@@ -186,6 +188,22 @@ void convert_elements(const Elements<To> &out, const Elements<From> &x) {
 template <typename T>
 void fill_elements(const Elements<T> &y, const T &value) {
     for_each_element([value](T &y) { y = value; }, y);
+}
+
+/**
+ * @brief out = func(a random number) for each element, where func is a formula in lofi/shared/random.hpp
+ *
+ * @param out The elements of a new tensor, so there are no gaps between them
+ */
+template <typename Func, typename T>
+void fill_with_random(const Func func, const uint64_t key, const Elements<T> &out) {
+    const size_t size = out.layout.size();
+    for (size_t i = 0; i < size; i += 4) {
+        const auto random = lofi::random_numbers(key, i / 4);
+        for (size_t k = 0; k < std::min<size_t>(4, size - i); ++k) {
+            out.data[i + k] = func(random[k]);
+        }
+    }
 }
 
 /**

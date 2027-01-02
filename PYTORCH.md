@@ -7,8 +7,8 @@ PyTorch don't exist here yet, so code that doesn't compile isn't a bug.
 
 The layers in `lofi/nn.hpp` also work like the ones with the same names in PyTorch, but have fewer
 options, and other start values. `BatchNorm` is `torch.nn.BatchNorm1d` for two dimensions. A `Module`
-doesn't notice its layers and parameters by itself. It has to list them in `members()`, and whatever is
-missing there isn't trained. `parameters()` needs all of them to have the same element type.
+doesn't notice its layers and parameters by itself. It has to list them in `members()`. Whatever is
+missing there isn't trained, and `eval()` doesn't reach it. `parameters()` needs all of them to have the same element type.
 
 ## Differences on purpose
 
@@ -97,6 +97,8 @@ gradient can include more than what belongs to the view, so `grad()` doesn't ret
 | `a[range(n), index]` | `a.gather(1, index.view({n, 1}))` |
 | `torch.randn(2, 3)` | `Tensor<float>::randn({2, 3}, gen)`, with a `std::mt19937`. The same seed gives the same numbers on the GPU. |
 | `torch.randint(0, 9, (2, 3))` | `Tensor<size_t>::randint(0, 9, {2, 3}, gen)` |
+| `F.dropout(a, 0.2)` | `dropout(a, 0.2, gen)`. The same seed drops the same elements on the GPU, but others than in PyTorch. |
+| `nn.Dropout(0.2)` | `Dropout(0.2, gen)`. It uses `gen` in each call, so `gen` must exist as long as the layer. |
 | `F.one_hot(index, 9)` | `one_hot<float>(index, 9)` |
 | `torch.tensor([[1., 2.], [3., 4.]])` | `Tensor<float>({2, 2}, {1, 2, 3, 4})` |
 | `a[1, 2]` | `a.at(1, 2)`, with a position for every dimension |

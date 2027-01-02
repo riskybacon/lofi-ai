@@ -39,7 +39,8 @@ int main() {
                            .context_size = read<size_t>(),
                            .channels = read<size_t>(),
                            .heads = read<size_t>(),
-                           .layers = read<size_t>()};
+                           .layers = read<size_t>(),
+                           .dropout = read<double>()};
     const auto num_steps = read<size_t>();
     const auto batch = read<size_t>();
     const auto learning_rate = read<double>();
@@ -47,7 +48,7 @@ int main() {
     const auto max_norm = read<double>();
 
     std::mt19937 gen;
-    const Gpt<double, device> model(config, gen);
+    Gpt<double, device> model(config, gen);
     const auto parameters = model.parameters();
     for (auto parameter : parameters) {
         no_grad ng_;
@@ -58,7 +59,9 @@ int main() {
     }
 
     Adam<double, device> adam(parameters, {.weight_decay = weight_decay});
+    gen.seed(0); // PyTorch calculates the same random numbers for dropout
     for (size_t step = 0; step < num_steps; ++step) {
+        model.train(step % 2 == 1); // Every second step has no dropout
         const auto tokens = read_tokens(batch, config.context_size);
         const auto next_tokens = read_tokens(batch, config.context_size);
         const auto loss = model.loss(tokens, next_tokens);

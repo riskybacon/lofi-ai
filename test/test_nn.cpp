@@ -2,7 +2,9 @@
  * @brief Tests of the layers, and of the functions around them. test_gpt also tests the layers of a GPT.
  */
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <stdfloat>
 #include <string>
@@ -40,6 +42,60 @@ void test_random_16_bit() {
     is_equal(std::ranges::all_of(x, [](const auto x_i) { return std::abs(static_cast<float>(x_i)) < 6; }), true);
 }
 #endif
+
+/**
+ * @brief The values that its authors published: https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors
+ */
+void test_philox() {
+    struct Example {
+        std::array<uint32_t, 4> counter;
+        uint64_t key;
+        std::array<uint32_t, 4> expected;
+    };
+    for (const auto &[counter, key, expected] :
+         std::vector<Example>{{{0, 0, 0, 0}, 0, {0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8}},
+                              {{~0u, ~0u, ~0u, ~0u}, ~uint64_t{0}, {0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd}},
+                              {{0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344},
+                               0x299f31d0a4093822,
+                               {0xd16cfe09, 0x94fdcceb, 0x5001e420, 0x24126ea1}}}) {
+        is_equal(lofi::philox(counter, key) == expected, true);
+    }
+}
+
+void test_dropout() {
+    std::mt19937 gen(1);
+    const auto x = Tensor<double>::randn({101, 99}, gen).pow(2) + 1; // Never 0
+    const auto y = dropout(x, 0.2, gen);
+    size_t dropped = 0;
+    for (const auto [x_i, y_i] : zip(x, y)) {
+        if (y_i == 0) {
+            ++dropped;
+        } else {
+            is_close(y_i, x_i * 1.25);
+        }
+    }
+    is_equal(dropped > 1900 && dropped < 2100, true); // 2,000 are expected, and the standard deviation is 40
+
+    // Each call drops others, but the same gen drops the same ones
+    std::mt19937 same_gen = gen;
+    const auto z = dropout(x, 0.2, gen);
+    is_equal(z, dropout(x, 0.2, same_gen));
+    is_equal(gen == same_gen, true);
+    is_equal(std::ranges::equal(y, z), false);
+
+    is_equal(dropout(x, 1, gen), Tensor<double>::zeros({101, 99}));
+    is_equal(dropout(x, 0, gen).node() == x.node(), true);
+    is_equal(dropout(Tensor<float>({0, 3}), 0.5, gen).size(), size_t{0});
+    throws_exception(std::invalid_argument, dropout(x, -0.1, gen));
+    throws_exception(std::invalid_argument, dropout(x, 1.1, gen));
+    throws_exception(std::invalid_argument, dropout(x, std::nan(""), gen));
+
+    // The layer does nothing after training, also as a part of another one
+    Sequential model{Linear<double>(99, 2, gen), Dropout(0.5, gen)};
+    is_equal(std::ranges::contains(model(x), 0.0), true);
+    model.eval();
+    is_equal(std::ranges::contains(model(x), 0.0), false);
+}
 
 void test_one_hot() {
     const Tensor<size_t> index({2, 2}, {2, 0, 1, 1});
@@ -279,6 +335,8 @@ int main(int, char **argv) {
 #ifdef __STDCPP_FLOAT16_T__
     test_random_16_bit();
 #endif
+    test_philox();
+    test_dropout();
     test_one_hot();
     test_module();
     test_given_weights();

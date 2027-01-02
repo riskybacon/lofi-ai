@@ -431,6 +431,25 @@ struct BatchNorm : Module {
 };
 
 /**
+ * @brief Sets numbers to 0 at random in training, so that a model memorizes less. Like torch.nn.Dropout.
+ *
+ * A prediction needs all of them. Call eval() for that, which only reaches layers that are in members().
+ */
+struct Dropout : Module {
+    double p;          //< How likely each number becomes 0
+    std::mt19937 *gen; //< Must exist as long as this layer is used
+
+    Dropout(const double p, std::mt19937 &gen) : p(p), gen(&gen) {}
+
+    template <std::floating_point T, Device D>
+    Tensor<T, D> operator()(const Tensor<T, D> &x) const {
+        return training ? dropout(x, p, *gen) : x;
+    }
+
+    auto members(this auto &) { return std::tuple{}; }
+};
+
+/**
  * @brief Lets each token collect information from itself and the tokens before it
  *
  * Each token has a query (what it looks for), a key (what it offers) and a value (what it tells the
@@ -445,9 +464,11 @@ struct CausalSelfAttention : Module {
     size_t heads;
     Linear<T, D, InProducts, InWeight> queries_keys_values;
     Linear<T, D, InProducts, InWeight> projection;
+    Dropout dropout; //< Hides some tokens from others, like in torch.nn.MultiheadAttention
 
-    CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen)
-        : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen) {}
+    CausalSelfAttention(const size_t channels, const size_t heads, std::mt19937 &gen, const double dropout = 0)
+        : heads(heads), queries_keys_values(channels, 3 * channels, gen), projection(channels, channels, gen),
+          dropout(dropout, gen) {}
 
     /**
      * @param x (batch, tokens, channels)
@@ -471,11 +492,13 @@ struct CausalSelfAttention : Module {
         const auto values = all.select(2, 2);
 
         const auto scores = matmul(queries, keys.mT()) / std::sqrt(static_cast<T>(head_size));
-        const auto collected = matmul((scores + mask).softmax(3).template to<InProducts>(), values);
+        const auto weights = dropout((scores + mask).softmax(3));
+        const auto collected = matmul(weights.template to<InProducts>(), values);
         return projection(collected.transpose(1, 2).copy().view({batch, tokens, channels}));
     }
 
     auto members(this auto &self) {
-        return std::tuple{named("queries_keys_values", self.queries_keys_values), named("projection", self.projection)};
+        return std::tuple{named("queries_keys_values", self.queries_keys_values), named("projection", self.projection),
+                          named("dropout", self.dropout)};
     }
 };

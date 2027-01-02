@@ -674,6 +674,30 @@ void test_layers() {
 }
 
 /**
+ * @brief The GPU drops the same elements as the CPU, also if the last thread has fewer than four
+ */
+template <typename T>
+void test_dropout() {
+    for (const extent_type &extents : std::vector<extent_type>{{1}, {6}, {3, 341}, {1025}, {5, 70, 30}}) {
+        auto x = Tensor<T>::randn(extents, gen);
+        const auto weights = Tensor<T>::randn(extents, gen);
+        auto x_on_gpu = x.template to<CUDA>();
+        std::mt19937 same_gen = gen;
+        const auto y = dropout(x, 0.3, gen);
+        const auto y_on_gpu = dropout(x_on_gpu, 0.3, same_gen);
+        is_equal(y_on_gpu.template to<CPU>(), y);
+        is_equal(same_gen == gen, true);
+
+        y.zero_grad();
+        y.backward(weights);
+        y_on_gpu.zero_grad();
+        y_on_gpu.backward(weights.template to<CUDA>());
+        is_equal(x_on_gpu.grad().template to<CPU>(), x.grad());
+    }
+    is_equal(dropout(Tensor<T, CUDA>({0, 3}), 0.3, gen).size(), size_t{0});
+}
+
+/**
  * @brief Rows with sizes around those of a team of threads, in both directions
  */
 template <typename T>
@@ -834,6 +858,7 @@ void test_graph() {
     const auto x = Floats::ones({4});
     throws_exception(std::logic_error, CudaGraph([&] { x.sum().item(); }));
     throws_exception(std::logic_error, CudaGraph([&] { random({4}).to<CUDA>(); }));
+    throws_exception(std::logic_error, CudaGraph([&] { dropout(x, 0.5, gen); })); // It would always drop the same ones
     throws_exception(std::logic_error, CudaGraph([&] { CudaGraph([&] { x.sum(); }); }));
     is_equal(x.sum().item(), 4.f);
 
@@ -936,6 +961,8 @@ int main(int, char **argv) {
     test_tensor_cores<double>();
     test_matmul_in_bf16();
     test_layers();
+    test_dropout<float>();
+    test_dropout<double>();
     test_copy_parameters();
     test_save();
     test_layers_in_bf16();

@@ -17,6 +17,7 @@
 #include <lofi/cuda/parts.hpp>
 #include <lofi/cuda/tensor_core.hpp>
 #include <lofi/shared/functions.hpp>
+#include <lofi/shared/random.hpp>
 #include <lofi/shared/row_functions.hpp>
 #include <lofi/shared/tensor_view.hpp>
 
@@ -411,6 +412,21 @@ __device__ void convert(const TensorView<To> &out, const TensorView<const From> 
 template <typename T>
 __device__ void fill(const TensorView<T> &y, const T value) {
     for_element_of_thread(y, [&](const auto... position) { y[position...] = value; });
+}
+
+/**
+ * @brief out = func(a random number) for each element. Each thread makes four of them, which are neighbors.
+ */
+template <typename T, typename Func>
+__device__ void fill_with_random(T *out, const size_t size, const uint64_t key, const Func func) {
+    const size_t i = size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const auto random = lofi::random_numbers(key, i);
+#pragma unroll
+    for (size_t k = 0; k < 4; ++k) {
+        if (4 * i + k < size) {
+            out[4 * i + k] = func(random[k]);
+        }
+    }
 }
 
 /**
@@ -2291,6 +2307,9 @@ __device__ void store_recent(const lofi::NewLinearTokens<float> &token, const si
     __global__ void scatter_add_##T(TensorView<T> first, TensorView<const T> g, TensorView<const size_t> index,        \
                                     size_t n, ssize_t stride, IndexError *error) {                                     \
         scatter_add(first, g, index, n, stride, error);                                                                \
+    }                                                                                                                  \
+    __global__ void dropout_mask_##T(T *out, size_t size, uint64_t key, lofi::DropoutMask<T> func) {                   \
+        fill_with_random(out, size, key, func);                                                                        \
     }                                                                                                                  \
     __global__ void adam_step_##T(TensorView<T> parameter, TensorView<T> mean, TensorView<T> square,                   \
                                   TensorView<T> grad, lofi::AdamStep<T> func) {                                        \

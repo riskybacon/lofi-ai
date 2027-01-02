@@ -27,25 +27,30 @@ struct Block : Module {
     LayerNorm<T, D> mlp_norm;
     Linear<T, D, InProducts, InWeight> expand;
     Linear<T, D, InProducts, InWeight> shrink;
+    Dropout dropout;
 
-    Block(const size_t channels, const size_t heads, std::mt19937 &gen)
-        : attention_norm(channels), attention(channels, heads, gen), mlp_norm(channels),
-          expand(channels, 4 * channels, gen), shrink(4 * channels, channels, gen) {}
+    Block(const size_t channels, const size_t heads, std::mt19937 &gen, const double dropout)
+        : attention_norm(channels), attention(channels, heads, gen, dropout), mlp_norm(channels),
+          expand(channels, 4 * channels, gen), shrink(4 * channels, channels, gen), dropout(dropout, gen) {}
 
     Tensor<T, D> operator()(const Tensor<T, D> &x, const Tensor<T, D> &mask) const {
-        const auto h = x + attention(attention_norm(x), mask);
+        const auto h = x + dropout(attention(attention_norm(x), mask));
         if (no_grad_) {
             // The same, but one operation if nothing needs its gradient
             const auto x_mlp = mlp_norm(h).template to<InProducts>();
             const auto weight = expand.weight.template to<InProducts>();
-            return h + shrink(matmul_add_gelu_to<InProducts>(x_mlp, weight, *expand.bias));
+            return h + dropout(shrink(matmul_add_gelu_to<InProducts>(x_mlp, weight, *expand.bias)));
         }
-        return h + shrink(gelu(expand(mlp_norm(h))));
+        return h + dropout(shrink(gelu(expand(mlp_norm(h)))));
     }
 
     auto members(this auto &self) {
-        return std::tuple{named("attention_norm", self.attention_norm), named("attention", self.attention),
-                          named("mlp_norm", self.mlp_norm), named("expand", self.expand), named("shrink", self.shrink)};
+        return std::tuple{named("attention_norm", self.attention_norm),
+                          named("attention", self.attention),
+                          named("mlp_norm", self.mlp_norm),
+                          named("expand", self.expand),
+                          named("shrink", self.shrink),
+                          named("dropout", self.dropout)};
     }
 };
 
@@ -55,6 +60,7 @@ struct GptConfig {
     size_t channels = 128;
     size_t heads = 4;
     size_t layers = 4;
+    double dropout = 0; //< How likely a number becomes 0 in training, see Dropout
 
     bool operator==(const GptConfig &) const = default;
 };
@@ -71,13 +77,18 @@ struct Gpt : Module {
     std::vector<Block<T, D, InProducts, InWeight>> blocks;
     LayerNorm<T, D> norm;
     Linear<T, D, InProducts, InWeight> head;
+    Dropout dropout;
     Tensor<T, D> mask;
 
+    /**
+     * @param gen For the start values. With dropout, the model also uses it in each step of the training, so it must
+     *            exist as long as the model.
+     */
     Gpt(const GptConfig &config, std::mt19937 &gen)
         : config(config), token_embeddings(config.vocab_size, config.channels, gen, 0.02),
           position_embeddings(Tensor<T, D>::randn({config.context_size, config.channels}, gen, 0.02)),
           blocks(make_blocks(config, gen)), norm(config.channels), head(config.channels, config.vocab_size, gen),
-          mask({config.context_size, config.context_size}) {
+          dropout(config.dropout, gen), mask({config.context_size, config.context_size}) {
         for (size_t i = 0; i < config.context_size; ++i) {
             mask.slice({{i, i + 1}, {i + 1, config.context_size}}) = -std::numeric_limits<T>::infinity();
         }
@@ -92,7 +103,7 @@ struct Gpt : Module {
         const size_t n = tokens.extents(1);
         const auto n_mask = mask.slice({{0, n}, {0, n}});
 
-        auto h = token_embeddings(tokens) + position_embeddings.slice({{0, n}});
+        auto h = dropout(token_embeddings(tokens) + position_embeddings.slice({{0, n}}));
         for (const auto &block : blocks) {
             h = block(h, n_mask);
         }
@@ -112,15 +123,18 @@ struct Gpt : Module {
 
     auto members(this auto &self) {
         return std::tuple{named("token_embeddings", self.token_embeddings),
-                          named("position_embeddings", self.position_embeddings), named("blocks", self.blocks),
-                          named("norm", self.norm), named("head", self.head)};
+                          named("position_embeddings", self.position_embeddings),
+                          named("blocks", self.blocks),
+                          named("norm", self.norm),
+                          named("head", self.head),
+                          named("dropout", self.dropout)};
     }
 
   private:
     static std::vector<Block<T, D, InProducts, InWeight>> make_blocks(const GptConfig &config, std::mt19937 &gen) {
         std::vector<Block<T, D, InProducts, InWeight>> blocks;
         for (size_t i = 0; i < config.layers; ++i) {
-            blocks.emplace_back(config.channels, config.heads, gen);
+            blocks.emplace_back(config.channels, config.heads, gen, config.dropout);
         }
         return blocks;
     }

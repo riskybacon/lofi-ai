@@ -129,6 +129,8 @@ struct TemporaryFolder {
  * @brief A training that was stopped and continued ends with exactly the same weights as one that wasn't
  */
 void test_continue() {
+    GptConfig config = tiny;
+    config.dropout = 0.1; // Uses the same random number generator as the batches
     const TemporaryFolder temporary;
     const GptFolder folder(temporary.path);
     const auto take_steps = [](const Gpt<float> &model, GptAdam<float> &adam, const int steps, std::mt19937 &gen) {
@@ -142,14 +144,14 @@ void test_continue() {
         }
     };
     std::mt19937 gen(5);
-    const Gpt<float> model(tiny, gen);
+    const Gpt<float> model(config, gen);
     GptAdam<float> adam(model.parameters(), {.weight_decay = 0.1});
     take_steps(model, adam, 10, gen);
     save(TrainingState(model, adam, 10, gen), folder.training());
     take_steps(model, adam, 10, gen);
 
     std::mt19937 other_gen(6);
-    const Gpt<float> continued(tiny, other_gen);
+    const Gpt<float> continued(config, other_gen);
     GptAdam<float> continued_adam(continued.parameters(), {.weight_decay = 0.1});
     const TrainingState state(continued, continued_adam, 0, other_gen);
     load(state, folder.training());
@@ -163,6 +165,24 @@ void test_continue() {
     for (size_t i = 0; i < expected.size(); ++i) {
         is_equal(actual[i].copy(), expected[i]);
     }
+}
+
+/**
+ * @brief With dropout, each call in training has another loss. Predictions don't change, and need no random numbers.
+ */
+void test_dropout() {
+    GptConfig config = tiny;
+    config.dropout = 0.5;
+    std::mt19937 gen(5);
+    Gpt<float> model(config, gen);
+    const auto tokens = random_tokens({2, 4}, gen);
+    const auto loss = [&]() { return model.loss(tokens, tokens).item(); };
+    is_equal(loss() == loss(), false);
+
+    model.eval();
+    const auto before = gen;
+    is_equal(loss() == loss(), true);
+    is_equal(gen == before, true);
 }
 
 /**
@@ -196,8 +216,12 @@ void test_config() {
     }
     for (const std::string &text : {std::string("To be,\nor \"not\" \\ to be"), all_bytes}) {
         const Vocabulary vocabulary(text);
-        const GptConfig config{
-            .vocab_size = vocabulary.size(), .context_size = 7, .channels = 8, .heads = 2, .layers = 3};
+        const GptConfig config{.vocab_size = vocabulary.size(),
+                               .context_size = 7,
+                               .channels = 8,
+                               .heads = 2,
+                               .layers = 3,
+                               .dropout = 0.15};
         folder.write_config(config, vocabulary);
         const auto [saved_config, saved_vocabulary] = folder.read_config();
         is_equal(saved_config == config, true);
@@ -220,6 +244,7 @@ int main(int, char **argv) {
     test_weights_in_bf16();
 #endif
     test_continue();
+    test_dropout();
     test_weight_decay();
     test_config();
 

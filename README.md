@@ -69,6 +69,9 @@ pixi run test          # Runs all tests
 `pixi task list` shows all of them. The text and the trained model are in `data`. To train a
 new model, delete `data/shakespeare`.
 
+`pixi run shakespeare-large` trains a GPT that is four times as large, and
+`pixi run write shakespeare-large` lets it write.
+
 #### Without pixi
 
 1. Build
@@ -117,6 +120,11 @@ only needed to continue the training.
 With an Nvidia GPU, `./names_gpt_on_gpu` and `./gpt_on_gpu shakespeare.txt` do the same on the GPU. On a
 Jetson AGX Orin, Shakespeare then takes about 1.5 minutes. `./names_gpt_on_gpu_bf16` and `./gpt_on_gpu_bf16` multiply
 matrices with 16-bit floats, which is faster for larger models and just as accurate.
+
+`./gpt_on_gpu_bf16 --large shakespeare.txt` trains a model with four times as many parameters in 5 minutes. It is
+large enough to memorize the text, and would then be worse at the part that it isn't trained on. Dropout prevents
+that: in each step of the training, a fifth of the numbers between its layers become 0. Its loss in training is
+therefore higher than it would be without dropout.
 
 [lofi-llm](https://github.com/riskybacon/lofi-llm) is an application of this library. It runs Qwen3 to 3.8, language
 models with up to 27 billion parameters, and gives the same results as the version of Hugging Face.
@@ -242,13 +250,13 @@ All later examples need this too.
 - [x] `AdamW`: `Adam` that also makes weights a little smaller in each step
 - [x] Limit the size of the gradients: `clip_grad_norm()`. This GPT doesn't use it,
       because its gradients have no outliers.
-- [ ] Dropout. On the GPU, the random numbers should be made there. `randn()`
-      makes them on the CPU and copies them.
+- [x] Dropout, with random numbers that are made on the GPU. The small GPT learns less
+      with it, so there is also a larger one, which needs it.
 - [x] Write text with a saved model, without training it again
 
 Done when a training on the CPU that was stopped and continued ends with the
-same weights as one that wasn't, and the validation loss isn't worse than today
-(about 1.56).
+same weights as one that wasn't, and the validation loss isn't worse than before
+(about 1.56). The small GPT now gets about 1.54, and the larger one 1.50.
 
 #### 2. Recognize digits (MNIST)
 

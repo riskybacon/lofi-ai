@@ -397,6 +397,10 @@ void test_functions() {
     check_gradient({a}, [&]() { return view_of((a - 1).mT()).erf(); });
     check_gradient({a}, [&]() { return gelu(view_of((a - 1).mT())); });
     check_gradient({a}, [&]() { return silu(view_of((a - 1).mT())); });
+    check_gradient({a}, [&]() {
+        std::mt19937 same_gen(3); // Each call has to drop the same elements
+        return dropout(view_of(a.mT()), 0.4, same_gen);
+    });
     const auto angles = input({3, 2});
     const auto cos = elementwise([](const value_type x) { return std::cos(x); }, angles);
     const auto sin = elementwise([](const value_type x) { return std::sin(x); }, angles);

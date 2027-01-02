@@ -84,14 +84,21 @@ depends-on = [{ task = "build", args = ["gpt_on_gpu"] }, "_shakespeare-text"]
 cwd = "data"
 cmd = "../build/release/examples/gpt_on_gpu shakespeare.txt"
 
+[tasks.shakespeare-large]
+description = "The same with a larger GPT, which needs dropout. Its model is in data/shakespeare-large."
+depends-on = [{ task = "build", args = ["gpt_on_gpu_bf16"] }, "_shakespeare-text"]
+cwd = "data"
+cmd = "../build/release/examples/gpt_on_gpu_bf16 --large shakespeare.txt"
+
 [tasks.shakespeare-cpu]
-description = "The same on the CPU. Both use the model in data/shakespeare."
+description = "The same as shakespeare, but on the CPU. Both use the model in data/shakespeare."
 depends-on = [{ task = "build", args = ["gpt"] }, "_shakespeare-text"]
 cwd = "data"
 cmd = "../build/release/examples/gpt shakespeare.txt"
 
 [tasks.write]
-description = "Write a new text with the trained GPT"
+description = "Write a new text with the trained GPT, or with the larger one: pixi run write shakespeare-large"
+args = [{ arg = "model", default = "shakespeare" }]
 depends-on = [{ task = "build", args = ["gpt_on_gpu"] }]
 cwd = "data"
-cmd = "../build/release/examples/gpt_on_gpu --write shakespeare"
+cmd = "../build/release/examples/gpt_on_gpu --write {{ model }}"

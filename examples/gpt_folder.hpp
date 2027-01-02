@@ -82,11 +82,12 @@ class GptFolder {
   "channels": {},
   "heads": {},
   "layers": {},
+  "dropout": {},
   "vocabulary": "{}"
 }}
 )",
                                              config.vocab_size, config.context_size, config.channels, config.heads,
-                                             config.layers, characters);
+                                             config.layers, config.dropout, characters);
         replace_file(this->config(), [&](const auto &write) { write(json.data(), json.size()); });
     }
 
@@ -100,7 +101,8 @@ class GptFolder {
                             .context_size = json["context_size"].size_value(),
                             .channels = json["channels"].size_value(),
                             .heads = json["heads"].size_value(),
-                            .layers = json["layers"].size_value()};
+                            .layers = json["layers"].size_value(),
+                            .dropout = json.contains("dropout") ? json["dropout"].number() : 0}; // Not in old files
 
         // In UTF-8, a number from 128 to 255 has two bytes: its first 2 bits are in one, and the other 6 in the next
         std::string characters;

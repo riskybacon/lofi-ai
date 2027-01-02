@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <concepts>
+#include <cstdint>
 #include <format>
 #include <functional>
 #include <iostream>
@@ -21,6 +22,7 @@
 #include <lofi/loops.hpp>
 #include <lofi/node.hpp>
 #include <lofi/shared/functions.hpp>
+#include <lofi/shared/random.hpp>
 #include <lofi/util.hpp>
 
 template <typename T, Device D = Device::CPU>
@@ -1187,6 +1189,32 @@ class Tensor {
         return record(
             "silu", elementwise_parallel(lofi::Silu{}, x),
             [](auto out, auto x) { x.add_grad(elementwise_parallel(lofi::SiluGradient{}, out.grad(), x.data())); }, x);
+    }
+
+    /**
+     * @brief Set each element to 0 with the probability p, and multiply the others by 1 / (1 - p), like F.dropout()
+     *
+     * A model that loses other numbers in each step can't rely on a few of them, so it memorizes less. The mean stays
+     * the same. The same gen gives the same result on every device. Only use this for training, see Dropout.
+     */
+    friend Tensor dropout(const Tensor &x, const double p, std::mt19937 &gen)
+        requires std::floating_point<T>
+    {
+        if (!(p >= 0 && p <= 1)) {
+            throw std::invalid_argument(std::format("dropout: {} isn't a probability", p));
+        }
+        if (p == 0) {
+            return x;
+        }
+        const auto mask = p == 1 ? zeros(x.extents()) : empty(x.extents());
+        if (p < 1) {
+            const uint64_t high = gen();
+            const lofi::DropoutMask<T> func{static_cast<uint32_t>(p * 0x1p32), static_cast<T>(1 / (1 - p))};
+            fill_with_random(func, high << 32 | gen(), mask.elements());
+        }
+        return record(
+            "dropout", elementwise(lofi::Multiply{}, x, mask),
+            [mask](auto out, auto x) { x.add_grad(elementwise(lofi::Multiply{}, out.grad(), mask)); }, x);
     }
 
     /**

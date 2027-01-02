@@ -140,3 +140,20 @@ How long everything took before and after a step of the plan. Times on a GPU wit
   show whether it helps. After the first 100 steps, no gradient was much more than twice as long as usual, so there are no
   outliers. `clip_grad_norm()` starts three small kernels for each tensor, and one more if the gradient is too long. A step
   took 9.2 instead of 7.8 ms, and the GPT therefore doesn't use it.
+- Dropout, for the same GPT, and for one with 3.2 instead of 0.8 million parameters. This was measured with PyTorch on an
+  Orin, before we had dropout. The losses are for a part of the text that it trained on, and for the rest. Two numbers
+  are for two seeds.
+
+  | Parameters | Dropout | Training text | Validation |
+  | --- | --- | --- | --- |
+  | 0.8 million | None | 1.31, 1.32 | 1.531, 1.540 |
+  | | 0.1 | 1.41, 1.41 | 1.590, 1.594 |
+  | | 0.2 | 1.49 | 1.671 |
+  | 3.2 million | None | 0.90 | 1.707, but 1.531 after 3,000 of the 5,000 steps |
+  | | 0.2 | 1.27 | 1.503 |
+
+  The small one can't memorize much of the text, so dropout only makes it learn less. The large one memorizes it in the last
+  2,000 steps, unless dropout prevents that. Our own training of the large one with a dropout of 0.2 ends with 1.50.
+  A step takes about 58 ms on the GPU, with products in BF16. On 12 CPU cores it takes 1.05 s, also without dropout.
+- The random numbers for dropout: on the GPU of an Orin, a mask for 2 million elements takes 0.08 ms, and multiplying with it
+  0.14 ms. On one core of its CPU, they take 7.7 and 1.5 ms. `randn()` takes about 40 ms for as many numbers.
